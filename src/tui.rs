@@ -1589,7 +1589,7 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
         Span::raw(if app.dirty { " *" } else { "  " }),
     ];
     if app.watch.enabled() {
-        spans.push(Span::styled("W● ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled("W● ", Style::default().fg(Color::Cyan)));
     }
     spans.extend([
         Span::raw(" Total: "),
@@ -1606,10 +1606,10 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
         Span::raw("  │  "),
         Span::styled(
             format!("{} entries", app.filtered_rows.len()),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(Color::Gray),
         ),
         Span::raw("  │  "),
-        Span::styled(hints, Style::default().fg(Color::DarkGray)),
+        Span::styled(hints, Style::default().fg(Color::Gray)),
     ]);
 
     if let Some(message) = &app.status_message {
