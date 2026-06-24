@@ -2,6 +2,7 @@ mod editor;
 mod model;
 mod plain;
 mod tui;
+mod watcher;
 
 use std::fs;
 use std::path::PathBuf;
@@ -20,6 +21,10 @@ struct Cli {
     /// Use plain text output instead of the interactive TUI
     #[arg(long)]
     plain: bool,
+
+    /// Watch the file for external changes and reload automatically
+    #[arg(short, long)]
+    watch: bool,
 }
 
 fn main() {
@@ -43,7 +48,7 @@ fn main() {
     if cli.plain {
         plain::evaluate(&file);
     } else {
-        if let Err(e) = tui::run(file, cli.file) {
+        if let Err(e) = tui::run(file, cli.file, cli.watch) {
             eprintln!("TUI error: {}", e);
             process::exit(1);
         }

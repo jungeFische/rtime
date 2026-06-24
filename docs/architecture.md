@@ -8,7 +8,8 @@ src/
 ├── editor.rs   External editor resolution and launch
 ├── model.rs    Shared data types and helpers
 ├── plain.rs    Plain text output renderer
-└── tui.rs      Interactive terminal UI (ratatui)
+├── tui.rs      Interactive terminal UI (ratatui)
+└── watcher.rs  File modification time polling for auto-reload
 ```
 
 ### Dependency graph
@@ -17,10 +18,12 @@ src/
 main.rs
   ├── model.rs    (TimesheetFile, TimeEntry, Note)
   ├── plain.rs    (evaluate)
+  ├── watcher.rs  (FileWatch)
   └── tui.rs      (run)
           │
           ├── editor.rs (spawn_editor, entry_line_in_file)
-          └── model.rs  (TimesheetFile, TimeEntry, Note, format_hm)
+          ├── model.rs  (TimesheetFile, TimeEntry, Note, format_hm)
+          └── watcher.rs (FileWatch, WatchEvent)
 ```
 
 `plain.rs` and `tui.rs` are independent of each other -- they both consume `model.rs` types but never reference each other.
@@ -75,7 +78,7 @@ Uses `clap` derive to parse a single positional `file` argument and an optional 
 2. Read YAML file to string
 3. Deserialize into `TimesheetFile`
 4. If `--plain`: call `plain::evaluate(&file)`
-5. Otherwise: call `tui::run(file, path)` (takes ownership since TUI holds mutable state; path is passed for editor/reload support)
+5. Otherwise: call `tui::run(file, path, watch)` (takes ownership since TUI holds mutable state; path is passed for editor/reload support; `watch` enables file watcher at startup)
 
 ---
 
@@ -92,10 +95,10 @@ This is the largest module. It follows the standard ratatui pattern: **App state
 ### Entry point
 
 ```rust
-pub fn run(file: TimesheetFile, path: PathBuf) -> io::Result<()>
+pub fn run(file: TimesheetFile, path: PathBuf, watch: bool) -> io::Result<()>
 ```
 
-Takes ownership of `TimesheetFile` and the file path. The path is stored in `App` so the TUI can re-read the file after editing. Initializes the terminal via `ratatui::init()`, runs the event loop, then restores the terminal via `ratatui::restore()` (even on error, since it's called unconditionally after the loop returns).
+Takes ownership of `TimesheetFile` and the file path. The path is stored in `App` so the TUI can re-read the file after editing. The `watch` flag initializes `FileWatch` enabled at startup. Initializes the terminal via `ratatui::init()`, runs the event loop, then restores the terminal via `ratatui::restore()` (even on error, since it's called unconditionally after the loop returns).
 
 ### App State
 
@@ -127,10 +130,17 @@ struct App {
     // Reference data (computed once at init)
     all_tags: Vec<String>,
     all_projects: Vec<String>,
+
+    // Editing
+    dirty: bool,
+    edit: Option<EditState>,
+    quit_pending: bool,
+    status_message: Option<String>,
+    watch: FileWatch,               // mtime polling for auto-reload
 }
 ```
 
-`App::new(file, path)` scans all entries to discover tags and projects, enables all filters, stores the file path for later reloading, and calls `recompute()` to populate the initial data. The default view is `TableView::Collapsed`.
+`App::new(file, path, watch_enabled)` scans all entries to discover tags and projects, enables all filters, stores the file path for later reloading, initializes `FileWatch`, and calls `recompute()` to populate the initial data. The default view is `TableView::Collapsed`.
 
 ### Table View Modes
 
@@ -319,17 +329,26 @@ draw()
 
 ### Event Loop
 
-`run_loop()` is a synchronous blocking loop:
+`run_loop()` uses a non-blocking poll pattern so file changes can be detected between keypresses:
 
 ```
 loop {
-    terminal.draw(...)     // render current state
-    event::read()          // block until next input event
-    match key { ... }      // update App state
+    terminal.draw(...)                    // render current state
+    event::poll(200ms)                    // wait for key or timeout
+    if key ready: match key { ... }      // update App state
+    if watch enabled:
+        FileWatch::poll(path)             // check mtime with debounce
+        if Changed: try_auto_reload()     // reuse App::reload() with guards
 }
 ```
 
-This is the simplest ratatui pattern. There is no async runtime, no background threads, no tick-based rendering. The screen only redraws when a key is pressed.
+There is no async runtime and no background threads. When watch mode is off, the 200ms poll timeout adds negligible latency to key response. When watch is on, external file changes trigger reload without requiring the `e` key.
+
+### File Watcher (`watcher.rs`)
+
+`FileWatch` tracks the file's modification time and debounces rapid writes (~300ms) before emitting `WatchEvent::Changed`. `note_write()` is called after `save()` and successful `reload()` to suppress self-triggered reloads.
+
+`App::try_auto_reload()` guards against reload while inline editing or when `dirty` is set (shows a status warning instead).
 
 ### Focus System
 
@@ -353,6 +372,7 @@ Navigation keys (`Up`/`Down`/`j`/`k`) act on whichever panel has focus:
 | `n` | -- | Add new entry | -- |
 | `x` | -- | Delete selected entry | -- |
 | `s` | Save to disk | Save to disk | -- |
+| `W` | Toggle file watch | Toggle file watch | Toggle file watch |
 | `↑`/`↓`/`j`/`k` | Navigate display rows | Navigate entry rows | Navigate filters |
 
 ### Date Filter Hotkeys

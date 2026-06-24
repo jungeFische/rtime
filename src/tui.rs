@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use chrono::{Datelike, Local, NaiveDate};
 use ratatui::{
@@ -16,6 +17,7 @@ use tui_input::Input;
 
 use crate::editor;
 use crate::model::{Note, TimeEntry, TimesheetFile, format_hm, save_timesheet};
+use crate::watcher::{FileWatch, WatchEvent};
 
 // ---------------------------------------------------------------------------
 // Enums & small types
@@ -237,10 +239,11 @@ struct App {
     edit: Option<EditState>,
     quit_pending: bool,
     status_message: Option<String>,
+    watch: FileWatch,
 }
 
 impl App {
-    fn new(file: TimesheetFile, path: PathBuf) -> Self {
+    fn new(file: TimesheetFile, path: PathBuf, watch_enabled: bool) -> Self {
         let mut all_tags = BTreeSet::new();
         let mut all_projects = BTreeSet::new();
         for entries in file.days.values() {
@@ -253,6 +256,7 @@ impl App {
         }
         let all_tags_vec: Vec<String> = all_tags.iter().cloned().collect();
         let all_projects_vec: Vec<String> = all_projects.iter().cloned().collect();
+        let watch = FileWatch::new(&path, watch_enabled);
 
         let mut app = App {
             file,
@@ -277,6 +281,7 @@ impl App {
             edit: None,
             quit_pending: false,
             status_message: None,
+            watch,
         };
         app.recompute();
         if !app.display_rows.is_empty() {
@@ -627,6 +632,7 @@ impl App {
 
     fn cancel_edit(&mut self) {
         self.edit = None;
+        self.maybe_retry_auto_reload();
     }
 
     fn commit_edit_field(&mut self, advance: bool) {
@@ -672,6 +678,9 @@ impl App {
             None => {
                 self.status_message = Some("Entry not found".to_string());
             }
+        }
+        if self.edit.is_none() {
+            self.maybe_retry_auto_reload();
         }
     }
 
@@ -724,6 +733,7 @@ impl App {
         save_timesheet(&self.path, &self.file)?;
         self.dirty = false;
         self.quit_pending = false;
+        self.watch.note_write(&self.path);
         Ok(())
     }
 
@@ -800,7 +810,40 @@ impl App {
         self.dirty = false;
         self.quit_pending = false;
         self.restore_reload_context(ctx);
+        self.watch.note_write(&self.path);
         Ok(())
+    }
+
+    fn try_auto_reload(&mut self) {
+        if self.edit.is_some() {
+            return;
+        }
+        if self.dirty {
+            self.status_message = Some(
+                "Disk changed — save (s) or discard (q) before reload".to_string(),
+            );
+            return;
+        }
+        match self.reload() {
+            Ok(()) => self.status_message = Some("Reloaded from disk".to_string()),
+            Err(e) => self.status_message = Some(format!("Reload failed: {e}")),
+        }
+    }
+
+    fn maybe_retry_auto_reload(&mut self) {
+        if self.watch.has_unacknowledged_change() && self.edit.is_none() && !self.dirty {
+            self.try_auto_reload();
+        }
+    }
+
+    fn toggle_watch(&mut self) {
+        let enabled = !self.watch.enabled();
+        self.watch.set_enabled(enabled);
+        self.status_message = Some(if enabled {
+            "Watch on".to_string()
+        } else {
+            "Watch off".to_string()
+        });
     }
 
     fn snapshot_reload_context(&self) -> ReloadContext {
@@ -1008,9 +1051,9 @@ impl App {
 // Entry point & event loop
 // ---------------------------------------------------------------------------
 
-pub fn run(file: TimesheetFile, path: PathBuf) -> io::Result<()> {
+pub fn run(file: TimesheetFile, path: PathBuf, watch: bool) -> io::Result<()> {
     let mut terminal = ratatui::init();
-    let result = run_loop(&mut terminal, App::new(file, path));
+    let result = run_loop(&mut terminal, App::new(file, path, watch));
     ratatui::restore();
     result
 }
@@ -1038,34 +1081,37 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
 }
 
 fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
+    const POLL_MS: u64 = 200;
+
     loop {
         terminal.draw(|f| draw(f, &mut app))?;
 
-        if let Event::Key(key) = event::read()? {
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-
-            if app.edit.is_some() {
-                handle_edit_key(&mut app, &key, &Event::Key(key));
-                continue;
-            }
-
-            // `q` and Ctrl-C always quit (with unsaved-changes guard)
-            if key.code == KeyCode::Char('q')
-                || (key.code == KeyCode::Char('c')
-                    && key.modifiers.contains(KeyModifiers::CONTROL))
-            {
-                if app.dirty && !app.quit_pending {
-                    app.quit_pending = true;
-                    app.status_message =
-                        Some("Unsaved changes — press q again to quit".to_string());
+        if event::poll(Duration::from_millis(POLL_MS))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind != KeyEventKind::Press {
                     continue;
                 }
-                return Ok(());
-            }
 
-            match key.code {
+                if app.edit.is_some() {
+                    handle_edit_key(&mut app, &key, &Event::Key(key));
+                    continue;
+                }
+
+                // `q` and Ctrl-C always quit (with unsaved-changes guard)
+                if key.code == KeyCode::Char('q')
+                    || (key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL))
+                {
+                    if app.dirty && !app.quit_pending {
+                        app.quit_pending = true;
+                        app.status_message =
+                            Some("Unsaved changes — press q again to quit".to_string());
+                        continue;
+                    }
+                    return Ok(());
+                }
+
+                match key.code {
                 KeyCode::Esc => match &app.view {
                     TableView::DrillIn(_) => {
                         app.view = TableView::Collapsed;
@@ -1214,7 +1260,18 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                     }
                 }
 
+                KeyCode::Char('W') => {
+                    app.toggle_watch();
+                }
+
                 _ => {}
+            }
+            }
+        }
+
+        if app.watch.enabled() {
+            if let WatchEvent::Changed = app.watch.poll(&app.path) {
+                app.try_auto_reload();
             }
         }
     }
@@ -1520,16 +1577,21 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
     } else {
         match &app.view {
             TableView::Collapsed => {
-                "q:Quit  Tab:Focus  ↑↓:Nav  Space:Expand  Enter:Detail  e:Edit  a/w/d:Date"
+                "q:Quit  Tab:Focus  ↑↓:Nav  Space:Expand  Enter:Detail  e:Edit  a/w/d:Date  W:Watch"
             }
             TableView::DrillIn(_) => {
-                "q:Quit  Esc:Back  ↑↓:Nav  Enter:Edit  n:New  x:Delete  s:Save  e:Ext"
+                "q:Quit  Esc:Back  ↑↓:Nav  Enter:Edit  n:New  x:Delete  s:Save  e:Ext  W:Watch"
             }
         }
     };
 
     let mut spans = vec![
         Span::raw(if app.dirty { " *" } else { "  " }),
+    ];
+    if app.watch.enabled() {
+        spans.push(Span::styled("W● ", Style::default().fg(Color::DarkGray)));
+    }
+    spans.extend([
         Span::raw(" Total: "),
         Span::styled(
             format_hm(total),
@@ -1548,7 +1610,7 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::raw("  │  "),
         Span::styled(hints, Style::default().fg(Color::DarkGray)),
-    ];
+    ]);
 
     if let Some(message) = &app.status_message {
         spans.push(Span::raw("  │  "));

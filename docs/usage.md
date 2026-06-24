@@ -15,6 +15,9 @@ cargo build --release
 # Interactive TUI (default)
 rtime examples/timesheet.yaml
 
+# TUI with automatic reload when the file changes on disk
+rtime --watch examples/timesheet.yaml
+
 # Plain text output
 rtime --plain examples/timesheet.yaml
 
@@ -225,6 +228,7 @@ Press `Esc` or `Backspace` to return to the collapsed view.
 | `a`                   | Date filter: All              | Date filter: All      | same           |
 | `w`                   | Date filter: This week        | Date filter: This week| same           |
 | `d`                   | Date filter: Today            | Date filter: Today    | same           |
+| `W`                   | Toggle file watch on/off      | Toggle file watch on/off | same        |
 
 ### Filters
 
@@ -260,6 +264,17 @@ Additional drill-in keys:
 - `s` — write changes to disk
 
 A `*` in the summary bar indicates unsaved changes. Pressing `q` with unsaved changes requires a second `q` to confirm quitting without saving.
+
+#### File watcher
+
+Use `--watch` (or `-w`) at startup, or press `W` during the session, to enable automatic reload when the YAML file changes on disk. This is useful when editing the file in an external editor without suspending the TUI via `e`.
+
+When watch mode is active, a `W●` indicator appears in the summary bar.
+
+- Changes are detected via file modification time, with a short debounce to handle multi-step editor saves.
+- If you have unsaved in-memory edits (`*`), external changes are not applied automatically — a status warning is shown instead.
+- Saving with `s` does not trigger a spurious reload.
+- Inline field editing is not interrupted; reload is deferred until edit mode ends.
 
 #### External editor
 
@@ -330,7 +345,8 @@ src/
 ├── editor.rs  # External editor resolution, launch, and goto-line helpers
 ├── model.rs   # Data types: TimeEntry, Note, TimesheetFile, format_hm()
 ├── plain.rs   # Plain text rendering (evaluate + print_notes)
-└── tui.rs     # Interactive TUI (ratatui): app state, rendering, event loop
+├── tui.rs     # Interactive TUI (ratatui): app state, rendering, event loop
+└── watcher.rs # File mtime polling for auto-reload in watch mode
 ```
 
 ## Dependencies
