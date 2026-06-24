@@ -10,3 +10,4 @@ serde-saphyr = "0.0.28"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 ratatui = "0.30"
+tui-input = "0.15"

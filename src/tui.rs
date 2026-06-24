@@ -11,8 +11,10 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Table, TableState},
 };
+use tui_input::backend::crossterm::EventHandler;
+use tui_input::Input;
 
-use crate::model::{Note, TimeEntry, TimesheetFile, format_hm};
+use crate::model::{Note, TimeEntry, TimesheetFile, format_hm, save_timesheet};
 
 // ---------------------------------------------------------------------------
 // Enums & small types
@@ -39,6 +41,7 @@ enum TableView {
 
 struct FlatRow {
     date: NaiveDate,
+    entry_index: usize,
     project: String,
     account: String,
     start: String,
@@ -77,6 +80,115 @@ enum FilterKind {
     BillableNo,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditField {
+    Start,
+    End,
+    Break,
+    Billable,
+    Project,
+    Account,
+    Description,
+    Tags,
+}
+
+impl EditField {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Start => "Start",
+            Self::End => "End",
+            Self::Break => "Break (min)",
+            Self::Billable => "Billable",
+            Self::Project => "Project",
+            Self::Account => "Account",
+            Self::Description => "Description",
+            Self::Tags => "Tags",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Start => Self::End,
+            Self::End => Self::Break,
+            Self::Break => Self::Billable,
+            Self::Billable => Self::Project,
+            Self::Project => Self::Account,
+            Self::Account => Self::Description,
+            Self::Description => Self::Tags,
+            Self::Tags => Self::Start,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            Self::Start => Self::Tags,
+            Self::End => Self::Start,
+            Self::Break => Self::End,
+            Self::Billable => Self::Break,
+            Self::Project => Self::Billable,
+            Self::Account => Self::Project,
+            Self::Description => Self::Account,
+            Self::Tags => Self::Description,
+        }
+    }
+
+    fn read(self, entry: &TimeEntry) -> String {
+        match self {
+            Self::Start => entry.start.clone(),
+            Self::End => entry.end_time.clone(),
+            Self::Break => entry.break_mins.to_string(),
+            Self::Billable => entry.billable.to_string(),
+            Self::Project => entry.project.clone(),
+            Self::Account => entry.account.clone(),
+            Self::Description => entry.description.clone(),
+            Self::Tags => entry.tags.join(", "),
+        }
+    }
+
+    fn apply(self, entry: &mut TimeEntry, value: &str) -> Result<(), String> {
+        let value = value.trim();
+        match self {
+            Self::Start | Self::End => {
+                chrono::NaiveTime::parse_from_str(value, "%H:%M")
+                    .map_err(|_| format!("Invalid time '{value}', use HH:MM"))?;
+                if matches!(self, Self::Start) {
+                    entry.start = value.to_string();
+                } else {
+                    entry.end_time = value.to_string();
+                }
+            }
+            Self::Break => {
+                entry.break_mins = value
+                    .parse()
+                    .map_err(|_| format!("Invalid break minutes '{value}'"))?;
+            }
+            Self::Billable => match value.to_ascii_lowercase().as_str() {
+                "true" | "yes" | "1" => entry.billable = true,
+                "false" | "no" | "0" => entry.billable = false,
+                _ => return Err(format!("Invalid billable value '{value}'")),
+            },
+            Self::Project => entry.project = value.to_string(),
+            Self::Account => entry.account = value.to_string(),
+            Self::Description => entry.description = value.to_string(),
+            Self::Tags => {
+                entry.tags = if value.is_empty() {
+                    Vec::new()
+                } else {
+                    value.split(',').map(|t| t.trim().to_string()).collect()
+                };
+            }
+        }
+        Ok(())
+    }
+}
+
+struct EditState {
+    date: NaiveDate,
+    entry_index: usize,
+    field: EditField,
+    input: Input,
+}
+
 // ---------------------------------------------------------------------------
 // App state
 // ---------------------------------------------------------------------------
@@ -105,6 +217,11 @@ struct App {
     // Reference
     all_tags: Vec<String>,
     all_projects: Vec<String>,
+    // Editing
+    dirty: bool,
+    edit: Option<EditState>,
+    quit_pending: bool,
+    status_message: Option<String>,
 }
 
 impl App {
@@ -141,6 +258,10 @@ impl App {
             display_rows: Vec::new(),
             all_tags: all_tags_vec,
             all_projects: all_projects_vec,
+            dirty: false,
+            edit: None,
+            quit_pending: false,
+            status_message: None,
         };
         app.recompute();
         if !app.display_rows.is_empty() {
@@ -170,12 +291,13 @@ impl App {
                     }
                 }
             }
-            for entry in entries {
+            for (entry_index, entry) in entries.iter().enumerate() {
                 if !self.matches_entry(entry) {
                     continue;
                 }
                 self.filtered_rows.push(FlatRow {
                     date: *date,
+                    entry_index,
                     project: entry.project.clone(),
                     account: entry.account.clone(),
                     start: entry.start.clone(),
@@ -429,6 +551,208 @@ impl App {
         self.recompute();
     }
 
+    fn refresh_metadata(&mut self) {
+        let mut all_tags = BTreeSet::new();
+        let mut all_projects = BTreeSet::new();
+        for entries in self.file.days.values() {
+            for entry in entries {
+                for tag in &entry.tags {
+                    all_tags.insert(tag.clone());
+                }
+                all_projects.insert(entry.project.clone());
+            }
+        }
+        let old_tags: BTreeSet<String> = self.all_tags.iter().cloned().collect();
+        let old_projects: BTreeSet<String> = self.all_projects.iter().cloned().collect();
+        self.all_tags = all_tags.iter().cloned().collect();
+        self.all_projects = all_projects.iter().cloned().collect();
+        // Only auto-enable tags/projects that are brand-new; preserve user's filter choices.
+        for tag in all_tags.difference(&old_tags) {
+            self.active_tags.insert(tag.clone());
+        }
+        for proj in all_projects.difference(&old_projects) {
+            self.active_projects.insert(proj.clone());
+        }
+        // Drop active entries that no longer exist.
+        self.active_tags.retain(|t| all_tags.contains(t));
+        self.active_projects.retain(|p| all_projects.contains(p));
+    }
+
+    fn start_edit(&mut self, date: NaiveDate, filtered_idx: usize) {
+        let Some(entry_index) = self
+            .drill_in_rows(date)
+            .get(filtered_idx)
+            .map(|row| row.entry_index)
+        else {
+            return;
+        };
+        let field = EditField::Start;
+        let value = self
+            .file
+            .days
+            .get(&date)
+            .and_then(|entries| entries.get(entry_index))
+            .map(|entry| field.read(entry))
+            .unwrap_or_default();
+        self.edit = Some(EditState {
+            date,
+            entry_index,
+            field,
+            input: value.into(),
+        });
+    }
+
+    fn cancel_edit(&mut self) {
+        self.edit = None;
+    }
+
+    fn commit_edit_field(&mut self, advance: bool) {
+        let Some(edit) = self.edit.take() else {
+            return;
+        };
+        let value = edit.input.value().to_string();
+        let apply_result = self
+            .file
+            .days
+            .get_mut(&edit.date)
+            .and_then(|entries| entries.get_mut(edit.entry_index))
+            .map(|entry| edit.field.apply(entry, &value));
+
+        match apply_result {
+            Some(Ok(())) => {
+                self.dirty = true;
+                self.quit_pending = false;
+                self.status_message = None;
+                self.refresh_metadata();
+                self.recompute();
+                if advance {
+                    let field = edit.field.next();
+                    let next_value = self
+                        .file
+                        .days
+                        .get(&edit.date)
+                        .and_then(|entries| entries.get(edit.entry_index))
+                        .map(|entry| field.read(entry))
+                        .unwrap_or_default();
+                    self.edit = Some(EditState {
+                        date: edit.date,
+                        entry_index: edit.entry_index,
+                        field,
+                        input: next_value.into(),
+                    });
+                }
+            }
+            Some(Err(err)) => {
+                self.status_message = Some(err);
+                self.edit = Some(edit);
+            }
+            None => {
+                self.status_message = Some("Entry not found".to_string());
+            }
+        }
+    }
+
+    /// Like `commit_edit_field` but moves to the previous field on success.
+    fn commit_edit_field_prev(&mut self) {
+        let Some(edit) = self.edit.take() else {
+            return;
+        };
+        let value = edit.input.value().to_string();
+        let apply_result = self
+            .file
+            .days
+            .get_mut(&edit.date)
+            .and_then(|entries| entries.get_mut(edit.entry_index))
+            .map(|entry| edit.field.apply(entry, &value));
+
+        match apply_result {
+            Some(Ok(())) => {
+                self.dirty = true;
+                self.quit_pending = false;
+                self.status_message = None;
+                self.refresh_metadata();
+                self.recompute();
+                let field = edit.field.prev();
+                let prev_value = self
+                    .file
+                    .days
+                    .get(&edit.date)
+                    .and_then(|entries| entries.get(edit.entry_index))
+                    .map(|entry| field.read(entry))
+                    .unwrap_or_default();
+                self.edit = Some(EditState {
+                    date: edit.date,
+                    entry_index: edit.entry_index,
+                    field,
+                    input: prev_value.into(),
+                });
+            }
+            Some(Err(err)) => {
+                self.status_message = Some(err);
+                self.edit = Some(edit);
+            }
+            None => {
+                self.status_message = Some("Entry not found".to_string());
+            }
+        }
+    }
+
+    fn save(&mut self) -> io::Result<()> {
+        save_timesheet(&self.path, &self.file)?;
+        self.dirty = false;
+        self.quit_pending = false;
+        Ok(())
+    }
+
+    fn add_entry(&mut self, date: NaiveDate) {
+        let entries = self.file.days.entry(date).or_default();
+        entries.push(TimeEntry {
+            project: String::new(),
+            account: String::new(),
+            start: "09:00".to_string(),
+            end_time: "17:00".to_string(),
+            break_mins: 0,
+            billable: true,
+            description: String::new(),
+            tags: Vec::new(),
+        });
+        self.dirty = true;
+        self.quit_pending = false;
+        self.refresh_metadata();
+        self.recompute();
+        let count = self.drill_in_rows(date).len();
+        if count > 0 {
+            self.table_state.select(Some(count - 1));
+        }
+    }
+
+    fn delete_selected_entry(&mut self, date: NaiveDate, filtered_idx: usize) {
+        let Some(entry_index) = self
+            .drill_in_rows(date)
+            .get(filtered_idx)
+            .map(|row| row.entry_index)
+        else {
+            return;
+        };
+        let Some(entries) = self.file.days.get_mut(&date) else {
+            return;
+        };
+        if entry_index >= entries.len() {
+            return;
+        }
+        entries.remove(entry_index);
+        if entries.is_empty() {
+            self.file.days.remove(&date);
+            self.view = TableView::Collapsed;
+            self.edit = None;
+        }
+        self.dirty = true;
+        self.quit_pending = false;
+        self.refresh_metadata();
+        self.recompute();
+        self.clamp_selections();
+    }
+
     fn reload(&mut self) -> io::Result<()> {
         let contents = std::fs::read_to_string(&self.path)?;
         let file: TimesheetFile = serde_saphyr::from_str(&contents)
@@ -454,6 +778,10 @@ impl App {
 
         self.expanded_days.clear();
         self.view = TableView::Collapsed;
+        self.edit = None;
+        self.dirty = false;
+        self.quit_pending = false;
+        self.status_message = None;
         self.recompute();
         if !self.display_rows.is_empty() {
             self.collapsed_table_state.select(Some(0));
@@ -487,6 +815,28 @@ fn open_editor(terminal: &mut DefaultTerminal, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
+    match key.code {
+        KeyCode::Esc => app.cancel_edit(),
+        KeyCode::Enter => app.commit_edit_field(false),
+        KeyCode::Tab => {
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                app.commit_edit_field_prev();
+            } else {
+                app.commit_edit_field(true);
+            }
+        }
+        KeyCode::BackTab => {
+            app.commit_edit_field_prev();
+        }
+        _ => {
+            if let Some(edit) = &mut app.edit {
+                edit.input.handle_event(event);
+            }
+        }
+    }
+}
+
 fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
     loop {
         terminal.draw(|f| draw(f, &mut app))?;
@@ -496,11 +846,22 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                 continue;
             }
 
-            // `q` and Ctrl-C always quit
+            if app.edit.is_some() {
+                handle_edit_key(&mut app, &key, &Event::Key(key));
+                continue;
+            }
+
+            // `q` and Ctrl-C always quit (with unsaved-changes guard)
             if key.code == KeyCode::Char('q')
                 || (key.code == KeyCode::Char('c')
                     && key.modifiers.contains(KeyModifiers::CONTROL))
             {
+                if app.dirty && !app.quit_pending {
+                    app.quit_pending = true;
+                    app.status_message =
+                        Some("Unsaved changes — press q again to quit".to_string());
+                    continue;
+                }
                 return Ok(());
             }
 
@@ -572,14 +933,19 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
 
                 KeyCode::Enter => match app.focus {
                     Panel::Filters => app.toggle_current_filter(),
-                    Panel::Entries => {
-                        if matches!(app.view, TableView::Collapsed) {
+                    Panel::Entries => match &app.view {
+                        TableView::Collapsed => {
                             if let Some(date) = app.selected_day() {
                                 app.view = TableView::DrillIn(date);
                                 app.table_state.select(Some(0));
                             }
                         }
-                    }
+                        TableView::DrillIn(date) => {
+                            if let Some(sel) = app.table_state.selected() {
+                                app.start_edit(*date, sel);
+                            }
+                        }
+                    },
                 },
 
                 KeyCode::Char(' ') => match app.focus {
@@ -614,8 +980,38 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
 
                 KeyCode::Char('e') => {
                     if app.focus == Panel::Entries {
-                        let _ = open_editor(terminal, &app.path);
-                        let _ = app.reload();
+                        if app.dirty {
+                            app.status_message =
+                                Some("Unsaved changes — save first (s) or quit without saving (q)".to_string());
+                        } else {
+                            let _ = open_editor(terminal, &app.path);
+                            let _ = app.reload();
+                        }
+                    }
+                }
+
+                KeyCode::Char('s') => {
+                    match app.save() {
+                        Ok(()) => app.status_message = Some("Saved".to_string()),
+                        Err(e) => app.status_message = Some(format!("Save failed: {e}")),
+                    }
+                }
+
+                KeyCode::Char('n') => {
+                    if app.focus == Panel::Entries {
+                        if let TableView::DrillIn(date) = app.view {
+                            app.add_entry(date);
+                        }
+                    }
+                }
+
+                KeyCode::Char('x') => {
+                    if app.focus == Panel::Entries {
+                        if let TableView::DrillIn(date) = app.view {
+                            if let Some(sel) = app.table_state.selected() {
+                                app.delete_selected_entry(date, sel);
+                            }
+                        }
                     }
                 }
 
@@ -692,6 +1088,9 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
     match &app.view {
         TableView::Collapsed => draw_collapsed_table(f, app, chunks[0]),
         TableView::DrillIn(date) => draw_drill_in_table(f, app, *date, chunks[0]),
+    }
+    if app.edit.is_some() {
+        draw_edit_overlay(f, app, chunks[0]);
     }
     if has_notes {
         draw_notes(f, app, chunks[1]);
@@ -863,6 +1262,29 @@ fn draw_drill_in_table(f: &mut Frame, app: &mut App, date: NaiveDate, area: Rect
     f.render_stateful_widget(table, area, &mut app.table_state);
 }
 
+fn draw_edit_overlay(f: &mut Frame, app: &App, area: Rect) {
+    let Some(edit) = &app.edit else {
+        return;
+    };
+
+    let overlay_area = Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).split(area)[1];
+    let block = Block::default()
+        .title(format!(" Edit: {} ", edit.field.label()))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow));
+
+    let width = overlay_area.width.saturating_sub(3) as usize;
+    let scroll = edit.input.visual_scroll(width);
+    let paragraph = Paragraph::new(edit.input.value())
+        .style(Style::default().fg(Color::White))
+        .scroll((0, scroll as u16))
+        .block(block);
+    f.render_widget(paragraph, overlay_area);
+
+    let x = edit.input.visual_cursor().max(scroll) - scroll + 1;
+    f.set_cursor_position((overlay_area.x + x as u16, overlay_area.y + 1));
+}
+
 fn draw_notes(f: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
         .title(" Notes ")
@@ -894,12 +1316,21 @@ fn draw_notes(f: &mut Frame, app: &App, area: Rect) {
 fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
     let (total, billable, non_billable) = app.summary();
 
-    let hints = match &app.view {
-        TableView::Collapsed => "q:Quit  Tab:Focus  ↑↓:Nav  Space:Expand  Enter:Detail  e:Edit  a/w/d:Date",
-        TableView::DrillIn(_) => "q:Quit  Esc:Back  ↑↓:Nav  e:Edit  a/w/d:Date",
+    let hints = if app.edit.is_some() {
+        "Esc:Cancel  Enter:Save  Tab:Next field  Shift+Tab:Prev"
+    } else {
+        match &app.view {
+            TableView::Collapsed => {
+                "q:Quit  Tab:Focus  ↑↓:Nav  Space:Expand  Enter:Detail  e:Edit  a/w/d:Date"
+            }
+            TableView::DrillIn(_) => {
+                "q:Quit  Esc:Back  ↑↓:Nav  Enter:Edit  n:New  x:Delete  s:Save  e:Ext"
+            }
+        }
     };
 
-    let text = Line::from(vec![
+    let mut spans = vec![
+        Span::raw(if app.dirty { " *" } else { "  " }),
         Span::raw(" Total: "),
         Span::styled(
             format_hm(total),
@@ -918,7 +1349,14 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::raw("  │  "),
         Span::styled(hints, Style::default().fg(Color::DarkGray)),
-    ]);
+    ];
+
+    if let Some(message) = &app.status_message {
+        spans.push(Span::raw("  │  "));
+        spans.push(Span::styled(message.clone(), Style::default().fg(Color::Yellow)));
+    }
+
+    let text = Line::from(spans);
     let bar = Paragraph::new(text).style(Style::default().bg(Color::Black));
     f.render_widget(bar, area);
 }

@@ -29,7 +29,7 @@ main.rs
 
 ### `TimesheetFile`
 
-Root deserialization target. Uses `#[serde(flatten)]` so that date keys and the `notes` key coexist at the same YAML root level without needing a wrapper object:
+Root deserialization target. Uses `#[serde(flatten)]` so that date keys and the `notes` key coexist at the same YAML root level without needing a wrapper object. All types also derive `Serialize` for write-back via `save_timesheet()`.
 
 ```rust
 struct TimesheetFile {
@@ -346,8 +346,11 @@ Navigation keys (`Up`/`Down`/`j`/`k`) act on whichever panel has focus:
 | `Esc` | Quit | Back to collapsed | Quit |
 | `Backspace` | -- | Back to collapsed | -- |
 | `Space` | Toggle accordion expand/collapse | -- | Toggle filter |
-| `Enter` | Drill into selected day | -- | Toggle filter |
+| `Enter` | Drill into selected day | Edit selected entry | Toggle filter |
 | `e` | Open file in `$EDITOR`, reload on exit | same | -- |
+| `n` | -- | Add new entry | -- |
+| `x` | -- | Delete selected entry | -- |
+| `s` | Save to disk | Save to disk | -- |
 | `↑`/`↓`/`j`/`k` | Navigate display rows | Navigate entry rows | Navigate filters |
 
 ### Date Filter Hotkeys
@@ -375,6 +378,50 @@ Two helper functions support the `e` key binding:
 3. Resets filter selections to "all enabled" (since tags/projects may have changed)
 4. Clears `expanded_days` and resets the view to `Collapsed`
 5. Calls `recompute()` to rebuild `filtered_rows`, `day_summaries`, and `display_rows`
+
+### Inline Field Editing
+
+Drill-in view supports in-place editing of individual `TimeEntry` fields without leaving the TUI.
+
+**Data flow:**
+
+```
+Enter on drill-in row
+        │
+        v
+start_edit() — reads field value into tui_input::Input
+        │
+        v
+Edit overlay drawn at bottom of entries panel
+        │
+        v
+User edits → Enter/Tab commits → EditField::apply() → TimeEntry updated in memory
+        │
+        v
+dirty = true, recompute()
+        │
+        v
+s key → save_timesheet() → serde_saphyr::to_string() → fs::write()
+```
+
+**Key types:**
+
+```rust
+enum EditField { Start, End, Break, Billable, Project, Account, Description, Tags }
+
+struct EditState {
+    date: NaiveDate,
+    entry_index: usize,   // index into file.days[date]
+    field: EditField,
+    input: Input,         // from tui-input crate
+}
+```
+
+`FlatRow` carries `entry_index` so filtered drill-in rows map back to the correct `TimeEntry` in `file.days`, even when filters hide other entries.
+
+**Persistence:** `model::save_timesheet()` serializes `TimesheetFile` via `serde_saphyr::to_string()`. All model types derive both `Serialize` and `Deserialize`.
+
+**Dirty tracking:** `App::dirty` is set on any in-memory edit. The summary bar shows `*` when dirty. Quitting with `q` while dirty sets `quit_pending` and requires a second `q` to discard.
 
 ---
 

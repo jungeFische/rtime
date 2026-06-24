@@ -217,8 +217,11 @@ Press `Esc` or `Backspace` to return to the collapsed view.
 | `Tab` / `Shift+Tab`   | Focus: Filters <-> Entries    | Focus: Filters <-> Entries | same      |
 | `↑`/`↓` or `k`/`j`   | Navigate day rows             | Navigate entry rows   | Navigate filters |
 | `Space`               | Expand/collapse selected day  | —                     | Toggle filter  |
-| `Enter`               | Drill into selected day       | —                     | Toggle filter  |
+| `Enter`               | Drill into selected day       | Edit selected entry   | Toggle filter  |
 | `e`                   | Open file in `$EDITOR`        | Open file in `$EDITOR`| —              |
+| `n`                   | —                             | Add new entry         | —              |
+| `x`                   | —                             | Delete selected entry | —              |
+| `s`                   | Save to disk                  | Save to disk          | —              |
 | `a`                   | Date filter: All              | Date filter: All      | same           |
 | `w`                   | Date filter: This week        | Date filter: This week| same           |
 | `d`                   | Date filter: Today            | Date filter: Today    | same           |
@@ -235,6 +238,30 @@ All filters are **live** — the entries table and summary bar update immediatel
 Filters are auto-populated from the data — every unique tag and project found in the YAML file gets its own checkbox, enabled by default.
 
 ### Editing
+
+There are two ways to edit the timesheet from the TUI:
+
+#### Inline field editing (drill-in view)
+
+1. Drill into a day with `Enter`
+2. Select an entry row and press `Enter` again to edit its fields
+3. An input overlay appears at the bottom of the entries panel
+4. Edit the value, then:
+   - `Enter` — save the field and exit edit mode
+   - `Tab` / `Shift+Tab` — save and move to the next / previous field
+   - `Esc` — cancel without saving
+
+Editable fields: start, end, break, billable, project, account, description, tags (comma-separated).
+
+Additional drill-in keys:
+
+- `n` — add a new blank entry to the current day
+- `x` — delete the selected entry
+- `s` — write changes to disk
+
+A `*` in the summary bar indicates unsaved changes. Pressing `q` with unsaved changes requires a second `q` to confirm quitting without saving.
+
+#### External editor
 
 Press `e` (with focus on the entries panel) to open the YAML file in your `$EDITOR`. The TUI suspends while the editor is open. When the editor exits, `rtime` re-reads and re-parses the file, refreshes all derived data (tags, projects, summaries), and resets filters to their defaults.
 
@@ -261,3 +288,4 @@ src/
 | `chrono`       | Date/time parsing and arithmetic           |
 | `clap`         | CLI argument parsing                       |
 | `ratatui`      | Terminal UI framework (crossterm backend)   |
+| `tui-input`    | Text input widget for inline field editing  |
