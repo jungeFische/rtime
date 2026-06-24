@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::path::{Path, PathBuf};
 
 use chrono::{Datelike, Local, NaiveDate};
 use ratatui::{
@@ -82,6 +83,7 @@ enum FilterKind {
 
 struct App {
     file: TimesheetFile,
+    path: PathBuf,
     // Filters
     date_filter: DateFilter,
     active_tags: BTreeSet<String>,
@@ -106,7 +108,7 @@ struct App {
 }
 
 impl App {
-    fn new(file: TimesheetFile) -> Self {
+    fn new(file: TimesheetFile, path: PathBuf) -> Self {
         let mut all_tags = BTreeSet::new();
         let mut all_projects = BTreeSet::new();
         for entries in file.days.values() {
@@ -122,6 +124,7 @@ impl App {
 
         let mut app = App {
             file,
+            path,
             date_filter: DateFilter::All,
             active_tags: all_tags,
             active_projects: all_projects,
@@ -425,17 +428,63 @@ impl App {
         }
         self.recompute();
     }
+
+    fn reload(&mut self) -> io::Result<()> {
+        let contents = std::fs::read_to_string(&self.path)?;
+        let file: TimesheetFile = serde_saphyr::from_str(&contents)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        self.file = file;
+
+        let mut all_tags = BTreeSet::new();
+        let mut all_projects = BTreeSet::new();
+        for entries in self.file.days.values() {
+            for entry in entries {
+                for tag in &entry.tags {
+                    all_tags.insert(tag.clone());
+                }
+                all_projects.insert(entry.project.clone());
+            }
+        }
+        self.all_tags = all_tags.iter().cloned().collect();
+        self.all_projects = all_projects.iter().cloned().collect();
+        self.active_tags = all_tags;
+        self.active_projects = all_projects;
+        self.show_billable = true;
+        self.show_non_billable = true;
+
+        self.expanded_days.clear();
+        self.view = TableView::Collapsed;
+        self.recompute();
+        if !self.display_rows.is_empty() {
+            self.collapsed_table_state.select(Some(0));
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Entry point & event loop
 // ---------------------------------------------------------------------------
 
-pub fn run(file: TimesheetFile) -> io::Result<()> {
+pub fn run(file: TimesheetFile, path: PathBuf) -> io::Result<()> {
     let mut terminal = ratatui::init();
-    let result = run_loop(&mut terminal, App::new(file));
+    let result = run_loop(&mut terminal, App::new(file, path));
     ratatui::restore();
     result
+}
+
+fn open_editor(terminal: &mut DefaultTerminal, path: &Path) -> io::Result<()> {
+    let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
+    ratatui::restore();
+    let status = std::process::Command::new(&editor).arg(path).status()?;
+    *terminal = ratatui::init();
+    if !status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("Editor exited with status {}", status),
+        ));
+    }
+    Ok(())
 }
 
 fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
@@ -561,6 +610,13 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                 KeyCode::Char('d') => {
                     app.date_filter = DateFilter::Today;
                     app.recompute();
+                }
+
+                KeyCode::Char('e') => {
+                    if app.focus == Panel::Entries {
+                        let _ = open_editor(terminal, &app.path);
+                        let _ = app.reload();
+                    }
                 }
 
                 _ => {}
@@ -839,8 +895,8 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
     let (total, billable, non_billable) = app.summary();
 
     let hints = match &app.view {
-        TableView::Collapsed => "q:Quit  Tab:Focus  ↑↓:Nav  Space:Expand  Enter:Detail  a/w/d:Date",
-        TableView::DrillIn(_) => "q:Quit  Esc:Back  ↑↓:Nav  a/w/d:Date",
+        TableView::Collapsed => "q:Quit  Tab:Focus  ↑↓:Nav  Space:Expand  Enter:Detail  e:Edit  a/w/d:Date",
+        TableView::DrillIn(_) => "q:Quit  Esc:Back  ↑↓:Nav  e:Edit  a/w/d:Date",
     };
 
     let text = Line::from(vec![

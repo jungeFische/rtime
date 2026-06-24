@@ -42,7 +42,7 @@ fn main() {
     if cli.plain {
         plain::evaluate(&file);
     } else {
-        if let Err(e) = tui::run(file) {
+        if let Err(e) = tui::run(file, cli.file) {
             eprintln!("TUI error: {}", e);
             process::exit(1);
         }

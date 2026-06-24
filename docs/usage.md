@@ -218,6 +218,7 @@ Press `Esc` or `Backspace` to return to the collapsed view.
 | `↑`/`↓` or `k`/`j`   | Navigate day rows             | Navigate entry rows   | Navigate filters |
 | `Space`               | Expand/collapse selected day  | —                     | Toggle filter  |
 | `Enter`               | Drill into selected day       | —                     | Toggle filter  |
+| `e`                   | Open file in `$EDITOR`        | Open file in `$EDITOR`| —              |
 | `a`                   | Date filter: All              | Date filter: All      | same           |
 | `w`                   | Date filter: This week        | Date filter: This week| same           |
 | `d`                   | Date filter: Today            | Date filter: Today    | same           |
@@ -232,6 +233,12 @@ All filters are **live** — the entries table and summary bar update immediatel
 - **Billable** (checkboxes): Toggle visibility of billable / non-billable entries independently.
 
 Filters are auto-populated from the data — every unique tag and project found in the YAML file gets its own checkbox, enabled by default.
+
+### Editing
+
+Press `e` (with focus on the entries panel) to open the YAML file in your `$EDITOR`. The TUI suspends while the editor is open. When the editor exits, `rtime` re-reads and re-parses the file, refreshes all derived data (tags, projects, summaries), and resets filters to their defaults.
+
+If `$EDITOR` is not set, `vi` is used as the fallback.
 
 ---
 

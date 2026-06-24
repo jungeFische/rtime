@@ -73,7 +73,7 @@ Uses `clap` derive to parse a single positional `file` argument and an optional 
 2. Read YAML file to string
 3. Deserialize into `TimesheetFile`
 4. If `--plain`: call `plain::evaluate(&file)`
-5. Otherwise: call `tui::run(file)` (takes ownership since TUI holds mutable state)
+5. Otherwise: call `tui::run(file, path)` (takes ownership since TUI holds mutable state; path is passed for editor/reload support)
 
 ---
 
@@ -90,16 +90,17 @@ This is the largest module. It follows the standard ratatui pattern: **App state
 ### Entry point
 
 ```rust
-pub fn run(file: TimesheetFile) -> io::Result<()>
+pub fn run(file: TimesheetFile, path: PathBuf) -> io::Result<()>
 ```
 
-Takes ownership of `TimesheetFile`. Initializes the terminal via `ratatui::init()`, runs the event loop, then restores the terminal via `ratatui::restore()` (even on error, since it's called unconditionally after the loop returns).
+Takes ownership of `TimesheetFile` and the file path. The path is stored in `App` so the TUI can re-read the file after editing. Initializes the terminal via `ratatui::init()`, runs the event loop, then restores the terminal via `ratatui::restore()` (even on error, since it's called unconditionally after the loop returns).
 
 ### App State
 
 ```rust
 struct App {
-    file: TimesheetFile,            // original data (immutable after init)
+    file: TimesheetFile,            // parsed data (replaced on reload)
+    path: PathBuf,                  // file path for editor and reload
 
     // Filter state
     date_filter: DateFilter,        // All | ThisWeek | Today
@@ -127,7 +128,7 @@ struct App {
 }
 ```
 
-`App::new()` scans all entries to discover tags and projects, enables all filters, and calls `recompute()` to populate the initial data. The default view is `TableView::Collapsed`.
+`App::new(file, path)` scans all entries to discover tags and projects, enables all filters, stores the file path for later reloading, and calls `recompute()` to populate the initial data. The default view is `TableView::Collapsed`.
 
 ### Table View Modes
 
@@ -310,8 +311,8 @@ draw()
 |                    +--------------------------------------------+
 |                    | NOTES PANEL                                |
 +--------------------+--------------------------------------------+
-| SUMMARY BAR (hints: "q:Quit  Esc:Back  ↑↓:Nav  a/w/d:Date")    |
-+-----------------------------------------------------------------+
+| SUMMARY BAR (hints: "q:Quit  Esc:Back  ↑↓:Nav  e:Edit  a/w/d:Date") |
++----------------------------------------------------------------------+
 ```
 
 ### Event Loop
@@ -346,6 +347,7 @@ Navigation keys (`Up`/`Down`/`j`/`k`) act on whichever panel has focus:
 | `Backspace` | -- | Back to collapsed | -- |
 | `Space` | Toggle accordion expand/collapse | -- | Toggle filter |
 | `Enter` | Drill into selected day | -- | Toggle filter |
+| `e` | Open file in `$EDITOR`, reload on exit | same | -- |
 | `↑`/`↓`/`j`/`k` | Navigate display rows | Navigate entry rows | Navigate filters |
 
 ### Date Filter Hotkeys
@@ -355,6 +357,24 @@ Navigation keys (`Up`/`Down`/`j`/`k`) act on whichever panel has focus:
 - `a` = All (no date filtering)
 - `w` = This week (Monday through Sunday of the current ISO week)
 - `d` = Today only
+
+### Editor Integration
+
+Two helper functions support the `e` key binding:
+
+**`open_editor(terminal, path)`** -- suspends the TUI, spawns the user's `$EDITOR` (falling back to `vi`), and restores the TUI when the editor exits:
+
+1. `ratatui::restore()` — returns the terminal to normal mode (disables raw mode, shows cursor, leaves alternate screen)
+2. `Command::new(editor).arg(path).status()` — blocks until the editor process exits
+3. `*terminal = ratatui::init()` — re-enters raw mode and alternate screen; the terminal variable is reassigned because `init()` returns a new `DefaultTerminal`
+
+**`App::reload()`** -- re-reads the YAML file from disk, re-parses it, and refreshes all derived state:
+
+1. Reads `self.path` from disk and re-parses with `serde_saphyr`
+2. Re-scans all tags and projects from the new data
+3. Resets filter selections to "all enabled" (since tags/projects may have changed)
+4. Clears `expanded_days` and resets the view to `Collapsed`
+5. Calls `recompute()` to rebuild `filtered_rows`, `day_summaries`, and `display_rows`
 
 ---
 
