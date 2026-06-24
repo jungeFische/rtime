@@ -1,3 +1,4 @@
+mod editor;
 mod model;
 mod plain;
 mod tui;

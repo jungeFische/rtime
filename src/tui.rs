@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use chrono::{Datelike, Local, NaiveDate};
 use ratatui::{
@@ -14,6 +14,7 @@ use ratatui::{
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 
+use crate::editor;
 use crate::model::{Note, TimeEntry, TimesheetFile, format_hm, save_timesheet};
 
 // ---------------------------------------------------------------------------
@@ -187,6 +188,20 @@ struct EditState {
     entry_index: usize,
     field: EditField,
     input: Input,
+}
+
+struct ReloadContext {
+    date_filter: DateFilter,
+    active_tags: BTreeSet<String>,
+    active_projects: BTreeSet<String>,
+    show_billable: bool,
+    show_non_billable: bool,
+    known_tags: BTreeSet<String>,
+    known_projects: BTreeSet<String>,
+    view: TableView,
+    expanded_days: BTreeSet<NaiveDate>,
+    selected_date: Option<NaiveDate>,
+    selected_entry_index: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -409,6 +424,14 @@ impl App {
 
     fn collapsed_row_count(&self) -> usize {
         self.display_rows.len()
+    }
+
+    fn drill_in_entry_index(&self, date: NaiveDate, filtered_idx: usize) -> Option<usize> {
+        self.filtered_rows
+            .iter()
+            .filter(|row| row.date == date)
+            .nth(filtered_idx)
+            .map(|row| row.entry_index)
     }
 
     fn drill_in_rows(&self, date: NaiveDate) -> Vec<&FlatRow> {
@@ -754,6 +777,7 @@ impl App {
     }
 
     fn reload(&mut self) -> io::Result<()> {
+        let ctx = self.snapshot_reload_context();
         let contents = std::fs::read_to_string(&self.path)?;
         let file: TimesheetFile = serde_saphyr::from_str(&contents)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -771,22 +795,212 @@ impl App {
         }
         self.all_tags = all_tags.iter().cloned().collect();
         self.all_projects = all_projects.iter().cloned().collect();
-        self.active_tags = all_tags;
-        self.active_projects = all_projects;
-        self.show_billable = true;
-        self.show_non_billable = true;
 
-        self.expanded_days.clear();
-        self.view = TableView::Collapsed;
         self.edit = None;
         self.dirty = false;
         self.quit_pending = false;
-        self.status_message = None;
+        self.restore_reload_context(ctx);
+        Ok(())
+    }
+
+    fn snapshot_reload_context(&self) -> ReloadContext {
+        let (selected_date, selected_entry_index) = match &self.view {
+            TableView::DrillIn(date) => {
+                let entry_index = self
+                    .table_state
+                    .selected()
+                    .and_then(|sel| self.drill_in_entry_index(*date, sel));
+                (Some(*date), entry_index)
+            }
+            TableView::Collapsed => {
+                let Some(sel) = self.collapsed_table_state.selected() else {
+                    return self.base_reload_context(None, None);
+                };
+                match self.display_rows.get(sel) {
+                    Some(DisplayRow::Day(si)) => (
+                        Some(self.day_summaries[*si].date),
+                        None,
+                    ),
+                    Some(DisplayRow::Entry(ri)) => {
+                        let row = &self.filtered_rows[*ri];
+                        (Some(row.date), Some(row.entry_index))
+                    }
+                    None => (None, None),
+                }
+            }
+        };
+
+        self.base_reload_context(selected_date, selected_entry_index)
+    }
+
+    fn base_reload_context(
+        &self,
+        selected_date: Option<NaiveDate>,
+        selected_entry_index: Option<usize>,
+    ) -> ReloadContext {
+        ReloadContext {
+            date_filter: self.date_filter,
+            active_tags: self.active_tags.clone(),
+            active_projects: self.active_projects.clone(),
+            show_billable: self.show_billable,
+            show_non_billable: self.show_non_billable,
+            known_tags: self.all_tags.iter().cloned().collect(),
+            known_projects: self.all_projects.iter().cloned().collect(),
+            view: self.view.clone(),
+            expanded_days: self.expanded_days.clone(),
+            selected_date,
+            selected_entry_index,
+        }
+    }
+
+    fn restore_reload_context(&mut self, ctx: ReloadContext) {
+        self.date_filter = ctx.date_filter;
+        self.show_billable = ctx.show_billable;
+        self.show_non_billable = ctx.show_non_billable;
+
+        self.active_tags = ctx.active_tags;
+        for tag in &self.all_tags {
+            if !ctx.known_tags.contains(tag) {
+                self.active_tags.insert(tag.clone());
+            }
+        }
+
+        self.active_projects = ctx.active_projects;
+        for project in &self.all_projects {
+            if !ctx.known_projects.contains(project) {
+                self.active_projects.insert(project.clone());
+            }
+        }
+
+        self.expanded_days = ctx
+            .expanded_days
+            .into_iter()
+            .filter(|date| self.file.days.contains_key(date))
+            .collect();
+
+        self.view = match ctx.view {
+            TableView::DrillIn(date) if self.file.days.contains_key(&date) => {
+                TableView::DrillIn(date)
+            }
+            _ => TableView::Collapsed,
+        };
+
         self.recompute();
+        self.restore_selection(ctx.selected_date, ctx.selected_entry_index);
+    }
+
+    fn restore_selection(
+        &mut self,
+        selected_date: Option<NaiveDate>,
+        selected_entry_index: Option<usize>,
+    ) {
+        let Some(date) = selected_date else {
+            if !self.display_rows.is_empty() {
+                self.collapsed_table_state.select(Some(0));
+            }
+            return;
+        };
+
+        match self.view {
+            TableView::DrillIn(drill_date) => {
+                if let Some(entry_index) = selected_entry_index {
+                    for (sel, row) in self
+                        .filtered_rows
+                        .iter()
+                        .filter(|row| row.date == drill_date)
+                        .enumerate()
+                    {
+                        if row.entry_index == entry_index {
+                            self.table_state.select(Some(sel));
+                            return;
+                        }
+                    }
+                }
+                if self.drill_in_rows(drill_date).is_empty() {
+                    self.table_state.select(None);
+                } else {
+                    self.table_state.select(Some(0));
+                }
+            }
+            TableView::Collapsed => self.restore_collapsed_selection(date, selected_entry_index),
+        }
+    }
+
+    fn restore_collapsed_selection(
+        &mut self,
+        date: NaiveDate,
+        selected_entry_index: Option<usize>,
+    ) {
+        if let Some(entry_index) = selected_entry_index {
+            for (sel, display_row) in self.display_rows.iter().enumerate() {
+                if let DisplayRow::Entry(ri) = display_row {
+                    let row = &self.filtered_rows[*ri];
+                    if row.date == date && row.entry_index == entry_index {
+                        self.collapsed_table_state.select(Some(sel));
+                        return;
+                    }
+                }
+            }
+        }
+
+        for (sel, display_row) in self.display_rows.iter().enumerate() {
+            if let DisplayRow::Day(si) = display_row {
+                if self.day_summaries[*si].date == date {
+                    self.collapsed_table_state.select(Some(sel));
+                    return;
+                }
+            }
+        }
+
         if !self.display_rows.is_empty() {
             self.collapsed_table_state.select(Some(0));
         }
-        Ok(())
+    }
+
+    fn selected_entry_line(&self) -> Option<usize> {
+        let (date, entry_index) = self.selected_file_entry()?;
+        editor::entry_line_on_disk(&self.path, date, entry_index)
+    }
+
+    fn selected_file_entry(&self) -> Option<(NaiveDate, usize)> {
+        match &self.view {
+            TableView::DrillIn(date) => {
+                let sel = self.table_state.selected()?;
+                let entry_index = self.drill_in_entry_index(*date, sel)?;
+                Some((*date, entry_index))
+            }
+            TableView::Collapsed => {
+                let sel = self.collapsed_table_state.selected()?;
+                match self.display_rows.get(sel)? {
+                    DisplayRow::Entry(ri) => {
+                        let row = self.filtered_rows.get(*ri)?;
+                        Some((row.date, row.entry_index))
+                    }
+                    DisplayRow::Day(si) => {
+                        let date = self.day_summaries.get(*si)?.date;
+                        Some((date, 0))
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_external_editor(&mut self, terminal: &mut DefaultTerminal) {
+        let line = self.selected_entry_line();
+        ratatui::restore();
+        // Let the terminal fully leave the alternate screen before launching a GUI editor.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let result = editor::spawn_editor(&self.path, line);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        *terminal = ratatui::init();
+
+        match result {
+            Ok(()) => match self.reload() {
+                Ok(()) => self.status_message = Some("Reloaded from disk".to_string()),
+                Err(e) => self.status_message = Some(format!("Reload failed: {e}")),
+            },
+            Err(e) => self.status_message = Some(format!("Editor failed: {e}")),
+        }
     }
 }
 
@@ -799,20 +1013,6 @@ pub fn run(file: TimesheetFile, path: PathBuf) -> io::Result<()> {
     let result = run_loop(&mut terminal, App::new(file, path));
     ratatui::restore();
     result
-}
-
-fn open_editor(terminal: &mut DefaultTerminal, path: &Path) -> io::Result<()> {
-    let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
-    ratatui::restore();
-    let status = std::process::Command::new(&editor).arg(path).status()?;
-    *terminal = ratatui::init();
-    if !status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("Editor exited with status {}", status),
-        ));
-    }
-    Ok(())
 }
 
 fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
@@ -984,8 +1184,7 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                             app.status_message =
                                 Some("Unsaved changes — save first (s) or quit without saving (q)".to_string());
                         } else {
-                            let _ = open_editor(terminal, &app.path);
-                            let _ = app.reload();
+                            app.open_external_editor(terminal);
                         }
                     }
                 }

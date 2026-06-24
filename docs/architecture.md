@@ -5,6 +5,7 @@
 ```
 src/
 ├── main.rs     Entry point: CLI parsing, YAML loading, mode dispatch
+├── editor.rs   External editor resolution and launch
 ├── model.rs    Shared data types and helpers
 ├── plain.rs    Plain text output renderer
 └── tui.rs      Interactive terminal UI (ratatui)
@@ -18,6 +19,7 @@ main.rs
   ├── plain.rs    (evaluate)
   └── tui.rs      (run)
           │
+          ├── editor.rs (spawn_editor, entry_line_in_file)
           └── model.rs  (TimesheetFile, TimeEntry, Note, format_hm)
 ```
 
@@ -363,21 +365,22 @@ Navigation keys (`Up`/`Down`/`j`/`k`) act on whichever panel has focus:
 
 ### Editor Integration
 
-Two helper functions support the `e` key binding:
+The `e` key binding uses `src/editor.rs` to resolve and launch the external editor:
 
-**`open_editor(terminal, path)`** -- suspends the TUI, spawns the user's `$EDITOR` (falling back to `vi`), and restores the TUI when the editor exits:
+**`App::open_external_editor(terminal)`** — suspends the TUI, spawns the editor, restores the TUI, and reloads on success:
 
-1. `ratatui::restore()` — returns the terminal to normal mode (disables raw mode, shows cursor, leaves alternate screen)
-2. `Command::new(editor).arg(path).status()` — blocks until the editor process exits
-3. `*terminal = ratatui::init()` — re-enters raw mode and alternate screen; the terminal variable is reassigned because `init()` returns a new `DefaultTerminal`
+1. `ratatui::restore()` — returns the terminal to normal mode
+2. `editor::spawn_editor(path, line)` — resolves `RTIME_EDITOR` → `VISUAL` → `EDITOR` → `vi`, parses the command with `shlex`, auto-appends `--wait` for known GUI editors, adds goto-line args when an entry is selected, and blocks until exit
+3. `*terminal = ratatui::init()` — re-enters raw mode and alternate screen
+4. `App::reload()` on success, or a status-bar error on failure
 
-**`App::reload()`** -- re-reads the YAML file from disk, re-parses it, and refreshes all derived state:
+**`App::reload()`** — re-reads the YAML file from disk and restores UI context:
 
-1. Reads `self.path` from disk and re-parses with `serde_saphyr`
-2. Re-scans all tags and projects from the new data
-3. Resets filter selections to "all enabled" (since tags/projects may have changed)
-4. Clears `expanded_days` and resets the view to `Collapsed`
-5. Calls `recompute()` to rebuild `filtered_rows`, `day_summaries`, and `display_rows`
+1. Snapshots filters, view, expanded days, and selection via `snapshot_reload_context()`
+2. Re-parses the file with `serde_saphyr` and refreshes tag/project metadata
+3. Restores prior filter state; newly discovered tags/projects are enabled by default
+4. Restores drill-in/collapsed view, expanded days, and selection where still valid
+5. Calls `recompute()` to rebuild derived rows and summaries
 
 ### Inline Field Editing
 

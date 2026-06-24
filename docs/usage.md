@@ -263,9 +263,62 @@ A `*` in the summary bar indicates unsaved changes. Pressing `q` with unsaved ch
 
 #### External editor
 
-Press `e` (with focus on the entries panel) to open the YAML file in your `$EDITOR`. The TUI suspends while the editor is open. When the editor exits, `rtime` re-reads and re-parses the file, refreshes all derived data (tags, projects, summaries), and resets filters to their defaults.
+Press `e` (with focus on the entries panel) to open the YAML file in your editor. The TUI suspends while the editor is open. When the editor exits, `rtime` re-reads and re-parses the file, refreshes derived data, and restores your view, filters, and selection where possible.
 
-If `$EDITOR` is not set, `vi` is used as the fallback.
+Editor resolution order:
+
+1. `RTIME_EDITOR` — rtime-specific override
+2. `VISUAL`
+3. `EDITOR`
+4. `vi` (fallback)
+
+The editor command is parsed like a shell command, so flags work directly:
+
+```sh
+export EDITOR="code --wait"
+export RTIME_EDITOR="cursor --wait"
+export EDITOR=nvim
+```
+
+For GUI editors (`code`, `cursor`, `codium`, `subl`), rtime automatically appends `--wait` when it is not already present.
+
+When a day or entry is selected, rtime opens the file at that location:
+
+| Editor | Jump argument |
+|--------|---------------|
+| VS Code / Cursor | `file:line:1` via `--goto` |
+| vim / nvim | `+line` |
+| emacs | `+line:1` |
+| Sublime Text | `file:line` |
+
+Errors (editor not found, non-zero exit, invalid YAML on reload) appear in the status bar.
+
+##### VS Code (macOS)
+
+1. Install the VS Code CLI: **Cmd+Shift+P** → **Shell Command: Install 'code' command in PATH**.
+2. Set `$EDITOR` in your shell config (e.g. `~/.zshrc`):
+
+   ```sh
+   export EDITOR="code --wait"
+   ```
+
+`--wait` blocks until you close the editor tab. rtime adds it automatically if you omit it (`export EDITOR=code`).
+
+On macOS, rtime also adds `--new-window`, launches the editor through the shell, and brings VS Code to the foreground with `open -a`. If VS Code still opens in the background, check whether **Secure Keyboard Entry** is enabled in your terminal (Terminal → Secure Keyboard Entry, or the equivalent in iTerm/Cursor) and turn it off.
+
+##### Cursor
+
+```sh
+export EDITOR="cursor --wait"
+```
+
+Or use `RTIME_EDITOR` if you want a different global `$EDITOR`.
+
+##### Terminal editors
+
+```sh
+export EDITOR=nvim
+```
 
 ---
 
@@ -274,6 +327,7 @@ If `$EDITOR` is not set, `vi` is used as the fallback.
 ```
 src/
 ├── main.rs    # CLI argument parsing (clap), dispatches to plain or TUI
+├── editor.rs  # External editor resolution, launch, and goto-line helpers
 ├── model.rs   # Data types: TimeEntry, Note, TimesheetFile, format_hm()
 ├── plain.rs   # Plain text rendering (evaluate + print_notes)
 └── tui.rs     # Interactive TUI (ratatui): app state, rendering, event loop
