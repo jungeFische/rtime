@@ -1,0 +1,382 @@
+# rtime Developer Documentation
+
+## Module Architecture
+
+```
+src/
+├── main.rs     Entry point: CLI parsing, YAML loading, mode dispatch
+├── model.rs    Shared data types and helpers
+├── plain.rs    Plain text output renderer
+└── tui.rs      Interactive terminal UI (ratatui)
+```
+
+### Dependency graph
+
+```
+main.rs
+  ├── model.rs    (TimesheetFile, TimeEntry, Note)
+  ├── plain.rs    (evaluate)
+  └── tui.rs      (run)
+          │
+          └── model.rs  (TimesheetFile, TimeEntry, Note, format_hm)
+```
+
+`plain.rs` and `tui.rs` are independent of each other -- they both consume `model.rs` types but never reference each other.
+
+---
+
+## `model.rs` -- Data Types
+
+### `TimesheetFile`
+
+Root deserialization target. Uses `#[serde(flatten)]` so that date keys and the `notes` key coexist at the same YAML root level without needing a wrapper object:
+
+```rust
+struct TimesheetFile {
+    notes: Vec<Note>,           // #[serde(default)] -- optional
+    days: BTreeMap<NaiveDate, Vec<TimeEntry>>,  // #[serde(flatten)]
+}
+```
+
+`BTreeMap` is used instead of `HashMap` so days are always in chronological order.
+
+### `TimeEntry`
+
+One row of tracked time. Two fields use `#[serde(rename)]` because their natural YAML key names (`end`, `break`) are Rust reserved keywords:
+
+| Rust field    | YAML key      | Reason for rename          |
+|---------------|---------------|----------------------------|
+| `end_time`    | `end`         | `end` is a Rust keyword    |
+| `break_mins`  | `break`       | `break` is a Rust keyword  |
+
+`billable` defaults to `true` via a custom default function (`default_true`), not `Default::default()` which would give `false`.
+
+### `Note`
+
+An `#[serde(untagged)]` enum that deserializes as either:
+- A bare YAML string -> `Note::Text(String)`
+- A YAML map with `text` + optional `done` -> `Note::Todo { text, done }`
+
+Serde tries variants top-to-bottom, so `Text` is listed first (plain strings are more common).
+
+### `format_hm(minutes) -> String`
+
+Shared helper that converts a minute count to `"Xh YYmin"` format. Used by both `plain.rs` and `tui.rs`.
+
+---
+
+## `main.rs` -- CLI Dispatch
+
+Uses `clap` derive to parse a single positional `file` argument and an optional `--plain` flag. The flow:
+
+1. Parse CLI args
+2. Read YAML file to string
+3. Deserialize into `TimesheetFile`
+4. If `--plain`: call `plain::evaluate(&file)`
+5. Otherwise: call `tui::run(file)` (takes ownership since TUI holds mutable state)
+
+---
+
+## `plain.rs` -- Plain Text Output
+
+Single public function `evaluate(file: &TimesheetFile)` that iterates days chronologically and prints a formatted report to stdout. Takes `&TimesheetFile` (borrows, read-only).
+
+---
+
+## `tui.rs` -- Interactive Terminal UI
+
+This is the largest module. It follows the standard ratatui pattern: **App state** + **event loop** + **draw functions**.
+
+### Entry point
+
+```rust
+pub fn run(file: TimesheetFile) -> io::Result<()>
+```
+
+Takes ownership of `TimesheetFile`. Initializes the terminal via `ratatui::init()`, runs the event loop, then restores the terminal via `ratatui::restore()` (even on error, since it's called unconditionally after the loop returns).
+
+### App State
+
+```rust
+struct App {
+    file: TimesheetFile,            // original data (immutable after init)
+
+    // Filter state
+    date_filter: DateFilter,        // All | ThisWeek | Today
+    active_tags: BTreeSet<String>,
+    active_projects: BTreeSet<String>,
+    show_billable: bool,
+    show_non_billable: bool,
+
+    // UI state
+    focus: Panel,                   // which panel has keyboard focus
+    filter_cursor: usize,           // cursor position within selectable filter items
+    view: TableView,                // Collapsed | DrillIn(NaiveDate)
+    table_state: TableState,        // scroll/selection for drill-in view
+    collapsed_table_state: TableState, // scroll/selection for collapsed view
+    expanded_days: BTreeSet<NaiveDate>, // accordion-expanded days
+
+    // Derived (recomputed on every filter change)
+    filtered_rows: Vec<FlatRow>,    // all matching entries (flat list)
+    day_summaries: Vec<DaySummary>, // one per date with aggregated totals
+    display_rows: Vec<DisplayRow>,  // interleaved Day + expanded Entry rows
+
+    // Reference data (computed once at init)
+    all_tags: Vec<String>,
+    all_projects: Vec<String>,
+}
+```
+
+`App::new()` scans all entries to discover tags and projects, enables all filters, and calls `recompute()` to populate the initial data. The default view is `TableView::Collapsed`.
+
+### Table View Modes
+
+```rust
+enum TableView {
+    Collapsed,           // day summary rows (default)
+    DrillIn(NaiveDate),  // single day's full entries
+}
+```
+
+- **Collapsed**: the Entries Table shows one `DaySummary` row per day. Days can be accordion-expanded via `Space` to show child `FlatRow` entries inline.
+- **DrillIn**: entered via `Enter`; shows only one day's entries with full columns. `Esc`/`Backspace` returns to Collapsed.
+
+`DisplayRow` is an enum used to build the visual row list for the collapsed table:
+
+```rust
+enum DisplayRow {
+    Day(usize),    // index into day_summaries
+    Entry(usize),  // index into filtered_rows (only for expanded days)
+}
+```
+
+### Filter & Recompute Pipeline
+
+```
+User toggles filter / changes date range
+        │
+        v
+toggle_current_filter() or direct date_filter assignment
+        │
+        v
+recompute()
+   ├── Build filtered_rows:
+   │     For each (date, entries) in file.days:
+   │       ├── Apply date_filter (All / ThisWeek / Today)
+   │       └── For each entry: matches_entry() checks:
+   │             ├── billable vs show_billable / show_non_billable
+   │             ├── project in active_projects?
+   │             └── any tag in active_tags? (entries with no tags always pass)
+   │
+   ├── rebuild_day_summaries():
+   │     Group filtered_rows by date -> Vec<DaySummary>
+   │     Each summary: date, entry_count, total_minutes, billable_minutes, projects
+   │
+   ├── rebuild_display_rows():
+   │     For each DaySummary:
+   │       Push DisplayRow::Day
+   │       If date in expanded_days:
+   │         Push DisplayRow::Entry for each matching filtered_row
+   │
+   └── clamp_selections():
+         Ensure both collapsed_table_state and table_state stay within bounds
+```
+
+`matches_entry()` tag logic: entries without tags are always shown (they can't be filtered by tag). Entries with tags must have at least one tag in `active_tags`.
+
+### Filter Sidebar Rendering
+
+The filter sidebar is a single `List` widget built from `Vec<FilterItem>`. Each item has a `label` (display string) and a `kind` (which filter it controls). The list includes:
+
+- **Section headers** (e.g. "Date Range", "Tags") -- rendered bold+yellow, not selectable
+- **Separator lines** (empty label) -- not selectable
+- **Radio buttons** for date range -- `◉`/`○` markers
+- **Checkboxes** for tags, projects, billable -- `☑`/`☐` markers
+
+`is_selectable_filter()` determines which items the cursor can land on. `selectable_indices()` maps the logical cursor position to the actual item index in the list.
+
+### TUI Layout Tree
+
+The TUI is composed of four named panels. The Entries Table area switches between two renderers depending on `app.view`:
+
+- **Filter Sidebar** (left, 22 cols fixed): Date range radios, tag/project/billable checkboxes.
+- **Entries Table** (right top, fills remaining space): Either collapsed day summaries or drill-in detail view.
+- **Notes Panel** (right bottom, variable height): Read-only list of notes/todos. Hidden when no notes exist.
+- **Summary Bar** (bottom, 1 row): Live totals + context-sensitive key binding hints.
+
+```
+draw()
+  │
+  ├── Layout::vertical ─────────────────────────────────────────────────────
+  │     │
+  │     ├── outer[0]: Min(1) ── main content area
+  │     │     │
+  │     │     ├── Layout::horizontal ────────────────────────────────────────
+  │     │     │     │
+  │     │     │     ├── main[0]: Length(22) ── FILTER SIDEBAR
+  │     │     │     │     │                    draw_filters()
+  │     │     │     │     │
+  │     │     │     │     └── List widget (Block: "Filters", Borders::ALL)
+  │     │     │     │           ├── section headers (bold yellow)
+  │     │     │     │           ├── radio buttons (◉/○) for date range
+  │     │     │     │           └── checkboxes (☑/☐) for tags, projects, billable
+  │     │     │     │
+  │     │     │     └── main[1]: Min(1) ── draw_right()
+  │     │     │           │
+  │     │     │           ├── Layout::vertical ──────────────────────────────
+  │     │     │           │     │
+  │     │     │           │     ├── chunks[0]: Min(1) ── ENTRIES TABLE
+  │     │     │           │     │     │
+  │     │     │           │     │     ├── if Collapsed: draw_collapsed_table()
+  │     │     │           │     │     │     Block: "Days"
+  │     │     │           │     │     │     Uses collapsed_table_state
+  │     │     │           │     │     │     Rows from display_rows:
+  │     │     │           │     │     │       ├── DisplayRow::Day  (bold, ▶/▼ marker)
+  │     │     │           │     │     │       └── DisplayRow::Entry (indented, if expanded)
+  │     │     │           │     │     │
+  │     │     │           │     │     └── if DrillIn(date): draw_drill_in_table()
+  │     │     │           │     │           Block: "Entries — {weekday, dd.mm.yyyy}"
+  │     │     │           │     │           Uses table_state
+  │     │     │           │     │           Rows from filtered_rows where date matches
+  │     │     │           │     │
+  │     │     │           │     └── chunks[1]: Length(N) ── NOTES PANEL
+  │     │     │           │           │                     draw_notes()
+  │     │     │           │           │  (N = min(notes.len + 2, 8), or 0 if no notes)
+  │     │     │           │           │
+  │     │     │           │           └── List widget (Block: "Notes")
+  │     │     │           │                 ├── "• text" for Note::Text
+  │     │     │           │                 └── "☑/☐ text" for Note::Todo
+  │     │     │           │
+  │     │     │
+  │     └── outer[1]: Length(1) ── SUMMARY BAR
+  │           │                    draw_summary()
+  │           │
+  │           └── Paragraph widget (single styled Line)
+  │                 ├── Total (bold white)
+  │                 ├── Billable (green)
+  │                 ├── Non-billable (red)
+  │                 ├── Entry count (dark gray)
+  │                 └── Key hints (context-sensitive, dark gray)
+```
+
+### Visual Mapping -- Collapsed View (default)
+
+```
++--------------------+--------------------------------------------+
+| FILTER SIDEBAR     | DAYS TABLE (collapsed)                     |
+| draw_filters()     | draw_collapsed_table()                     |
+| 22 cols fixed      | Uses collapsed_table_state                 |
+|                    |                                            |
+| Date Range         | Columns:                                   |
+|  ◉ All             |   marker  1 char   (▶ collapsed / ▼ expanded)
+|  ○ This week       |   Date   12 chars  (e.g. "Tue 24.06")     |
+|  ○ Today           |   Entries 9 chars                          |
+|                    |   Total   9 chars                          |
+| Tags               |   Billable 9 chars (green)                 |
+|  ☑ backend         |   Non-bill 9 chars (red)                   |
+|  ☑ frontend        |   Projects remaining (Min 10)              |
+|                    |                                            |
+|                    | Expanded child rows (accordion):           |
+|                    |   indented start-end, net, $, project, desc|
+|                    +--------------------------------------------+
+| Projects           | NOTES PANEL                                |
+|  ☑ Alpha           | draw_notes()                               |
+|  ☑ Beta            |                                            |
+| Billable           |                                            |
+|  ☑ Yes             |                                            |
+|  ☑ No              |                                            |
++--------------------+--------------------------------------------+
+| SUMMARY BAR                                                     |
+| Total | Billable | Non-billable | N entries | key hints         |
++-----------------------------------------------------------------+
+```
+
+### Visual Mapping -- Drill-In View
+
+```
++--------------------+--------------------------------------------+
+| FILTER SIDEBAR     | ENTRIES — Tuesday, 24.06.2026              |
+| (same as above)    | draw_drill_in_table()                      |
+|                    | Uses table_state                           |
+|                    |                                            |
+|                    | Columns:                                   |
+|                    |   Start   5 chars                          |
+|                    |   End     5 chars                          |
+|                    |   Net     9 chars                          |
+|                    |   $       1 char  (✓ green / ✗ red)        |
+|                    |   Project 14 chars                         |
+|                    |   Account 16 chars                         |
+|                    |   Desc    remaining (Min 10)               |
+|                    +--------------------------------------------+
+|                    | NOTES PANEL                                |
++--------------------+--------------------------------------------+
+| SUMMARY BAR (hints: "q:Quit  Esc:Back  ↑↓:Nav  a/w/d:Date")    |
++-----------------------------------------------------------------+
+```
+
+### Event Loop
+
+`run_loop()` is a synchronous blocking loop:
+
+```
+loop {
+    terminal.draw(...)     // render current state
+    event::read()          // block until next input event
+    match key { ... }      // update App state
+}
+```
+
+This is the simplest ratatui pattern. There is no async runtime, no background threads, no tick-based rendering. The screen only redraws when a key is pressed.
+
+### Focus System
+
+Two focusable panels: `Panel::Filters` and `Panel::Entries`. `Tab` / `Shift+Tab` toggles between them. The focused panel gets a cyan border; unfocused panels get dark gray borders.
+
+Navigation keys (`Up`/`Down`/`j`/`k`) act on whichever panel has focus:
+- **Filters**: moves `filter_cursor` through selectable items
+- **Entries (collapsed)**: moves `collapsed_table_state` through display rows (day summaries + expanded entries)
+- **Entries (drill-in)**: moves `table_state` through the single day's entries
+
+### Key Binding Behavior by View
+
+| Key | Collapsed view (Entries focus) | Drill-In view (Entries focus) | Filters focus |
+|---|---|---|---|
+| `q` | Quit | Quit | Quit |
+| `Esc` | Quit | Back to collapsed | Quit |
+| `Backspace` | -- | Back to collapsed | -- |
+| `Space` | Toggle accordion expand/collapse | -- | Toggle filter |
+| `Enter` | Drill into selected day | -- | Toggle filter |
+| `↑`/`↓`/`j`/`k` | Navigate display rows | Navigate entry rows | Navigate filters |
+
+### Date Filter Hotkeys
+
+`a`/`w`/`d` set the date filter directly regardless of focus or view. They call `recompute()` immediately.
+
+- `a` = All (no date filtering)
+- `w` = This week (Monday through Sunday of the current ISO week)
+- `d` = Today only
+
+---
+
+## Adding a New Feature -- Checklist
+
+### Adding a new YAML field
+
+1. Add the field to `TimeEntry` in `model.rs` with appropriate `#[serde(...)]` attributes
+2. If it needs display in plain mode: update `plain.rs` `evaluate()`
+3. If it needs display in TUI: add a column to `draw_table()` (update `widths` array), and include the field in `FlatRow`
+
+### Adding a new filter
+
+1. Add a variant to `FilterKind` enum in `tui.rs`
+2. Add state fields to `App` struct
+3. Add items in `build_filter_items()`
+4. Handle the new kind in `is_selectable_filter()` and `toggle_current_filter()`
+5. Add the filter check in `matches_entry()`
+
+### Adding a new panel
+
+1. Add a variant to `Panel` enum
+2. Update the `Tab`/`BackTab` focus cycling logic in `run_loop()`
+3. Add a `draw_*()` function and wire it into `draw()` layout
+4. Handle navigation keys for the new panel in the key match

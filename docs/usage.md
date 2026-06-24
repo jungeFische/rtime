@@ -1,0 +1,256 @@
+# rtime Usage Guide
+
+rtime is a command-line tool that evaluates YAML-based time tracking files. It provides both an interactive terminal UI (TUI) and a plain text output mode.
+
+## Installation
+
+```bash
+cargo build --release
+# Binary at target/release/rtime
+```
+
+## Quick Start
+
+```bash
+# Interactive TUI (default)
+rtime examples/timesheet.yaml
+
+# Plain text output
+rtime --plain examples/timesheet.yaml
+
+# Help
+rtime --help
+```
+
+---
+
+## YAML File Format
+
+The timesheet file uses dates as top-level keys, each mapping to a list of time entries. An optional `notes` section can be added alongside the date keys.
+
+### Time Entry Fields
+
+| Field         | Type       | Required | Default | Description                          |
+|---------------|------------|----------|---------|--------------------------------------|
+| `project`     | string     | yes      | —       | Project name                         |
+| `account`     | string     | yes      | —       | Billing/cost center code             |
+| `start`       | string     | yes      | —       | Start time (`"HH:MM"`)              |
+| `end`         | string     | yes      | —       | End time (`"HH:MM"`)                |
+| `break`       | integer    | no       | `0`     | Break duration in minutes            |
+| `billable`    | boolean    | no       | `true`  | Whether the entry is billable        |
+| `description` | string     | no       | `""`    | Free-text description of the work    |
+| `tags`        | list       | no       | `[]`    | Tags for categorization              |
+
+### Notes Section
+
+The `notes` key at the root level accepts a list of items. Each item can be either:
+
+- A **plain string** for free-form notes
+- A **todo object** with `text` and an optional `done` flag (defaults to `false`)
+
+### Full Example
+
+```yaml
+---
+2026-06-24:
+  - project: "Projekt Alpha"
+    account: "PRJ-2026-ALPHA"
+    start: "08:00"
+    end: "12:30"
+    break: 30
+    billable: true
+    description: "API Refactoring"
+    tags: [backend]
+  - project: "Intern"
+    account: "INT-ORGA"
+    start: "13:00"
+    end: "14:15"
+    break: 0
+    billable: false
+    description: "Daily Standup"
+
+2026-06-23:
+  - project: "Projekt Alpha"
+    account: "PRJ-2026-ALPHA"
+    start: "09:00"
+    end: "12:00"
+    break: 0
+    billable: true
+    description: "Code Review"
+    tags: [backend]
+
+notes:
+  - "Meeting rescheduled to next week"
+  - text: "Send invoice to client A"
+    done: false
+  - text: "Plan Friday deployment"
+    done: true
+```
+
+### Minimal Entry
+
+Only `project`, `account`, `start`, and `end` are required. Everything else has sensible defaults:
+
+```yaml
+2026-06-24:
+  - project: "Quick Task"
+    account: "MISC"
+    start: "09:00"
+    end: "10:00"
+```
+
+This defaults to `break: 0`, `billable: true`, empty description, no tags.
+
+---
+
+## Plain Text Mode
+
+```bash
+rtime --plain examples/timesheet.yaml
+```
+
+Produces grouped output by date (chronologically sorted), with per-day and grand totals:
+
+```
+═══ Tuesday, 23.06.2026 ═══
+  09:00 – 12:00  3h 00min  ✓ Projekt Alpha (PRJ-2026-ALPHA) [backend]
+                             └─ Code Review
+  ─────────────────────────────────────────
+  Total: 3h 00min  (billable: 3h 00min | non-billable: 0h 00min)
+
+═══ Wednesday, 24.06.2026 ═══
+  08:00 – 12:30  4h 00min  ✓ Projekt Alpha (PRJ-2026-ALPHA) [backend]
+                             └─ API Refactoring
+  13:00 – 14:15  1h 15min  ✗ Intern (INT-ORGA)
+                             └─ Daily Standup
+  ─────────────────────────────────────────
+  Total: 5h 15min  (billable: 4h 00min | non-billable: 1h 15min)
+
+═══════════════════════════════════════════
+Grand total: 8h 15min  (billable: 7h 00min | non-billable: 1h 15min)
+
+📋 Notes
+  • Meeting rescheduled to next week
+  ☐ Send invoice to client A
+  ☑ Plan Friday deployment
+```
+
+- `✓` = billable, `✗` = non-billable
+- Tags shown in brackets after the account
+- Net time = `end - start - break`
+
+---
+
+## Interactive TUI Mode
+
+```bash
+rtime examples/timesheet.yaml
+```
+
+Launches a full-screen terminal interface. The default view is a **collapsed day-summary table**.
+
+### Table View Modes
+
+The Entries Table has three modes:
+
+**1. Collapsed (default)** — one row per day showing summary info:
+
+```
+┌──────────────────┬──────────────────────────────────────────┐
+│ Filters          │ Days                                     │
+│                  │    Date       Entries  Total  Bill  ...  │
+│ Date Range       │ ▶ Tue 24.06   3       7h45   6h30  ...  │
+│  ◉ All           │   Mon 23.06   2       5h30   3h00  ...  │
+│  ○ This week     │                                          │
+│  ○ Today         │                                          │
+│                  ├──────────────────────────────────────────┤
+│ Tags             │ Notes                                    │
+│  ☑ backend       │  • Meeting rescheduled                   │
+│  ☑ frontend      │  ☐ Send invoice                          │
+│                  │  ☑ Plan deployment                       │
+├──────────────────┴──────────────────────────────────────────┤
+│ Total: 13h15  │  Billable: 9h30  │  Non-billable: 3h45     │
+└─────────────────────────────────────────────────────────────┘
+```
+
+**2. Accordion** — press `Space` on a day to expand/collapse its entries inline:
+
+```
+│ ▼ Tue 24.06   3       7h45   6h30  ...   │
+│     08:00 – 12:30   4h00  ✓  Alpha  ...  │
+│     13:00 – 14:15   1h15  ✗  Intern ...  │
+│     14:30 – 17:00   2h30  ✓  Beta   ...  │
+│ ▶ Mon 23.06   2       5h30   3h00  ...    │
+```
+
+Multiple days can be expanded simultaneously. `▼` marks expanded days, `▶` marks collapsed ones.
+
+**3. Drill-In** — press `Enter` on a day to see its full entries in a dedicated view:
+
+```
+│ Entries — Tuesday, 24.06.2026             │
+│ Start  End    Net      $  Project   ...   │
+│ 08:00  12:30  4h 00min ✓  Alpha    ...   │
+│ 13:00  14:15  1h 15min ✗  Intern   ...   │
+│ 14:30  17:00  2h 30min ✓  Beta     ...   │
+```
+
+Press `Esc` or `Backspace` to return to the collapsed view.
+
+### Panels
+
+| Panel          | Description                                                         |
+|----------------|---------------------------------------------------------------------|
+| **Filters**    | Left sidebar with date range, tags, projects, and billable filters  |
+| **Days/Entries** | Collapsed day summaries, accordion-expandable, or drill-in detail |
+| **Notes**      | Read-only list of notes/todos (shown below entries if present)      |
+| **Summary**    | Bottom bar with totals and key binding hints                        |
+
+### Key Bindings
+
+| Key                   | Collapsed / Accordion         | Drill-In              | Filters panel  |
+|-----------------------|-------------------------------|-----------------------|----------------|
+| `q`                   | Quit                          | Quit                  | Quit           |
+| `Esc`                 | Quit                          | Back to collapsed     | Quit           |
+| `Backspace`           | —                             | Back to collapsed     | —              |
+| `Ctrl+C`              | Quit                          | Quit                  | Quit           |
+| `Tab` / `Shift+Tab`   | Focus: Filters <-> Entries    | Focus: Filters <-> Entries | same      |
+| `↑`/`↓` or `k`/`j`   | Navigate day rows             | Navigate entry rows   | Navigate filters |
+| `Space`               | Expand/collapse selected day  | —                     | Toggle filter  |
+| `Enter`               | Drill into selected day       | —                     | Toggle filter  |
+| `a`                   | Date filter: All              | Date filter: All      | same           |
+| `w`                   | Date filter: This week        | Date filter: This week| same           |
+| `d`                   | Date filter: Today            | Date filter: Today    | same           |
+
+### Filters
+
+All filters are **live** — the entries table and summary bar update immediately when any filter changes.
+
+- **Date Range** (radio): Show all dates, only the current week (Mon-Sun), or only today.
+- **Tags** (checkboxes): Toggle individual tags. Only entries with at least one active tag are shown. Entries without tags are always shown.
+- **Projects** (checkboxes): Toggle individual projects.
+- **Billable** (checkboxes): Toggle visibility of billable / non-billable entries independently.
+
+Filters are auto-populated from the data — every unique tag and project found in the YAML file gets its own checkbox, enabled by default.
+
+---
+
+## Project Structure
+
+```
+src/
+├── main.rs    # CLI argument parsing (clap), dispatches to plain or TUI
+├── model.rs   # Data types: TimeEntry, Note, TimesheetFile, format_hm()
+├── plain.rs   # Plain text rendering (evaluate + print_notes)
+└── tui.rs     # Interactive TUI (ratatui): app state, rendering, event loop
+```
+
+## Dependencies
+
+| Crate          | Purpose                                    |
+|----------------|--------------------------------------------|
+| `serde`        | Serialization/deserialization derive macros |
+| `serde-saphyr` | YAML parsing (safe, pure-Rust)             |
+| `chrono`       | Date/time parsing and arithmetic           |
+| `clap`         | CLI argument parsing                       |
+| `ratatui`      | Terminal UI framework (crossterm backend)   |

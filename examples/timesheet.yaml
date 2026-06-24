@@ -1,0 +1,50 @@
+---
+2026-06-24:
+  - project: "Projekt Alpha"
+    account: "PRJ-2026-ALPHA"
+    start: "08:00"
+    end: "12:30"
+    break: 30
+    billable: true
+    description: "API Refactoring"
+    tags: [backend]
+  - project: "Intern"
+    account: "INT-ORGA"
+    start: "13:00"
+    end: "14:15"
+    break: 0
+    billable: false
+    description: "Daily Standup"
+  - project: "Projekt Beta"
+    account: "PRJ-2026-BETA"
+    start: "14:30"
+    end: "17:00"
+    break: 0
+    billable: true
+    description: "Frontend Feature implementiert"
+    tags: [frontend, react]
+
+2026-06-23:
+  - project: "Projekt Alpha"
+    account: "PRJ-2026-ALPHA"
+    start: "09:00"
+    end: "12:00"
+    break: 0
+    billable: true
+    description: "Code Review"
+    tags: [backend]
+  - project: "Weiterbildung"
+    account: "INT-HR"
+    start: "13:00"
+    end: "15:30"
+    break: 0
+    billable: false
+    description: "Rust Workshop"
+    tags: [lernen]
+
+notes:
+  - "Meeting mit Kunde B auf nächste Woche verschoben"
+  - text: "Rechnung an Kunde A senden"
+    done: false
+  - text: "Deploy am Freitag planen"
+    done: true
