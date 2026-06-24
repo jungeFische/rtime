@@ -1,3 +1,4 @@
+mod edit;
 mod editor;
 mod model;
 mod plain;

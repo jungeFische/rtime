@@ -3,18 +3,22 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate, NaiveTime, Timelike};
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Table, TableState},
+    widgets::{Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, TableState},
 };
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 
+use crate::edit::{
+    self, apply_pending_tag_add, build_list_items, clamp_break_minutes, collect_entry_metadata,
+    ordered_selected_tags, parse_time_field, TimeSegment,
+};
 use crate::editor;
 use crate::model::{Note, TimeEntry, TimesheetFile, format_hm, save_timesheet};
 use crate::watcher::{FileWatch, WatchEvent};
@@ -135,19 +139,6 @@ impl EditField {
         }
     }
 
-    fn read(self, entry: &TimeEntry) -> String {
-        match self {
-            Self::Start => entry.start.clone(),
-            Self::End => entry.end_time.clone(),
-            Self::Break => entry.break_mins.to_string(),
-            Self::Billable => entry.billable.to_string(),
-            Self::Project => entry.project.clone(),
-            Self::Account => entry.account.clone(),
-            Self::Description => entry.description.clone(),
-            Self::Tags => entry.tags.join(", "),
-        }
-    }
-
     fn apply(self, entry: &mut TimeEntry, value: &str) -> Result<(), String> {
         let value = value.trim();
         match self {
@@ -161,9 +152,11 @@ impl EditField {
                 }
             }
             Self::Break => {
-                entry.break_mins = value
-                    .parse()
-                    .map_err(|_| format!("Invalid break minutes '{value}'"))?;
+                entry.break_mins = clamp_break_minutes(
+                    value
+                        .parse()
+                        .map_err(|_| format!("Invalid break minutes '{value}'"))?,
+                );
             }
             Self::Billable => match value.to_ascii_lowercase().as_str() {
                 "true" | "yes" | "1" => entry.billable = true,
@@ -174,14 +167,461 @@ impl EditField {
             Self::Account => entry.account = value.to_string(),
             Self::Description => entry.description = value.to_string(),
             Self::Tags => {
-                entry.tags = if value.is_empty() {
-                    Vec::new()
-                } else {
-                    value.split(',').map(|t| t.trim().to_string()).collect()
-                };
+                return Err("tags must be edited with the tag picker".to_string());
             }
         }
         Ok(())
+    }
+
+    fn apply_tags(entry: &mut TimeEntry, tags: Vec<String>) {
+        entry.tags = tags;
+    }
+}
+
+enum EditWidget {
+    Time {
+        time: NaiveTime,
+        segment: TimeSegment,
+        digit_buf: String,
+    },
+    BreakMinutes {
+        minutes: u32,
+        digit_buf: String,
+    },
+    BillableToggle {
+        billable: bool,
+    },
+    ListSelect {
+        items: Vec<String>,
+        cursor: usize,
+        custom: Option<Input>,
+        list_state: ListState,
+    },
+    TagSelect {
+        items: Vec<String>,
+        selected: BTreeSet<String>,
+        tag_order: Vec<String>,
+        cursor: usize,
+        add_input: Option<Input>,
+        list_state: ListState,
+    },
+}
+
+enum CommitPayload {
+    Text(String),
+    Tags(Vec<String>),
+}
+
+impl EditWidget {
+    fn for_field(
+        field: EditField,
+        entry: &TimeEntry,
+        all_projects: &[String],
+        all_tags: &[String],
+        all_accounts: &[String],
+        all_descriptions: &[String],
+    ) -> (Self, Option<String>) {
+        match field {
+            EditField::Start | EditField::End => {
+                let raw = if matches!(field, EditField::Start) {
+                    &entry.start
+                } else {
+                    &entry.end_time
+                };
+                let (time, warn) = parse_time_field(raw);
+                (
+                    Self::Time {
+                        time,
+                        segment: TimeSegment::Hour,
+                        digit_buf: String::new(),
+                    },
+                    warn,
+                )
+            }
+            EditField::Break => (
+                Self::BreakMinutes {
+                    minutes: entry.break_mins,
+                    digit_buf: String::new(),
+                },
+                None,
+            ),
+            EditField::Billable => (
+                Self::BillableToggle {
+                    billable: entry.billable,
+                },
+                None,
+            ),
+            EditField::Project => (Self::list_select(all_projects, &entry.project), None),
+            EditField::Account => (Self::list_select(all_accounts, &entry.account), None),
+            EditField::Description => {
+                (Self::list_select(all_descriptions, &entry.description), None)
+            }
+            EditField::Tags => {
+                let mut items: Vec<String> = all_tags.to_vec();
+                for tag in &entry.tags {
+                    if !items.iter().any(|t| t == tag) {
+                        items.push(tag.clone());
+                    }
+                }
+                let selected: BTreeSet<String> = entry.tags.iter().cloned().collect();
+                (
+                    Self::TagSelect {
+                        items,
+                        selected,
+                        tag_order: entry.tags.clone(),
+                        cursor: 0,
+                        add_input: None,
+                        list_state: ListState::default().with_selected(Some(0)),
+                    },
+                    None,
+                )
+            }
+        }
+    }
+
+    fn list_select(known: &[String], current: &str) -> Self {
+        let (items, cursor) = build_list_items(known, current);
+        let mut list_state = ListState::default();
+        list_state.select(Some(cursor));
+        Self::ListSelect {
+            items,
+            cursor,
+            custom: None,
+            list_state,
+        }
+    }
+
+    fn overlay_height(&self) -> u16 {
+        match self {
+            Self::Time { .. } | Self::BreakMinutes { .. } | Self::BillableToggle { .. } => 3,
+            Self::ListSelect { items, custom, .. } => {
+                if custom.is_some() {
+                    3
+                } else {
+                    (items.len() as u16 + 2).clamp(3, 8)
+                }
+            }
+            Self::TagSelect { items, add_input, .. } => {
+                if add_input.is_some() {
+                    3
+                } else {
+                    (items.len() as u16 + 2).clamp(3, 8)
+                }
+            }
+        }
+    }
+
+    fn commit_payload(&self) -> CommitPayload {
+        match self {
+            Self::Time { time, .. } => CommitPayload::Text(time.format("%H:%M").to_string()),
+            Self::BreakMinutes { minutes, .. } => CommitPayload::Text(minutes.to_string()),
+            Self::BillableToggle { billable } => {
+                CommitPayload::Text(billable.to_string())
+            }
+            Self::ListSelect {
+                items, cursor, custom, ..
+            } => {
+                if let Some(input) = custom {
+                    CommitPayload::Text(input.value().to_string())
+                } else if items.is_empty() {
+                    CommitPayload::Text(String::new())
+                } else {
+                    CommitPayload::Text(items[*cursor].clone())
+                }
+            }
+            Self::TagSelect {
+                items,
+                selected,
+                tag_order,
+                ..
+            } => CommitPayload::Tags(ordered_selected_tags(tag_order, items, selected)),
+        }
+    }
+
+    fn edit_hints(&self) -> &'static str {
+        match self {
+            Self::Time { .. } => {
+                "←→:Segment  ↑↓:Adjust  0-9:Type  Esc:Cancel  Enter:Save  Tab:Next"
+            }
+            Self::BreakMinutes { .. } => {
+                "↑↓:Adjust  0-9:Type  Esc:Cancel  Enter:Save  Tab:Next"
+            }
+            Self::BillableToggle { .. } => {
+                "Space/Arrows:Toggle  Esc:Cancel  Enter:Save  Tab:Next"
+            }
+            Self::ListSelect { custom, .. } => {
+                if custom.is_some() {
+                    "Esc:Back  Enter:Save  Tab:Next"
+                } else {
+                    "↑↓:Select  a:New  Enter:Save  Tab:Next  Esc:Cancel"
+                }
+            }
+            Self::TagSelect { add_input, .. } => {
+                if add_input.is_some() {
+                    "Esc:Back  Enter/Tab:Add tag"
+                } else {
+                    "↑↓:Nav  Space:Toggle  a:Add  Enter:Save  Tab:Next  Esc:Cancel"
+                }
+            }
+        }
+    }
+
+    fn in_submode(&self) -> bool {
+        matches!(
+            self,
+            Self::ListSelect {
+                custom: Some(_),
+                ..
+            } | Self::TagSelect {
+                add_input: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn cancel_submode(&mut self) {
+        match self {
+            Self::ListSelect { custom, .. } => *custom = None,
+            Self::TagSelect { add_input, .. } => *add_input = None,
+            _ => {}
+        }
+    }
+
+    fn flush_submode_input(&mut self) {
+        let Self::TagSelect {
+            items,
+            selected,
+            tag_order,
+            cursor,
+            add_input,
+            list_state,
+            ..
+        } = self
+        else {
+            return;
+        };
+        let Some(input) = add_input.take() else {
+            return;
+        };
+        if let Some(idx) = apply_pending_tag_add(items, selected, tag_order, input.value()) {
+            *cursor = idx;
+            list_state.select(Some(idx));
+        }
+    }
+
+    fn handle_key(&mut self, key: &event::KeyEvent, event: &Event) {
+        match self {
+            Self::Time {
+                time,
+                segment,
+                digit_buf,
+            } => handle_time_key(key, time, segment, digit_buf),
+            Self::BreakMinutes { minutes, digit_buf } => {
+                handle_break_key(key, minutes, digit_buf)
+            }
+            Self::BillableToggle { billable } => handle_billable_key(key, billable),
+            Self::ListSelect {
+                items,
+                cursor,
+                custom,
+                list_state,
+            } => handle_list_select_key(key, event, items, cursor, custom, list_state),
+            Self::TagSelect {
+                items,
+                selected,
+                tag_order,
+                cursor,
+                add_input,
+                list_state,
+                ..
+            } => handle_tag_key(
+                key,
+                event,
+                items,
+                selected,
+                tag_order,
+                cursor,
+                add_input,
+                list_state,
+            ),
+        }
+    }
+}
+
+fn handle_time_key(
+    key: &event::KeyEvent,
+    time: &mut NaiveTime,
+    segment: &mut TimeSegment,
+    digit_buf: &mut String,
+) {
+    match key.code {
+        KeyCode::Left => {
+            *segment = TimeSegment::Hour;
+            digit_buf.clear();
+        }
+        KeyCode::Right => {
+            *segment = TimeSegment::Minute;
+            digit_buf.clear();
+        }
+        KeyCode::Up | KeyCode::Down => {
+            let delta = if key.code == KeyCode::Up { 1 } else { -1 };
+            *time = edit::adjust_time(*time, *segment, delta, key.modifiers.contains(KeyModifiers::SHIFT));
+            digit_buf.clear();
+        }
+        KeyCode::Char(c) if c.is_ascii_digit() => {
+            digit_buf.push(c);
+            if digit_buf.len() > 2 {
+                digit_buf.remove(0);
+            }
+            if let Ok(mut val) = digit_buf.parse::<u32>() {
+                match segment {
+                    TimeSegment::Hour => {
+                        val = val.min(23);
+                        if let Some(t) = time.with_hour(val) {
+                            *time = t;
+                        }
+                    }
+                    TimeSegment::Minute => {
+                        val = val.min(59);
+                        if let Some(t) = time.with_minute(val) {
+                            *time = t;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_break_key(
+    key: &event::KeyEvent,
+    minutes: &mut u32,
+    digit_buf: &mut String,
+) {
+    match key.code {
+        KeyCode::Up | KeyCode::Down => {
+            let step = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                1
+            } else {
+                5
+            };
+            if key.code == KeyCode::Up {
+                *minutes = clamp_break_minutes(minutes.saturating_add(step));
+            } else {
+                *minutes = minutes.saturating_sub(step);
+            }
+            digit_buf.clear();
+        }
+        KeyCode::Char(c) if c.is_ascii_digit() => {
+            digit_buf.push(c);
+            if digit_buf.len() > 3 {
+                digit_buf.remove(0);
+            }
+            if let Ok(val) = digit_buf.parse::<u32>() {
+                *minutes = clamp_break_minutes(val);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_billable_key(key: &event::KeyEvent, billable: &mut bool) {
+    match key.code {
+        KeyCode::Char(' ') | KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => {
+            *billable = !*billable;
+        }
+        _ => {}
+    }
+}
+
+fn handle_list_select_key(
+    key: &event::KeyEvent,
+    event: &Event,
+    items: &mut [String],
+    cursor: &mut usize,
+    custom: &mut Option<Input>,
+    list_state: &mut ListState,
+) {
+    if let Some(input) = custom {
+        input.handle_event(event);
+        return;
+    }
+
+    match key.code {
+        KeyCode::Up if *cursor > 0 => {
+            *cursor -= 1;
+            list_state.select(Some(*cursor));
+        }
+        KeyCode::Down if *cursor + 1 < items.len() => {
+            *cursor += 1;
+            list_state.select(Some(*cursor));
+        }
+        KeyCode::Char('a') => {
+            let current = items.get(*cursor).cloned().unwrap_or_default();
+            *custom = Some(current.into());
+        }
+        _ => {}
+    }
+}
+
+fn handle_tag_key(
+    key: &event::KeyEvent,
+    event: &Event,
+    items: &mut Vec<String>,
+    selected: &mut BTreeSet<String>,
+    tag_order: &mut Vec<String>,
+    cursor: &mut usize,
+    add_input: &mut Option<Input>,
+    list_state: &mut ListState,
+) {
+    if let Some(input) = add_input {
+        if key.code == KeyCode::Enter {
+            if let Some(idx) = apply_pending_tag_add(items, selected, tag_order, input.value()) {
+                *cursor = idx;
+                list_state.select(Some(idx));
+            }
+            *add_input = None;
+            return;
+        }
+        input.handle_event(event);
+        return;
+    }
+
+    match key.code {
+        KeyCode::Up if *cursor > 0 => {
+            *cursor -= 1;
+            list_state.select(Some(*cursor));
+        }
+        KeyCode::Down if *cursor + 1 < items.len() => {
+            *cursor += 1;
+            list_state.select(Some(*cursor));
+        }
+        KeyCode::Char(' ') => {
+            if let Some(tag) = items.get(*cursor).cloned() {
+                if !tag.is_empty() {
+                    if selected.contains(&tag) {
+                        selected.remove(&tag);
+                    } else {
+                        selected.insert(tag);
+                    }
+                }
+            }
+        }
+        KeyCode::Char('a') => {
+            *add_input = Some(String::new().into());
+        }
+        _ => {}
+    }
+}
+
+fn apply_edit_payload(field: EditField, entry: &mut TimeEntry, payload: CommitPayload) -> Result<(), String> {
+    match payload {
+        CommitPayload::Text(value) => field.apply(entry, &value),
+        CommitPayload::Tags(tags) => {
+            EditField::apply_tags(entry, tags);
+            Ok(())
+        }
     }
 }
 
@@ -189,7 +629,7 @@ struct EditState {
     date: NaiveDate,
     entry_index: usize,
     field: EditField,
-    input: Input,
+    widget: EditWidget,
 }
 
 struct ReloadContext {
@@ -234,6 +674,8 @@ struct App {
     // Reference
     all_tags: Vec<String>,
     all_projects: Vec<String>,
+    all_accounts: Vec<String>,
+    all_descriptions: Vec<String>,
     // Editing
     dirty: bool,
     edit: Option<EditState>,
@@ -244,26 +686,16 @@ struct App {
 
 impl App {
     fn new(file: TimesheetFile, path: PathBuf, watch_enabled: bool) -> Self {
-        let mut all_tags = BTreeSet::new();
-        let mut all_projects = BTreeSet::new();
-        for entries in file.days.values() {
-            for entry in entries {
-                for tag in &entry.tags {
-                    all_tags.insert(tag.clone());
-                }
-                all_projects.insert(entry.project.clone());
-            }
-        }
-        let all_tags_vec: Vec<String> = all_tags.iter().cloned().collect();
-        let all_projects_vec: Vec<String> = all_projects.iter().cloned().collect();
+        let (all_tags, all_projects, all_accounts, all_descriptions) =
+            collect_entry_metadata(&file);
         let watch = FileWatch::new(&path, watch_enabled);
 
         let mut app = App {
             file,
             path,
             date_filter: DateFilter::All,
-            active_tags: all_tags,
-            active_projects: all_projects,
+            active_tags: all_tags.clone(),
+            active_projects: all_projects.clone(),
             show_billable: true,
             show_non_billable: true,
             focus: Panel::Entries,
@@ -275,8 +707,10 @@ impl App {
             filtered_rows: Vec::new(),
             day_summaries: Vec::new(),
             display_rows: Vec::new(),
-            all_tags: all_tags_vec,
-            all_projects: all_projects_vec,
+            all_tags: all_tags.iter().cloned().collect(),
+            all_projects: all_projects.iter().cloned().collect(),
+            all_accounts: all_accounts.iter().cloned().collect(),
+            all_descriptions: all_descriptions.iter().cloned().collect(),
             dirty: false,
             edit: None,
             quit_pending: false,
@@ -580,20 +1014,14 @@ impl App {
     }
 
     fn refresh_metadata(&mut self) {
-        let mut all_tags = BTreeSet::new();
-        let mut all_projects = BTreeSet::new();
-        for entries in self.file.days.values() {
-            for entry in entries {
-                for tag in &entry.tags {
-                    all_tags.insert(tag.clone());
-                }
-                all_projects.insert(entry.project.clone());
-            }
-        }
+        let (all_tags, all_projects, all_accounts, all_descriptions) =
+            collect_entry_metadata(&self.file);
         let old_tags: BTreeSet<String> = self.all_tags.iter().cloned().collect();
         let old_projects: BTreeSet<String> = self.all_projects.iter().cloned().collect();
         self.all_tags = all_tags.iter().cloned().collect();
         self.all_projects = all_projects.iter().cloned().collect();
+        self.all_accounts = all_accounts.iter().cloned().collect();
+        self.all_descriptions = all_descriptions.iter().cloned().collect();
         // Only auto-enable tags/projects that are brand-new; preserve user's filter choices.
         for tag in all_tags.difference(&old_tags) {
             self.active_tags.insert(tag.clone());
@@ -615,19 +1043,45 @@ impl App {
             return;
         };
         let field = EditField::Start;
-        let value = self
+        let Some(entry) = self
             .file
             .days
             .get(&date)
             .and_then(|entries| entries.get(entry_index))
-            .map(|entry| field.read(entry))
-            .unwrap_or_default();
-        self.edit = Some(EditState {
-            date,
-            entry_index,
+        else {
+            return;
+        };
+        let (edit, warn) = self.edit_state_for_field(date, entry_index, field, entry);
+        if let Some(msg) = warn {
+            self.status_message = Some(msg);
+        }
+        self.edit = Some(edit);
+    }
+
+    fn edit_state_for_field(
+        &self,
+        date: NaiveDate,
+        entry_index: usize,
+        field: EditField,
+        entry: &TimeEntry,
+    ) -> (EditState, Option<String>) {
+        let (widget, warn) = EditWidget::for_field(
             field,
-            input: value.into(),
-        });
+            entry,
+            &self.all_projects,
+            &self.all_tags,
+            &self.all_accounts,
+            &self.all_descriptions,
+        );
+        (
+            EditState {
+                date,
+                entry_index,
+                field,
+                widget,
+            },
+            warn,
+        )
     }
 
     fn cancel_edit(&mut self) {
@@ -639,13 +1093,13 @@ impl App {
         let Some(edit) = self.edit.take() else {
             return;
         };
-        let value = edit.input.value().to_string();
+        let payload = edit.widget.commit_payload();
         let apply_result = self
             .file
             .days
             .get_mut(&edit.date)
             .and_then(|entries| entries.get_mut(edit.entry_index))
-            .map(|entry| edit.field.apply(entry, &value));
+            .map(|entry| apply_edit_payload(edit.field, entry, payload));
 
         match apply_result {
             Some(Ok(())) => {
@@ -656,19 +1110,23 @@ impl App {
                 self.recompute();
                 if advance {
                     let field = edit.field.next();
-                    let next_value = self
+                    if let Some(entry) = self
                         .file
                         .days
                         .get(&edit.date)
                         .and_then(|entries| entries.get(edit.entry_index))
-                        .map(|entry| field.read(entry))
-                        .unwrap_or_default();
-                    self.edit = Some(EditState {
-                        date: edit.date,
-                        entry_index: edit.entry_index,
-                        field,
-                        input: next_value.into(),
-                    });
+                    {
+                        let (next, warn) = self.edit_state_for_field(
+                            edit.date,
+                            edit.entry_index,
+                            field,
+                            entry,
+                        );
+                        if let Some(msg) = warn {
+                            self.status_message = Some(msg);
+                        }
+                        self.edit = Some(next);
+                    }
                 }
             }
             Some(Err(err)) => {
@@ -689,13 +1147,13 @@ impl App {
         let Some(edit) = self.edit.take() else {
             return;
         };
-        let value = edit.input.value().to_string();
+        let payload = edit.widget.commit_payload();
         let apply_result = self
             .file
             .days
             .get_mut(&edit.date)
             .and_then(|entries| entries.get_mut(edit.entry_index))
-            .map(|entry| edit.field.apply(entry, &value));
+            .map(|entry| apply_edit_payload(edit.field, entry, payload));
 
         match apply_result {
             Some(Ok(())) => {
@@ -705,19 +1163,23 @@ impl App {
                 self.refresh_metadata();
                 self.recompute();
                 let field = edit.field.prev();
-                let prev_value = self
+                if let Some(entry) = self
                     .file
                     .days
                     .get(&edit.date)
                     .and_then(|entries| entries.get(edit.entry_index))
-                    .map(|entry| field.read(entry))
-                    .unwrap_or_default();
-                self.edit = Some(EditState {
-                    date: edit.date,
-                    entry_index: edit.entry_index,
-                    field,
-                    input: prev_value.into(),
-                });
+                {
+                    let (next, warn) = self.edit_state_for_field(
+                        edit.date,
+                        edit.entry_index,
+                        field,
+                        entry,
+                    );
+                    if let Some(msg) = warn {
+                        self.status_message = Some(msg);
+                    }
+                    self.edit = Some(next);
+                }
             }
             Some(Err(err)) => {
                 self.status_message = Some(err);
@@ -726,6 +1188,9 @@ impl App {
             None => {
                 self.status_message = Some("Entry not found".to_string());
             }
+        }
+        if self.edit.is_none() {
+            self.maybe_retry_auto_reload();
         }
     }
 
@@ -793,18 +1258,12 @@ impl App {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         self.file = file;
 
-        let mut all_tags = BTreeSet::new();
-        let mut all_projects = BTreeSet::new();
-        for entries in self.file.days.values() {
-            for entry in entries {
-                for tag in &entry.tags {
-                    all_tags.insert(tag.clone());
-                }
-                all_projects.insert(entry.project.clone());
-            }
-        }
+        let (all_tags, all_projects, all_accounts, all_descriptions) =
+            collect_entry_metadata(&self.file);
         self.all_tags = all_tags.iter().cloned().collect();
         self.all_projects = all_projects.iter().cloned().collect();
+        self.all_accounts = all_accounts.iter().cloned().collect();
+        self.all_descriptions = all_descriptions.iter().cloned().collect();
 
         self.edit = None;
         self.dirty = false;
@@ -1059,24 +1518,55 @@ pub fn run(file: TimesheetFile, path: PathBuf, watch: bool) -> io::Result<()> {
 }
 
 fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
+    if key.code == KeyCode::Esc {
+        if let Some(edit) = &mut app.edit {
+            if edit.widget.in_submode() {
+                edit.widget.cancel_submode();
+                return;
+            }
+        }
+        app.cancel_edit();
+        return;
+    }
+
+    if key.code == KeyCode::Enter {
+        if let Some(edit) = &mut app.edit {
+            if matches!(edit.widget, EditWidget::TagSelect { add_input: Some(_), .. }) {
+                edit.widget.handle_key(key, event);
+                return;
+            }
+        }
+        app.commit_edit_field(false);
+        return;
+    }
+
+    if matches!(
+        key.code,
+        KeyCode::Tab | KeyCode::BackTab
+    ) {
+        if let Some(edit) = &mut app.edit {
+            edit.widget.flush_submode_input();
+        }
+    }
+
     match key.code {
-        KeyCode::Esc => app.cancel_edit(),
-        KeyCode::Enter => app.commit_edit_field(false),
         KeyCode::Tab => {
             if key.modifiers.contains(KeyModifiers::SHIFT) {
                 app.commit_edit_field_prev();
             } else {
                 app.commit_edit_field(true);
             }
+            return;
         }
         KeyCode::BackTab => {
             app.commit_edit_field_prev();
+            return;
         }
-        _ => {
-            if let Some(edit) = &mut app.edit {
-                edit.input.handle_event(event);
-            }
-        }
+        _ => {}
+    }
+
+    if let Some(edit) = &mut app.edit {
+        edit.widget.handle_key(key, event);
     }
 }
 
@@ -1523,22 +2013,155 @@ fn draw_edit_overlay(f: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
-    let overlay_area = Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).split(area)[1];
+    let height = edit.widget.overlay_height();
+    let overlay_area =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).split(area)[1];
     let block = Block::default()
         .title(format!(" Edit: {} ", edit.field.label()))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Yellow));
 
-    let width = overlay_area.width.saturating_sub(3) as usize;
-    let scroll = edit.input.visual_scroll(width);
-    let paragraph = Paragraph::new(edit.input.value())
-        .style(Style::default().fg(Color::White))
-        .scroll((0, scroll as u16))
-        .block(block);
-    f.render_widget(paragraph, overlay_area);
-
-    let x = edit.input.visual_cursor().max(scroll) - scroll + 1;
-    f.set_cursor_position((overlay_area.x + x as u16, overlay_area.y + 1));
+    match &edit.widget {
+        EditWidget::Time {
+            time,
+            segment,
+            ..
+        } => {
+            let h = format!("{:02}", time.hour());
+            let m = format!("{:02}", time.minute());
+            let highlight = Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD);
+            let normal = Style::default().fg(Color::White);
+            let line = match segment {
+                TimeSegment::Hour => Line::from(vec![
+                    Span::styled(format!("[{h}]"), highlight),
+                    Span::styled(":", normal),
+                    Span::styled(m, normal),
+                ]),
+                TimeSegment::Minute => Line::from(vec![
+                    Span::styled(h, normal),
+                    Span::styled(":", normal),
+                    Span::styled(format!("[{m}]"), highlight),
+                ]),
+            };
+            let paragraph = Paragraph::new(line).block(block);
+            f.render_widget(paragraph, overlay_area);
+        }
+        EditWidget::BreakMinutes { minutes, .. } => {
+            let highlight = Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD);
+            let line = Line::from(vec![
+                Span::raw("Break: "),
+                Span::styled(format!("[{minutes}]"), highlight),
+                Span::raw(" min"),
+            ]);
+            let paragraph = Paragraph::new(line).block(block);
+            f.render_widget(paragraph, overlay_area);
+        }
+        EditWidget::BillableToggle { billable } => {
+            let yes_style = if *billable {
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            let no_style = if *billable {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default()
+                    .fg(Color::Red)
+                    .add_modifier(Modifier::BOLD)
+            };
+            let line = Line::from(vec![
+                Span::styled(if *billable { "[Yes]" } else { " Yes " }, yes_style),
+                Span::raw("  "),
+                Span::styled(if *billable { " No " } else { "[No]" }, no_style),
+            ]);
+            let paragraph = Paragraph::new(line).block(block);
+            f.render_widget(paragraph, overlay_area);
+        }
+        EditWidget::ListSelect {
+            items,
+            cursor,
+            custom,
+            list_state,
+        } => {
+            if let Some(input) = custom {
+                let width = overlay_area.width.saturating_sub(2) as usize;
+                let scroll = input.visual_scroll(width);
+                let paragraph = Paragraph::new(input.value())
+                    .style(Style::default().fg(Color::White))
+                    .scroll((0, scroll as u16))
+                    .block(block.title(format!(" Edit: {} (new) ", edit.field.label())));
+                f.render_widget(paragraph, overlay_area);
+                let x = input.visual_cursor().max(scroll) - scroll + 1;
+                f.set_cursor_position((overlay_area.x + x as u16, overlay_area.y + 1));
+            } else {
+                let list_items: Vec<ListItem> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| {
+                        let prefix = if i == *cursor { "▶ " } else { "  " };
+                        let label = if item.is_empty() { "(none)" } else { item.as_str() };
+                        ListItem::new(format!("{prefix}{label}"))
+                    })
+                    .collect();
+                let list = List::new(list_items)
+                    .block(block)
+                    .highlight_style(
+                        Style::default()
+                            .bg(Color::DarkGray)
+                            .add_modifier(Modifier::BOLD),
+                    );
+                let mut state = list_state.clone();
+                state.select(Some(*cursor));
+                f.render_stateful_widget(list, overlay_area, &mut state);
+            }
+        }
+        EditWidget::TagSelect {
+            items,
+            selected,
+            cursor,
+            add_input,
+            list_state,
+            ..
+        } => {
+            if let Some(input) = add_input {
+                let width = overlay_area.width.saturating_sub(2) as usize;
+                let scroll = input.visual_scroll(width);
+                let paragraph = Paragraph::new(input.value())
+                    .style(Style::default().fg(Color::White))
+                    .scroll((0, scroll as u16))
+                    .block(block.title(" Edit: Tags (add) "));
+                f.render_widget(paragraph, overlay_area);
+                let x = input.visual_cursor().max(scroll) - scroll + 1;
+                f.set_cursor_position((overlay_area.x + x as u16, overlay_area.y + 1));
+            } else {
+                let list_items: Vec<ListItem> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, tag)| {
+                        let marker = if selected.contains(tag) { "☑" } else { "☐" };
+                        let prefix = if i == *cursor { "▶" } else { " " };
+                        ListItem::new(format!(" {prefix} {marker} {tag}"))
+                    })
+                    .collect();
+                let list = List::new(list_items)
+                    .block(block.title(" Edit: Tags "))
+                    .highlight_style(
+                        Style::default()
+                            .bg(Color::DarkGray)
+                            .add_modifier(Modifier::BOLD),
+                    );
+                let mut state = list_state.clone();
+                state.select(Some(*cursor));
+                f.render_stateful_widget(list, overlay_area, &mut state);
+            }
+        }
+    }
 }
 
 fn draw_notes(f: &mut Frame, app: &App, area: Rect) {
@@ -1572,8 +2195,8 @@ fn draw_notes(f: &mut Frame, app: &App, area: Rect) {
 fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
     let (total, billable, non_billable) = app.summary();
 
-    let hints = if app.edit.is_some() {
-        "Esc:Cancel  Enter:Save  Tab:Next field  Shift+Tab:Prev"
+    let hints = if let Some(edit) = &app.edit {
+        edit.widget.edit_hints()
     } else {
         match &app.view {
             TableView::Collapsed => {

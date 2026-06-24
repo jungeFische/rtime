@@ -1,0 +1,270 @@
+use std::collections::BTreeSet;
+
+use chrono::{NaiveTime, Timelike};
+
+use crate::model::TimesheetFile;
+
+/// Upper bound for break minutes (one full day).
+pub const MAX_BREAK_MINUTES: u32 = 24 * 60;
+
+pub fn clamp_break_minutes(minutes: u32) -> u32 {
+    minutes.min(MAX_BREAK_MINUTES)
+}
+
+pub fn parse_time_field(raw: &str) -> (NaiveTime, Option<String>) {
+    match NaiveTime::parse_from_str(raw, "%H:%M") {
+        Ok(t) => (t, None),
+        Err(_) => (
+            NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+            Some(format!(
+                "Invalid time '{raw}', use HH:MM — editing as 09:00"
+            )),
+        ),
+    }
+}
+
+pub fn build_list_items(known: &[String], current: &str) -> (Vec<String>, usize) {
+    let mut items = vec![String::new()];
+    for v in known {
+        if !v.is_empty() && !items.iter().any(|x| x == v) {
+            items.push(v.clone());
+        }
+    }
+    if !current.is_empty() && !items.iter().any(|p| p == current) {
+        items.push(current.to_string());
+    }
+    let cursor = items.iter().position(|p| p == current).unwrap_or(0);
+    (items, cursor)
+}
+
+pub fn collect_entry_metadata(
+    file: &TimesheetFile,
+) -> (
+    BTreeSet<String>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+) {
+    let mut tags = BTreeSet::new();
+    let mut projects = BTreeSet::new();
+    let mut accounts = BTreeSet::new();
+    let mut descriptions = BTreeSet::new();
+    for entries in file.days.values() {
+        for entry in entries {
+            for tag in &entry.tags {
+                if !tag.is_empty() {
+                    tags.insert(tag.clone());
+                }
+            }
+            if !entry.project.is_empty() {
+                projects.insert(entry.project.clone());
+            }
+            if !entry.account.is_empty() {
+                accounts.insert(entry.account.clone());
+            }
+            if !entry.description.is_empty() {
+                descriptions.insert(entry.description.clone());
+            }
+        }
+    }
+    (tags, projects, accounts, descriptions)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeSegment {
+    Hour,
+    Minute,
+}
+
+pub fn adjust_time(time: NaiveTime, segment: TimeSegment, delta: i32, fine: bool) -> NaiveTime {
+    match segment {
+        TimeSegment::Hour => {
+            let h = (time.hour() as i32 + delta).rem_euclid(24) as u32;
+            time.with_hour(h).unwrap_or(time)
+        }
+        TimeSegment::Minute => {
+            let step = if fine { 1 } else { 5 };
+            let total = (time.hour() * 60 + time.minute()) as i32 + delta * step;
+            let wrapped = total.rem_euclid(24 * 60) as u32;
+            NaiveTime::from_hms_opt(wrapped / 60, wrapped % 60, 0).unwrap_or(time)
+        }
+    }
+}
+
+pub fn ordered_selected_tags(
+    tag_order: &[String],
+    items: &[String],
+    selected: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut tags: Vec<String> = tag_order
+        .iter()
+        .filter(|t| selected.contains(*t))
+        .cloned()
+        .collect();
+    for t in items {
+        if selected.contains(t) && !tags.iter().any(|x| x == t) {
+            tags.push(t.clone());
+        }
+    }
+    tags
+}
+
+pub fn apply_pending_tag_add(
+    items: &mut Vec<String>,
+    selected: &mut BTreeSet<String>,
+    tag_order: &mut Vec<String>,
+    value: &str,
+) -> Option<usize> {
+    let tag = value.trim().to_string();
+    if tag.is_empty() {
+        return None;
+    }
+    if !items.iter().any(|t| t == &tag) {
+        items.push(tag.clone());
+    }
+    if !tag_order.iter().any(|t| t == &tag) {
+        tag_order.push(tag.clone());
+    }
+    selected.insert(tag);
+    Some(items.len().saturating_sub(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use chrono::NaiveDate;
+
+    use crate::model::TimeEntry;
+
+    fn sample_entry() -> TimeEntry {
+        TimeEntry {
+            project: "Alpha".into(),
+            account: "ACC-1".into(),
+            start: "09:00".into(),
+            end_time: "17:00".into(),
+            break_mins: 30,
+            billable: true,
+            description: "Work".into(),
+            tags: vec!["backend".into(), "dev".into()],
+        }
+    }
+
+    #[test]
+    fn parse_time_field_accepts_valid_hh_mm() {
+        let (t, warn) = parse_time_field("14:30");
+        assert_eq!(t, NaiveTime::from_hms_opt(14, 30, 0).unwrap());
+        assert!(warn.is_none());
+    }
+
+    #[test]
+    fn parse_time_field_warns_on_invalid() {
+        let (t, warn) = parse_time_field("25:99");
+        assert_eq!(t, NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+        assert!(warn.unwrap().contains("25:99"));
+    }
+
+    #[test]
+    fn clamp_break_minutes_caps_at_one_day() {
+        assert_eq!(clamp_break_minutes(30), 30);
+        assert_eq!(clamp_break_minutes(9999), MAX_BREAK_MINUTES);
+    }
+
+    #[test]
+    fn build_list_items_puts_none_first_and_selects_empty_current() {
+        let known = vec!["Beta".into(), "Alpha".into()];
+        let (items, cursor) = build_list_items(&known, "");
+        assert_eq!(items[0], "");
+        assert_eq!(cursor, 0);
+        assert!(items.contains(&"Alpha".to_string()));
+    }
+
+    #[test]
+    fn build_list_items_includes_unknown_current_value() {
+        let known = vec!["Alpha".into()];
+        let (items, cursor) = build_list_items(&known, "Custom");
+        assert_eq!(cursor, items.iter().position(|p| p == "Custom").unwrap());
+    }
+
+    #[test]
+    fn collect_entry_metadata_skips_empty_strings() {
+        let mut days = BTreeMap::new();
+        days.insert(
+            NaiveDate::from_ymd_opt(2026, 6, 24).unwrap(),
+            vec![TimeEntry {
+                project: String::new(),
+                account: String::new(),
+                description: String::new(),
+                tags: vec![String::new(), "dev".into()],
+                ..sample_entry()
+            }],
+        );
+        let file = TimesheetFile {
+            notes: vec![],
+            days,
+        };
+        let (tags, projects, accounts, descriptions) = collect_entry_metadata(&file);
+        assert!(!projects.contains(""));
+        assert!(!accounts.contains(""));
+        assert!(!descriptions.contains(""));
+        assert!(!tags.contains(""));
+        assert!(tags.contains("dev"));
+        assert!(projects.is_empty());
+    }
+
+    #[test]
+    fn adjust_time_minute_step_wraps_midnight() {
+        let t = NaiveTime::from_hms_opt(23, 58, 0).unwrap();
+        let adjusted = adjust_time(t, TimeSegment::Minute, 1, false);
+        assert_eq!(adjusted, NaiveTime::from_hms_opt(0, 3, 0).unwrap());
+    }
+
+    #[test]
+    fn ordered_selected_tags_preserves_entry_order() {
+        let tag_order = vec!["port".into(), "dev".into(), "bench".into()];
+        let items = vec![
+            "backend".into(),
+            "bench".into(),
+            "dev".into(),
+            "port".into(),
+        ];
+        let selected: BTreeSet<String> = ["port", "bench"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            ordered_selected_tags(&tag_order, &items, &selected),
+            vec!["port", "bench"]
+        );
+    }
+
+    #[test]
+    fn ordered_selected_tags_appends_newly_selected() {
+        let tag_order = vec!["dev".into()];
+        let items = vec!["dev".into(), "new".into()];
+        let selected: BTreeSet<String> = ["dev", "new"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            ordered_selected_tags(&tag_order, &items, &selected),
+            vec!["dev", "new"]
+        );
+    }
+
+    #[test]
+    fn apply_pending_tag_add_inserts_and_returns_cursor() {
+        let mut items = vec!["dev".into()];
+        let mut selected = BTreeSet::new();
+        let mut tag_order = vec!["dev".into()];
+        let cursor = apply_pending_tag_add(&mut items, &mut selected, &mut tag_order, "  new  ");
+        assert_eq!(cursor, Some(1));
+        assert!(selected.contains("new"));
+        assert_eq!(tag_order, vec!["dev", "new"]);
+        assert_eq!(items, vec!["dev", "new"]);
+    }
+
+    #[test]
+    fn apply_pending_tag_add_ignores_blank() {
+        let mut items = vec!["dev".into()];
+        let mut selected = BTreeSet::new();
+        let mut tag_order = vec!["dev".into()];
+        assert!(apply_pending_tag_add(&mut items, &mut selected, &mut tag_order, "   ").is_none());
+        assert_eq!(items.len(), 1);
+    }
+}

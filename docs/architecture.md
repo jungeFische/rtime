@@ -130,6 +130,8 @@ struct App {
     // Reference data (computed once at init)
     all_tags: Vec<String>,
     all_projects: Vec<String>,
+    all_accounts: Vec<String>,
+    all_descriptions: Vec<String>,
 
     // Editing
     dirty: bool,
@@ -412,13 +414,13 @@ Drill-in view supports in-place editing of individual `TimeEntry` fields without
 Enter on drill-in row
         │
         v
-start_edit() — reads field value into tui_input::Input
+start_edit() — builds EditWidget for first field
         │
         v
-Edit overlay drawn at bottom of entries panel
+Edit overlay drawn at bottom of entries panel (height varies by widget)
         │
         v
-User edits → Enter/Tab commits → EditField::apply() → TimeEntry updated in memory
+User edits → Enter/Tab commits → EditField::apply() / apply_tags() → TimeEntry updated in memory
         │
         v
 dirty = true, recompute()
@@ -432,13 +434,23 @@ s key → save_timesheet() → serde_saphyr::to_string() → fs::write()
 ```rust
 enum EditField { Start, End, Break, Billable, Project, Account, Description, Tags }
 
+enum EditWidget {
+    Time { time: NaiveTime, segment: TimeSegment, digit_buf: String },
+    BreakMinutes { minutes: u32, digit_buf: String },
+    BillableToggle { billable: bool },
+    ListSelect { items, cursor, custom: Option<Input>, list_state },  // project, account, description
+    TagSelect { items, selected, tag_order, cursor, add_input: Option<Input>, list_state },
+}
+
 struct EditState {
     date: NaiveDate,
     entry_index: usize,   // index into file.days[date]
     field: EditField,
-    input: Input,         // from tui-input crate
+    widget: EditWidget,
 }
 ```
+
+`EditWidget::for_field()` picks the widget from the field type and current entry. List pickers use `App.all_projects`, `App.all_accounts`, `App.all_descriptions`, and tag checkboxes use `App.all_tags` (all derived from file data via `collect_entry_metadata()`). Tags commit via `EditField::apply_tags()` without comma-splitting.
 
 `FlatRow` carries `entry_index` so filtered drill-in rows map back to the correct `TimeEntry` in `file.days`, even when filters hide other entries.
 

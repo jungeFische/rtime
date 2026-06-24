@@ -249,13 +249,25 @@ There are two ways to edit the timesheet from the TUI:
 
 1. Drill into a day with `Enter`
 2. Select an entry row and press `Enter` again to edit its fields
-3. An input overlay appears at the bottom of the entries panel
+3. A field-specific overlay appears at the bottom of the entries panel
 4. Edit the value, then:
    - `Enter` — save the field and exit edit mode
    - `Tab` / `Shift+Tab` — save and move to the next / previous field
-   - `Esc` — cancel without saving
+   - `Esc` — cancel without saving (in project/tag sub-modes, returns to the list first)
 
-Editable fields: start, end, break, billable, project, account, description, tags (comma-separated).
+Editable fields: start, end, break, billable, project, account, description, tags.
+
+Field-specific controls:
+
+| Field | Widget | Keys |
+|-------|--------|------|
+| Start / End | Time stepper (`[HH]:MM`) | `←`/`→` switch hour/minute, `↑`/`↓` adjust (+5 min; Shift: +1 min), `0-9` type digits |
+| Break | Minute stepper | `↑`/`↓` adjust (+5 min; Shift: +1 min), `0-9` type digits |
+| Billable | Yes/No toggle | `Space` or arrow keys toggle |
+| Project / Account / Description | Scrollable list of known values | `↑`/`↓` select, `a` add a new/custom value, `Enter` save |
+| Tags | Checkbox multi-select | `↑`/`↓` navigate, `Space` toggle, `a` add new tag, `Enter` save |
+
+The summary bar shows context-specific key hints while editing.
 
 Additional drill-in keys:
 
