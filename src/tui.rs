@@ -664,6 +664,12 @@ enum AppMessageKind {
     Validation,
 }
 
+enum FieldNavDirection {
+    Stay,
+    Next,
+    Prev,
+}
+
 struct AppMessage {
     kind: AppMessageKind,
     text: String,
@@ -1339,7 +1345,7 @@ impl App {
         self.maybe_retry_auto_reload();
     }
 
-    fn commit_edit_field(&mut self, advance: bool) {
+    fn commit_edit_field(&mut self, dir: FieldNavDirection) {
         let Some(edit) = self.edit.take() else {
             return;
         };
@@ -1357,65 +1363,17 @@ impl App {
                 self.quit_pending = false;
                 self.refresh_metadata();
                 self.recompute();
-                if advance {
-                    let field = edit.field.next();
-                    if let Some(entry) = self
+                let next_field = match dir {
+                    FieldNavDirection::Next => Some(edit.field.next()),
+                    FieldNavDirection::Prev => Some(edit.field.prev()),
+                    FieldNavDirection::Stay => None,
+                };
+                if let Some(field) = next_field
+                    && let Some(entry) = self
                         .file
                         .days
                         .get(&edit.date)
                         .and_then(|entries| entries.get(edit.entry_index))
-                    {
-                        let (next, warn) = self.edit_state_for_field(
-                            edit.date,
-                            edit.entry_index,
-                            field,
-                            entry,
-                        );
-                        if let Some(msg) = warn {
-                            self.push_app_message(AppMessageKind::Warning, msg);
-                        }
-                        self.edit = Some(next);
-                    }
-                }
-            }
-            Some(Err(err)) => {
-                self.push_app_message(AppMessageKind::Error, err);
-                self.edit = Some(edit);
-            }
-            None => {
-                self.push_app_message(AppMessageKind::Error, "Entry not found");
-            }
-        }
-        if self.edit.is_none() {
-            self.maybe_retry_auto_reload();
-        }
-    }
-
-    /// Like `commit_edit_field` but moves to the previous field on success.
-    fn commit_edit_field_prev(&mut self) {
-        let Some(edit) = self.edit.take() else {
-            return;
-        };
-        let payload = edit.widget.commit_payload();
-        let apply_result = self
-            .file
-            .days
-            .get_mut(&edit.date)
-            .and_then(|entries| entries.get_mut(edit.entry_index))
-            .map(|entry| apply_edit_payload(edit.field, entry, payload));
-
-        match apply_result {
-            Some(Ok(())) => {
-                self.dirty = true;
-                self.quit_pending = false;
-                self.refresh_metadata();
-                self.recompute();
-                let field = edit.field.prev();
-                if let Some(entry) = self
-                    .file
-                    .days
-                    .get(&edit.date)
-                    .and_then(|entries| entries.get(edit.entry_index))
                 {
                     let (next, warn) = self.edit_state_for_field(
                         edit.date,
@@ -1782,7 +1740,7 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
                 edit.widget.handle_key(key, event);
                 return;
             }
-        app.commit_edit_field(false);
+        app.commit_edit_field(FieldNavDirection::Stay);
         return;
     }
 
@@ -1797,14 +1755,14 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
     match key.code {
         KeyCode::Tab => {
             if key.modifiers.contains(KeyModifiers::SHIFT) {
-                app.commit_edit_field_prev();
+                app.commit_edit_field(FieldNavDirection::Prev);
             } else {
-                app.commit_edit_field(true);
+                app.commit_edit_field(FieldNavDirection::Next);
             }
             return;
         }
         KeyCode::BackTab => {
-            app.commit_edit_field_prev();
+            app.commit_edit_field(FieldNavDirection::Prev);
             return;
         }
         _ => {}
