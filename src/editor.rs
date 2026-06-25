@@ -144,37 +144,28 @@ fn configure_command(spec: &EditorSpec, path: &Path, line: Option<usize>) -> Com
     }
 
     let mut cmd = Command::new(&spec.program);
+    for arg in &args {
+        cmd.arg(arg);
+    }
 
     if let Some(line) = line {
         match base {
             "code" | "cursor" | "codium" => {
-                for arg in &args {
-                    cmd.arg(arg);
-                }
                 cmd.arg("--goto")
                     .arg(format!("{}:{}:1", abs_path.display(), line));
                 return cmd;
             }
             "vim" | "nvim" | "vi" => {
-                for arg in &args {
-                    cmd.arg(arg);
-                }
                 cmd.arg(format!("+{line}"));
                 cmd.arg(&abs_path);
                 return cmd;
             }
             "emacs" | "emacsclient" => {
-                for arg in &args {
-                    cmd.arg(arg);
-                }
                 cmd.arg(format!("+{line}:1"));
                 cmd.arg(&abs_path);
                 return cmd;
             }
             "subl" | "subl-text" => {
-                for arg in &args {
-                    cmd.arg(arg);
-                }
                 cmd.arg(format!("{}:{line}", abs_path.display()));
                 return cmd;
             }
@@ -182,9 +173,6 @@ fn configure_command(spec: &EditorSpec, path: &Path, line: Option<usize>) -> Com
         }
     }
 
-    for arg in &args {
-        cmd.arg(arg);
-    }
     cmd.arg(abs_path);
     cmd
 }
