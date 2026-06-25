@@ -5,10 +5,15 @@
 ```
 src/
 ├── main.rs     Entry point: CLI parsing, YAML loading, mode dispatch
+├── edit.rs     Edit widget helpers, metadata collection, entry defaults
 ├── editor.rs   External editor resolution and launch
 ├── model.rs    Shared data types and helpers
 ├── plain.rs    Plain text output renderer
-├── tui.rs      Interactive terminal UI (ratatui)
+├── tui/        Interactive terminal UI (ratatui)
+│   ├── mod.rs    Entry point (`run`), `App::new`
+│   ├── state.rs  App state, filters, editing, save/reload
+│   ├── input.rs  Event loop and key handling
+│   └── draw.rs   All rendering
 └── watcher.rs  File modification time polling for auto-reload
 ```
 
@@ -19,14 +24,18 @@ main.rs
   ├── model.rs    (TimesheetFile, TimeEntry, Note)
   ├── plain.rs    (evaluate)
   ├── watcher.rs  (FileWatch)
-  └── tui.rs      (run)
+  └── tui/mod.rs  (run)
           │
+          ├── edit.rs   (EditWidget helpers, last_entry_defaults, collect_entry_metadata)
           ├── editor.rs (spawn_editor, entry_line_in_file)
           ├── model.rs  (TimesheetFile, TimeEntry, Note, format_hm)
+          ├── state.rs  (App, EditState, filters, recompute)
+          ├── input.rs  (run_loop, handle_edit_key)
+          ├── draw.rs   (draw, draw_edit_overlay)
           └── watcher.rs (FileWatch, WatchEvent)
 ```
 
-`plain.rs` and `tui.rs` are independent of each other -- they both consume `model.rs` types but never reference each other.
+`plain.rs` and `tui/` are independent of each other — they both consume `model.rs` types but never reference each other.
 
 ---
 
@@ -66,7 +75,21 @@ Serde tries variants top-to-bottom, so `Text` is listed first (plain strings are
 
 ### `format_hm(minutes) -> String`
 
-Shared helper that converts a minute count to `"Xh YYmin"` format. Used by both `plain.rs` and `tui.rs`.
+Shared helper that converts a minute count to `"Xh YYmin"` format. Used by both `plain.rs` and the TUI draw layer.
+
+---
+
+## `edit.rs` -- Edit Helpers
+
+Shared utilities used by the TUI edit/creation overlay. Kept separate from `tui/state.rs` so widget construction and metadata scanning stay testable without the full App.
+
+| Export | Purpose |
+|--------|---------|
+| `last_entry_defaults(file)` | Returns `EntryDefaults` (project, account, billable, tags) from the chronologically last entry, or empty defaults with `billable: true` |
+| `collect_entry_metadata(file)` | Scans all entries for unique tags, projects, accounts, descriptions |
+| `build_list_items(known, current)` | Builds sorted picker list with blank + custom value |
+| `parse_time_field(raw)` | Parses `HH:MM` with fallback warning |
+| `clamp_break_minutes` / `MAX_BREAK_MINUTES` | Break field bounds |
 
 ---
 
@@ -88,17 +111,18 @@ Single public function `evaluate(file: &TimesheetFile)` that iterates days chron
 
 ---
 
-## `tui.rs` -- Interactive Terminal UI
+## `tui/` -- Interactive Terminal UI
 
-This is the largest module. It follows the standard ratatui pattern: **App state** + **event loop** + **draw functions**.
+The TUI is split across four modules following the standard ratatui pattern: **App state** (`state.rs`) + **event loop** (`input.rs`) + **draw functions** (`draw.rs`), with `mod.rs` as the entry point.
 
 ### Entry point
 
 ```rust
+// tui/mod.rs
 pub fn run(file: TimesheetFile, path: PathBuf, watch: bool) -> io::Result<()>
 ```
 
-Takes ownership of `TimesheetFile` and the file path. The path is stored in `App` so the TUI can re-read the file after editing. The `watch` flag initializes `FileWatch` enabled at startup. Initializes the terminal via `ratatui::init()`, runs the event loop, then restores the terminal via `ratatui::restore()` (even on error, since it's called unconditionally after the loop returns).
+Takes ownership of `TimesheetFile` and the file path. The path is stored in `App` so the TUI can re-read the file after editing. The `watch` flag initializes `FileWatch` enabled at startup. Initializes the terminal via `ratatui::init()`, runs the event loop in `input::run_loop`, then restores the terminal via `ratatui::restore()` (even on error, since it's called unconditionally after the loop returns).
 
 ### App State
 
@@ -387,7 +411,7 @@ Navigation keys (`Up`/`Down`/`j`/`k`) act on whichever panel has focus:
 | `Space` | Toggle accordion expand/collapse | -- | Toggle filter |
 | `Enter` | Drill into selected day | Edit selected entry | Toggle filter |
 | `e` | Open file in `$EDITOR`, reload on exit | same | -- |
-| `n` | -- | Add new entry | -- |
+| `n` | Start creation flow (today as tentative date) | Start creation flow (current day) | -- |
 | `x` | -- | Delete selected entry | -- |
 | `s` | Save to disk | Save to disk | -- |
 | `W` | Toggle file watch | Toggle file watch | Toggle file watch |
@@ -422,9 +446,9 @@ The `e` key binding uses `src/editor.rs` to resolve and launch the external edit
 
 ### Inline Field Editing
 
-Drill-in view supports in-place editing of individual `TimeEntry` fields without leaving the TUI.
+Drill-in view supports in-place editing of individual `TimeEntry` fields without leaving the TUI. Pressing `n` from collapsed or drill-in view opens the same overlay machinery in **creation mode** (see below).
 
-**Data flow:**
+**Data flow (edit existing entry):**
 
 ```
 Enter on drill-in row
@@ -448,9 +472,13 @@ s key → save_timesheet() → serde_saphyr::to_string() → fs::write()
 **Key types:**
 
 ```rust
-enum EditField { Start, End, Break, Billable, Project, Account, Description, Tags }
+enum EditField {
+    Date,  // creation flow only
+    Start, End, Break, Billable, Project, Account, Description, Tags,
+}
 
 enum EditWidget {
+    DateInput { input: Input },  // creation flow only (tui-input)
     Time { time: NaiveTime, segment: TimeSegment, digit_buf: String },
     BreakMinutes { minutes: u32, digit_buf: String },
     BillableToggle { billable: bool },
@@ -463,12 +491,35 @@ struct EditState {
     entry_index: usize,   // index into file.days[date]
     field: EditField,
     widget: EditWidget,
+    creating: bool,       // true = draft entry, not yet dirty
 }
 ```
 
-`EditWidget::for_field()` picks the widget from the field type and current entry. List pickers use `App.all_projects`, `App.all_accounts`, `App.all_descriptions`, and tag checkboxes use `App.all_tags` (all derived from file data via `collect_entry_metadata()`). Tags commit via `EditField::apply_tags()` without comma-splitting.
+`EditWidget::for_field()` (in `state.rs`) picks the widget from the field type and current entry. List pickers use `App.all_projects`, `App.all_accounts`, `App.all_descriptions`, and tag checkboxes use `App.all_tags` (all derived from file data via `edit::collect_entry_metadata()`). Tags commit via `EditField::apply_tags()` without comma-splitting.
 
 `FlatRow` carries `entry_index` so filtered drill-in rows map back to the correct `TimeEntry` in `file.days`, even when filters hide other entries.
+
+### Entry Creation Flow
+
+Pressing `n` calls `App::add_entry_and_start_edit(date)`:
+
+1. Seeds a draft `TimeEntry` via `edit::last_entry_defaults()` — project, account, billable, and tags from the chronologically last entry in the file (or empty defaults with `billable: true` on a blank sheet). Start/end always default to `09:00`–`17:00`.
+2. Inserts the draft into `file.days` without setting `dirty`.
+3. Opens `EditState { creating: true, field: Date, … }`.
+
+Field order during creation: **Date → Start → … → Tags**. `EditField::prev_in_creation_flow()` makes `Shift+Tab` from Start go back to Date instead of wrapping to Tags.
+
+**Date field** (`EditField::Date`): handled as a special branch in `commit_edit_field()` because the date lives in the `BTreeMap` key, not in `TimeEntry`. On confirm:
+- Parses `YYYY-MM-DD`; invalid input stays in edit mode with an error message.
+- If the date changed, `move_draft_entry()` relocates the draft (creates the target day via `Entry::or_default()` if needed).
+- Switches to `TableView::DrillIn(new_date)` and advances to the Start field.
+- Warns if the new date is hidden by the active date filter.
+
+**Finalisation:** `Tab` from Tags with `creating: true` sets `dirty = true` and closes edit mode. `Esc` during creation calls `cancel_edit()`, which removes the draft entry and deletes the day key if it became empty.
+
+Save, external editor, and auto-reload are blocked while `app.edit.is_some()` (including during creation).
+
+See [full-creation-flow.md](full-creation-flow.md) for the original design rationale.
 
 **Persistence:** `model::save_timesheet()` serializes `TimesheetFile` via `serde_saphyr::to_string()`. All model types derive both `Serialize` and `Deserialize`.
 
@@ -486,7 +537,7 @@ struct EditState {
 
 ### Adding a new filter
 
-1. Add a variant to `FilterKind` enum in `tui.rs`
+1. Add a variant to `FilterKind` enum in `state.rs`
 2. Add state fields to `App` struct
 3. Add items in `build_filter_items()`
 4. Handle the new kind in `is_selectable_filter()` and `toggle_current_filter()`

@@ -1,5 +1,7 @@
 # Technical Design Document: Full Creation Flow for `rtime`
 
+> **Status: implemented.** This document describes the original design for the `'n'` creation flow. Subsequent commits extended it with default seeding from the last entry (`edit::last_entry_defaults`) and a **Date** field as the first step (implicit day creation). See [usage.md](usage.md) for the current user-facing behaviour.
+
 ## 1. Executive Summary
 
 `rtime`'s current `'n'` key handler inserts a skeletal `TimeEntry` immediately into the live YAML model and leaves the user to discover the entry and press `Enter` to edit it. This document designs a **Full Creation Flow** that opens the full field-by-field edit UI immediately upon pressing `'n'`, reusing 100% of the existing `EditWidget` machinery, and only committing the entry to the model when the user completes the flow — giving clean rollback semantics on `Esc`.

@@ -30,7 +30,7 @@ cargo install --git git@gitlab.com:your-group/rtime.git --tag v0.1.0
 ## Documentation
 
 - [Installation guide](docs/installation.md) — team install, releases, CI
-- [Usage guide](docs/usage.md) — YAML format, TUI keys, VS Code snippets
+- [Usage guide](docs/usage.md) — YAML format, TUI keys, entry creation flow, VS Code snippets
 - [Architecture](docs/architecture.md) — developer reference
 
 ## License

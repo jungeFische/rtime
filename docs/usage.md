@@ -241,7 +241,7 @@ Press `Esc` or `Backspace` to return to the collapsed view.
 | `Space`               | Expand/collapse selected day  | —                     | Toggle filter  | —              |
 | `Enter`               | Drill into selected day       | Edit selected entry   | Toggle filter  | —              |
 | `e`                   | Open file in `$EDITOR`        | Open file in `$EDITOR`| —              | —              |
-| `n`                   | —                             | Add new entry         | —              | —              |
+| `n`                   | Add new entry (creation flow) | Add new entry (creation flow) | —      | —              |
 | `x`                   | —                             | Delete selected entry | —              | —              |
 | `s`                   | Save to disk                  | Save to disk          | —              | —              |
 | `a`                   | Date filter: All              | Date filter: All      | same           | —              |
@@ -278,6 +278,39 @@ Filters are auto-populated from the data — every unique tag and project found 
 
 There are two ways to edit the timesheet from the TUI:
 
+#### Adding a new entry (creation flow)
+
+Press `n` with focus on the Entries panel — from either the **collapsed day view** or **drill-in view**. This opens a guided, field-by-field **creation flow** that reuses the same edit overlay as inline editing.
+
+- **Collapsed view:** starts with today's date pre-filled (editable).
+- **Drill-in view:** starts with the current day's date pre-filled.
+
+The flow walks through nine fields in order: **Date → Start → End → Break → Billable → Project → Account → Description → Tags**.
+
+**Default values** for a new entry:
+
+| Field | Default |
+|-------|---------|
+| Date | Today (collapsed) or current drill-in day |
+| Start / End | `09:00` – `17:00` |
+| Break | `0` |
+| Project, account, billable, tags | Copied from the chronologically last entry in the file |
+| Description | Empty |
+
+On an empty timesheet, project and account start blank and billable defaults to `true`.
+
+**Draft semantics** — the entry is not committed until you finish the flow:
+
+- In-memory changes during creation do **not** set the dirty flag (`*`) until you complete the last step.
+- `Esc` **discards** the draft entry. If the draft was the only entry on a newly created day, that day is removed from the model.
+- `Tab` / `Shift+Tab` — commit the current field and move to the next / previous field. During creation, `Shift+Tab` from **Start** goes back to **Date** (instead of wrapping to Tags).
+- `Enter` — commit the current field and stay on it.
+- On the **Tags** field, `Tab` **finishes** the entry and marks the timesheet dirty.
+
+**Date field** — type a date in `YYYY-MM-DD` format, then press `Tab` or `Enter` to confirm. Confirming a date that is not yet in the YAML creates that day automatically and switches to drill-in view for it. If the chosen date is hidden by the active date filter (`This week` or `Today`), a warning appears in the messages panel — press `a` to show all dates.
+
+Save (`s`), external editor (`e`), and file-watcher reload are blocked while the creation overlay is open.
+
 #### Inline field editing (drill-in view)
 
 1. Drill into a day with `Enter`
@@ -288,23 +321,24 @@ There are two ways to edit the timesheet from the TUI:
    - `Tab` / `Shift+Tab` — save and move to the next / previous field
    - `Esc` — cancel without saving (in project/tag sub-modes, returns to the list first)
 
-Editable fields: start, end, break, billable, project, account, description, tags.
+Editable fields when editing an existing entry: start, end, break, billable, project, account, description, tags. (The date field is only available during creation.)
 
 Field-specific controls:
 
 | Field | Widget | Keys |
 |-------|--------|------|
+| Date (creation only) | Text input (`YYYY-MM-DD`) | Type date, `Tab`/`Enter` confirm |
 | Start / End | Time stepper (`[HH]:MM`) | `←`/`→` switch hour/minute, `↑`/`↓` adjust (+5 min; Shift: +1 min), `0-9` type digits |
 | Break | Minute stepper | `↑`/`↓` adjust (+5 min; Shift: +1 min), `0-9` type digits |
 | Billable | Yes/No toggle | `Space` or arrow keys toggle |
 | Project / Account / Description | Scrollable list of known values | `↑`/`↓` select, `a` add a new/custom value, `Enter` save |
 | Tags | Checkbox multi-select | `↑`/`↓` navigate, `Space` toggle, `a` add new tag, `Enter` save |
 
-The summary bar shows context-specific key hints while editing.
+The summary bar shows context-specific key hints while editing. During creation, the overlay title reads **Creating Entry** and the Esc hint reads **Discard & cancel**; on the Tags field, Tab is labeled **Finish & save**.
 
 Additional drill-in keys:
 
-- `n` — add a new blank entry to the current day
+- `n` — start the creation flow for a new entry
 - `x` — delete the selected entry
 - `s` — write changes to disk
 
@@ -386,12 +420,17 @@ export EDITOR=nvim
 
 ```
 src/
-├── main.rs    # CLI argument parsing (clap), dispatches to plain or TUI
-├── editor.rs  # External editor resolution, launch, and goto-line helpers
-├── model.rs   # Data types: TimeEntry, Note, TimesheetFile, format_hm()
-├── plain.rs   # Plain text rendering (evaluate + print_notes)
-├── tui.rs     # Interactive TUI (ratatui): app state, rendering, event loop
-└── watcher.rs # File mtime polling for auto-reload in watch mode
+├── main.rs       # CLI argument parsing (clap), dispatches to plain or TUI
+├── edit.rs       # Edit widgets, metadata helpers, last-entry defaults
+├── editor.rs     # External editor resolution, launch, and goto-line helpers
+├── model.rs      # Data types: TimeEntry, Note, TimesheetFile, format_hm()
+├── plain.rs      # Plain text rendering (evaluate + print_notes)
+├── tui/
+│   ├── mod.rs    # Entry point, App::new
+│   ├── state.rs  # App state, filters, editing, persistence
+│   ├── input.rs  # Event loop and key handling
+│   └── draw.rs   # Rendering
+└── watcher.rs    # File mtime polling for auto-reload in watch mode
 ```
 
 ## Dependencies
