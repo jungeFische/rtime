@@ -13,7 +13,8 @@ use tui_input::Input;
 
 use crate::edit::{
     self, apply_pending_tag_add, build_list_items, clamp_break_minutes, collect_entry_metadata,
-    last_entry_defaults, ordered_selected_tags, parse_time_field, TimeSegment,
+    default_entry_times_at, last_entry_defaults, ordered_selected_tags, parse_time_field,
+    TimeSegment,
 };
 use crate::editor;
 use crate::model::{
@@ -1496,15 +1497,16 @@ impl App {
 
     pub(crate) fn add_entry_and_start_edit(&mut self, date: NaiveDate) {
         let defaults = last_entry_defaults(&self.file);
+        let (start, end_time) = default_entry_times_at(Local::now().time());
         let entries = self.file.days.entry(date).or_default();
         entries.push(TimeEntry {
             project: defaults.project,
             account: defaults.account,
-            start: "09:00".to_string(),
-            end_time: "17:00".to_string(),
+            start,
+            end_time,
             break_mins: 0,
             billable: defaults.billable,
-            description: String::new(),
+            description: defaults.description,
             tags: defaults.tags,
         });
         self.refresh_metadata();
@@ -2086,10 +2088,31 @@ mod creation_flow_tests {
         assert_eq!(entry.account, "ACC-1");
         assert!(!entry.billable);
         assert_eq!(entry.tags, vec!["backend", "dev"]);
-        assert_eq!(entry.start, "09:00");
-        assert_eq!(entry.end_time, "17:00");
+        assert_eq!(entry.description, "Prior work");
         assert_eq!(entry.break_mins, 0);
-        assert!(entry.description.is_empty());
+    }
+
+    #[test]
+    fn add_entry_seeds_times_from_rounded_now() {
+        use crate::edit::{default_entry_times_at, round_to_nearest_quarter_hour};
+
+        let now = chrono::Local::now().time();
+        let (expected_start, expected_end) = default_entry_times_at(now);
+        let mut app = test_app();
+        app.view = TableView::DrillIn(DATE);
+        app.add_entry_and_start_edit(DATE);
+
+        let entry = &app.file.days[&DATE][0];
+        assert_eq!(entry.start, expected_start);
+        assert_eq!(entry.end_time, expected_end);
+        assert_eq!(
+            entry.start,
+            format!(
+                "{:02}:{:02}",
+                round_to_nearest_quarter_hour(now).hour(),
+                round_to_nearest_quarter_hour(now).minute()
+            )
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use chrono::{NaiveTime, Timelike};
+use chrono::{Duration, NaiveTime, Timelike};
 
 use crate::model::TimesheetFile;
 
@@ -10,6 +10,7 @@ pub struct EntryDefaults {
     pub project: String,
     pub account: String,
     pub billable: bool,
+    pub description: String,
     pub tags: Vec<String>,
 }
 
@@ -24,6 +25,7 @@ pub fn last_entry_defaults(file: &TimesheetFile) -> EntryDefaults {
             project: e.project.clone(),
             account: e.account.clone(),
             billable: e.billable,
+            description: e.description.clone(),
             tags: e.tags.clone(),
         })
         .unwrap_or_else(|| EntryDefaults {
@@ -32,8 +34,30 @@ pub fn last_entry_defaults(file: &TimesheetFile) -> EntryDefaults {
         })
 }
 
+/// Default span between start and end for a new entry (formerly 09:00–17:00).
+pub const DEFAULT_ENTRY_DURATION_MINS: i64 = 8 * 60;
+
 /// Upper bound for break minutes (one full day).
 pub const MAX_BREAK_MINUTES: u32 = 24 * 60;
+
+/// Rounds `time` to the nearest 15-minute mark (seconds included in the tie-break).
+pub fn round_to_nearest_quarter_hour(time: NaiveTime) -> NaiveTime {
+    let total_mins = time.num_seconds_from_midnight() as f64 / 60.0;
+    let rounded_mins = (total_mins / 15.0).round() as i64 * 15;
+    let wrapped = rounded_mins.rem_euclid(24 * 60) as u32;
+    NaiveTime::from_hms_opt(wrapped / 60, wrapped % 60, 0).unwrap()
+}
+
+fn format_hh_mm(time: NaiveTime) -> String {
+    format!("{:02}:{:02}", time.hour(), time.minute())
+}
+
+/// Start/end strings for a brand-new entry anchored at `now`.
+pub fn default_entry_times_at(now: NaiveTime) -> (String, String) {
+    let start = round_to_nearest_quarter_hour(now);
+    let end = start + Duration::minutes(DEFAULT_ENTRY_DURATION_MINS);
+    (format_hh_mm(start), format_hh_mm(end))
+}
 
 pub fn clamp_break_minutes(minutes: u32) -> u32 {
     minutes.min(MAX_BREAK_MINUTES)
@@ -297,6 +321,23 @@ mod tests {
     }
 
     #[test]
+    fn round_to_nearest_quarter_hour_rounds_to_closest_interval() {
+        let t = |h, m, s| NaiveTime::from_hms_opt(h, m, s).unwrap();
+        assert_eq!(round_to_nearest_quarter_hour(t(10, 7, 0)), t(10, 0, 0));
+        assert_eq!(round_to_nearest_quarter_hour(t(10, 8, 0)), t(10, 15, 0));
+        assert_eq!(round_to_nearest_quarter_hour(t(10, 22, 0)), t(10, 15, 0));
+        assert_eq!(round_to_nearest_quarter_hour(t(10, 23, 0)), t(10, 30, 0));
+    }
+
+    #[test]
+    fn default_entry_times_at_applies_default_duration() {
+        let now = NaiveTime::from_hms_opt(10, 8, 0).unwrap();
+        let (start, end) = default_entry_times_at(now);
+        assert_eq!(start, "10:15");
+        assert_eq!(end, "18:15");
+    }
+
+    #[test]
     fn last_entry_defaults_returns_empty_sheet_fallback() {
         let file = TimesheetFile {
             notes: vec![],
@@ -306,6 +347,7 @@ mod tests {
         assert_eq!(d.project, "");
         assert_eq!(d.account, "");
         assert!(d.billable);
+        assert!(d.description.is_empty());
         assert!(d.tags.is_empty());
     }
 
@@ -349,6 +391,7 @@ mod tests {
         assert_eq!(d.project, "Latest");
         assert_eq!(d.account, "ACC-B");
         assert!(!d.billable);
+        assert_eq!(d.description, "Work");
         assert_eq!(d.tags, vec!["x", "y"]);
     }
 }
