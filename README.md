@@ -1,58 +1,43 @@
-Ja, absolut! Beide Wünsche lassen sich hervorragend in dein bestehendes Setup integrieren.
+# rtime
 
-Das Hinzufügen eines Zeitkontos (z. B. für die interne Leistungsverrechnung oder Buchhaltungscodes wie `PRJ-2026-042`) ist nur ein weiteres Feld im YAML. Für die Auswahl der Projektnamen bietet VS Code ein geniales Feature namens **Snippet Choices**. Damit bekommst du beim Drücken von Tab direkt eine Dropdown-Auswahl im Editor angezeigt.
+A command-line tool for evaluating YAML-based time tracking files. rtime provides an interactive terminal UI (TUI) and a plain-text output mode.
 
-Hier ist das aktualisierte Setup:
+## Quick start
 
----
-
-## 1. Das VS Code Snippet mit Auswahl-Dropdown (Choices)
-Drücke Strg + Shift + P (Mac: Cmd + Shift + P): Preferences: Configure User Snippets
-
-Die Syntax für eine Auswahl in VS Code Snippets lautet `${1|Option1,Option2,Option3|}`.
-
-Öffne deine `yaml.json` in VS Code und ersetze das Snippet durch dieses hier. Ich habe dort auch direkt das neue Feld `zeitkonto` eingebaut, ebenfalls mit einer Auswahlmöglichkeit:
-
-```json
-"Zeiterfassung Eintrag": {
-    "prefix": "zeit",
-    "body": [
-        "- projekt: \"${1|Projekt Alpha,Projekt Beta,Intern,Weiterbildung|}\"",
-        "  zeitkonto: \"${2|PRJ-2026-ALPHA,PRJ-2026-BETA,INT-ORGA,INT-HR|}\"",
-        "  start: \"${3:08:00}\"",
-        "  ende: \"${4:17:00}\"",
-        "  pause: ${5:0}",
-        "  billable: ${6|true,false|}",
-        "  beschreibung: \"${7:Was hast du getan?}\"",
-        "  tags: [${8:dev}]"
-    ],
-    "description": "Erstellt einen Eintrag mit Projekt- und Zeitkonto-Auswahl"
-}
-
+```bash
+rtime examples/timesheet.yaml
+rtime --plain examples/timesheet.yaml
+rtime --watch examples/timesheet.yaml
 ```
 
-### Wie es im Editor aussieht:
+## Installation
 
-Wenn du jetzt `zeit` tippst und `Tab` drückst, öffnet sich bei `projekt` sofort ein kleines Dropdown-Menü mit deinen definierten Projekten. Du wählst es mit den Pfeiltasten aus, drückst `Tab`, wählst das passende `zeitkonto` aus, drückst `Tab` und tippst den Rest. Schneller und fehlerfreier geht es kaum.
+Team members can install pre-built binaries from GitLab:
 
----
-
-## 2. Die aktualisierte YAML-Struktur
-
-In deiner YAML-Datei landen die ausgewählten Strings dann sauber standardisiert:
-
-```yaml
----
-2026-06-24:
-  - projekt: "Projekt Alpha"
-    zeitkonto: "PRJ-2026-ALPHA"
-    start: "08:00"
-    ende: "12:30"
-    pause: 30
-    billable: true
-    beschreibung: "API Refactoring"
-    tags: [backend]
-
+```bash
+curl -fsSL "https://gitlab.com/your-group/rtime/-/raw/main/scripts/install.sh" \
+  | RTIME_GITLAB_PROJECT=your-group/rtime bash
 ```
 
-Wenn sich deine Projekte ändern, musst du einfach nur einmal kurz die `yaml.json` der VS Code Snippets anpassen, und dein System ist wieder up to date.
+Replace `your-group/rtime` with your GitLab project path. For private projects, see [docs/installation.md](docs/installation.md).
+
+Developers with Rust installed can also run:
+
+```bash
+cargo install --git git@gitlab.com:your-group/rtime.git --tag v0.1.0
+```
+
+## Documentation
+
+- [Installation guide](docs/installation.md) — team install, releases, CI
+- [Usage guide](docs/usage.md) — YAML format, TUI keys, VS Code snippets
+- [Architecture](docs/architecture.md) — developer reference
+
+## License
+
+Copyright (C) 2026 Theo Thomas Weiss <theo@m1theo.org>
+
+rtime is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. See [LICENSE](LICENSE) for the full text.
