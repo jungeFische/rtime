@@ -168,13 +168,7 @@ Grand total: 8h 15min  (billable: 7h 00min | non-billable: 1h 15min)
 rtime examples/timesheet.yaml
 ```
 
-Launches a full-screen terminal interface. The default view is a **collapsed day-summary table**.
-
-### Table View Modes
-
-The Entries Table has three modes:
-
-**1. Collapsed (default)** — one row per day showing summary info:
+Launches a full-screen terminal interface built around a single **accordion table** — day summary rows that expand inline to show individual entries.
 
 ```
 ┌──────────────────┬──────────────────────────────────────────┐
@@ -194,7 +188,7 @@ The Entries Table has three modes:
 └─────────────────────────────────────────────────────────────┘
 ```
 
-**2. Accordion** — press `Space` on a day to expand/collapse its entries inline:
+All days start **collapsed** (one summary row per day). Press `Enter` or `Space` on a day row to expand or collapse its entries inline:
 
 ```
 │ ▼ Tue 24.06   3       7h45   6h30  ...   │
@@ -204,51 +198,40 @@ The Entries Table has three modes:
 │ ▶ Mon 23.06   2       5h30   3h00  ...    │
 ```
 
-Multiple days can be expanded simultaneously. `▼` marks expanded days, `▶` marks collapsed ones.
-
-**3. Drill-In** — press `Enter` on a day to see its full entries in a dedicated view:
-
-```
-│ Entries — Tuesday, 24.06.2026             │
-│ Start  End    Net      $  Project   ...   │
-│ 08:00  12:30  4h 00min ✓  Alpha    ...   │
-│ 13:00  14:15  1h 15min ✗  Intern   ...   │
-│ 14:30  17:00  2h 30min ✓  Beta     ...   │
-```
-
-Press `Esc` or `Backspace` to return to the collapsed view.
+Multiple days can be expanded at once. `▼` marks expanded days, `▶` marks collapsed ones. Use `e` to expand all days and `c` to collapse all.
 
 ### Panels
 
 | Panel          | Description                                                         |
 |----------------|---------------------------------------------------------------------|
 | **Filters**    | Left sidebar with date range, tags, projects, and billable filters  |
-| **Days/Entries** | Collapsed day summaries, accordion-expandable, or drill-in detail |
+| **Days/Entries** | Accordion table — day summaries with inline expandable entry rows |
 | **Notes**      | Read-only list of notes/todos (shown below entries if present)      |
 | **Summary**    | Bottom bar with totals, validation indicator, and key binding hints |
 | **Messages**   | Session log under Notes: overlap details, save/reload/errors; hidden when empty |
 
 ### Key Bindings
 
-| Key                   | Collapsed / Accordion         | Drill-In              | Filters panel  | Messages panel |
-|-----------------------|-------------------------------|-----------------------|----------------|----------------|
-| `q`                   | Quit                          | Quit                  | Quit           | Quit           |
-| `Esc`                 | Quit                          | Back to collapsed     | Quit           | Quit           |
-| `Backspace`           | —                             | Back to collapsed     | —              | —              |
-| `Ctrl+C`              | Quit                          | Quit                  | Quit           | Quit           |
-| `Tab` / `Shift+Tab`   | Focus: Filters ↔ Entries ↔ Messages (when visible) | same | same | same |
-| `↑`/`↓` or `k`/`j`   | Navigate day rows             | Navigate entry rows   | Navigate filters | Scroll messages |
-| `Space`               | Expand/collapse selected day  | —                     | Toggle filter  | —              |
-| `Enter`               | Drill into selected day       | Edit selected entry   | Toggle filter  | —              |
-| `e`                   | Open file in `$EDITOR`        | Open file in `$EDITOR`| —              | —              |
-| `n`                   | Add new entry (creation flow) | Add new entry (creation flow) | —      | —              |
-| `x`                   | —                             | Delete selected entry | —              | —              |
-| `s`                   | Save to disk                  | Save to disk          | —              | —              |
-| `a`                   | Date filter: All              | Date filter: All      | same           | —              |
-| `w`                   | Date filter: This week        | Date filter: This week| same           | —              |
-| `d`                   | Date filter: Today            | Date filter: Today    | same           | —              |
-| `W`                   | Toggle file watch on/off      | Toggle file watch on/off | same        | —              |
-| `[` / `]` or `PgUp`/`PgDn` | —                        | —                     | —              | Scroll messages |
+| Key                   | Entries panel                 | Filters panel  | Messages panel |
+|-----------------------|-------------------------------|----------------|----------------|
+| `q`                   | Quit                          | Quit           | Quit           |
+| `Esc`                 | Quit                          | Quit           | Quit           |
+| `Ctrl+C`              | Quit                          | Quit           | Quit           |
+| `Tab` / `Shift+Tab`   | Focus: Filters ↔ Entries ↔ Messages (when visible) | same | same |
+| `↑`/`↓` or `k`/`j`   | Navigate day and entry rows   | Navigate filters | Scroll messages |
+| `Enter`               | Toggle expand/collapse on day row; edit on entry row | Toggle filter | — |
+| `Space`               | Toggle expand/collapse on selected day | Toggle filter | — |
+| `e`                   | Expand all days               | —              | —              |
+| `c`                   | Collapse all days             | —              | —              |
+| `E`                   | Open file in `$EDITOR`        | —              | —              |
+| `n`                   | Add new entry (creation flow) | —              | —              |
+| `x`                   | Delete selected entry         | —              | —              |
+| `s`                   | Save to disk                  | —              | —              |
+| `a`                   | Date filter: All              | same           | —              |
+| `w`                   | Date filter: This week        | same           | —              |
+| `d`                   | Date filter: Today            | same           | —              |
+| `W`                   | Toggle file watch on/off      | same           | —              |
+| `[` / `]` or `PgUp`/`PgDn` | —                        | —              | Scroll messages |
 
 ### Summary bar
 
@@ -280,10 +263,10 @@ There are two ways to edit the timesheet from the TUI:
 
 #### Adding a new entry (creation flow)
 
-Press `n` with focus on the Entries panel — from either the **collapsed day view** or **drill-in view**. This opens a guided, field-by-field **creation flow** that reuses the same edit overlay as inline editing.
+Press `n` with focus on the Entries panel. This opens a guided, field-by-field **creation flow** that reuses the same edit overlay as inline editing.
 
-- **Collapsed view:** starts with today's date pre-filled (editable).
-- **Drill-in view:** starts with the current day's date pre-filled.
+- If a day row is selected, that day's date is pre-filled (editable).
+- Otherwise, today's date is pre-filled.
 
 The flow walks through nine fields in order: **Date → Start → End → Break → Billable → Project → Account → Description → Tags**.
 
@@ -291,7 +274,7 @@ The flow walks through nine fields in order: **Date → Start → End → Break 
 
 | Field | Default |
 |-------|---------|
-| Date | Today (collapsed) or current drill-in day |
+| Date | Today, or the selected day if a day row is highlighted |
 | Start / End | `09:00` – `17:00` |
 | Break | `0` |
 | Project, account, billable, tags | Copied from the chronologically last entry in the file |
@@ -307,14 +290,14 @@ On an empty timesheet, project and account start blank and billable defaults to 
 - `Enter` — commit the current field and stay on it.
 - On the **Tags** field, `Tab` **finishes** the entry and marks the timesheet dirty.
 
-**Date field** — type a date in `YYYY-MM-DD` format, then press `Tab` or `Enter` to confirm. Confirming a date that is not yet in the YAML creates that day automatically and switches to drill-in view for it. If the chosen date is hidden by the active date filter (`This week` or `Today`), a warning appears in the messages panel — press `a` to show all dates.
+**Date field** — type a date in `YYYY-MM-DD` format, then press `Tab` or `Enter` to confirm. Confirming a date that is not yet in the YAML creates that day automatically, expands it in the accordion, and selects the new entry. If the chosen date is hidden by the active date filter (`This week` or `Today`), a warning appears in the messages panel — press `a` to show all dates.
 
-Save (`s`), external editor (`e`), and file-watcher reload are blocked while the creation overlay is open.
+Save (`s`), external editor (`E`), and file-watcher reload are blocked while the creation overlay is open.
 
-#### Inline field editing (drill-in view)
+#### Inline field editing
 
-1. Drill into a day with `Enter`
-2. Select an entry row and press `Enter` again to edit its fields
+1. Expand a day with `Enter` or `Space` (or use `e` to expand all days)
+2. Select an entry row and press `Enter` to edit its fields
 3. A field-specific overlay appears at the bottom of the entries panel
 4. Edit the value, then:
    - `Enter` — save the field and exit edit mode
@@ -336,7 +319,7 @@ Field-specific controls:
 
 The summary bar shows context-specific key hints while editing. During creation, the overlay title reads **Creating Entry** and the Esc hint reads **Discard & cancel**; on the Tags field, Tab is labeled **Finish & save**.
 
-Additional drill-in keys:
+Additional entry keys:
 
 - `n` — start the creation flow for a new entry
 - `x` — delete the selected entry
@@ -346,7 +329,7 @@ A `*` in the summary bar indicates unsaved changes. Pressing `q` with unsaved ch
 
 #### File watcher
 
-Use `--watch` (or `-w`) at startup, or press `W` during the session, to enable automatic reload when the YAML file changes on disk. This is useful when editing the file in an external editor without suspending the TUI via `e`.
+Use `--watch` (or `-w`) at startup, or press `W` during the session, to enable automatic reload when the YAML file changes on disk. This is useful when editing the file in an external editor without suspending the TUI via `E`.
 
 When watch mode is active, a `W●` indicator appears in the summary bar.
 
@@ -357,7 +340,7 @@ When watch mode is active, a `W●` indicator appears in the summary bar.
 
 #### External editor
 
-Press `e` (with focus on the entries panel) to open the YAML file in your editor. The TUI suspends while the editor is open. When the editor exits, `rtime` re-reads and re-parses the file, refreshes derived data, and restores your view, filters, and selection where possible.
+Press `E` (with focus on the entries panel) to open the YAML file in your editor. The TUI suspends while the editor is open. When the editor exits, `rtime` re-reads and re-parses the file, refreshes derived data, and restores your view, filters, and selection where possible.
 
 Editor resolution order:
 

@@ -1,6 +1,6 @@
 # Technical Design Document: Full Creation Flow for `rtime`
 
-> **Status: implemented.** This document describes the original design for the `'n'` creation flow. Subsequent commits extended it with default seeding from the last entry (`edit::last_entry_defaults`) and a **Date** field as the first step (implicit day creation). See [usage.md](usage.md) for the current user-facing behaviour.
+> **Status: implemented.** This document describes the original design for the `'n'` creation flow. Subsequent commits extended it with default seeding from the last entry (`edit::last_entry_defaults`) and a **Date** field as the first step (implicit day creation). The TUI now uses a single accordion table (no drill-in view); confirming a date expands that day inline via `select_collapsed_entry`. External editor is bound to `E` (lowercase `e` expands all days). See [usage.md](usage.md) for the current user-facing behaviour.
 
 ## 1. Executive Summary
 
@@ -161,10 +161,7 @@ pub(crate) fn add_entry_and_start_edit(&mut self, date: NaiveDate) {
     self.recompute();
 
     let entry_index = self.file.days[&date].len() - 1;
-    let count = self.drill_in_rows(date).len();
-    if count > 0 {
-        self.table_state.select(Some(count - 1));
-    }
+    self.select_collapsed_entry(date, entry_index);
 
     let Some(entry) = self.file.days.get(&date).and_then(|v| v.get(entry_index)) else {
         return;
@@ -189,7 +186,7 @@ pub(crate) fn cancel_edit(&mut self) {
                 }
                 if entries.is_empty() {
                     self.file.days.remove(&edit.date);
-                    self.view = TableView::Collapsed;
+                    self.expanded_days.remove(&edit.date);
                 }
             }
             self.refresh_metadata();
@@ -253,12 +250,12 @@ Some(Ok(())) => {
 
 | Scenario | Behaviour |
 |---|---|
-| User opens external editor (`e`) during creation | `editor.rs` opens editor with current file on disk; creation mode has never set `dirty=true`, so the "unsaved changes" guard in `input.rs` (line 178) **already blocks this**. No change needed. |
+| User opens external editor (`E`) during creation | `editor.rs` opens editor with current file on disk; creation mode has never set `dirty=true`, so the "unsaved changes" guard in `input.rs` **already blocks this**. No change needed. |
 | File watcher fires a reload during creation | `reload()` already calls `self.edit = None` (line 1422). This silently discards the draft. This is acceptable (concurrent reload implies external change; draft should not persist). Consider adding a warning message: `"External reload — creation discarded"`. |
 | Validation errors during draft commits | `apply_result` returns `Some(Err(err))` → the entry stays in `edit` with `creating=true`, error is pushed to message log. Identical to current edit-mode error handling. No change needed. |
 | `delete_selected_entry` while creating | This path is only reachable with `app.edit.is_none()`, since `handle_edit_key` intercepts all keys when edit mode is active. No conflict possible. |
 | `'s'` (save) while creating | `save` is also blocked while `app.edit.is_some()` because `input.rs` routes to `handle_edit_key`. The draft entry will never be saved mid-creation. |
-| Creating on a date not yet in `file.days` | `add_entry_and_start_edit` uses `self.file.days.entry(date).or_default()`. On Esc, `cancel_edit` removes the empty vec and calls `self.file.days.remove(&edit.date)` + `self.view = TableView::Collapsed`. Handled explicitly in § 5.3. |
+| Creating on a date not yet in `file.days` | `add_entry_and_start_edit` uses `self.file.days.entry(date).or_default()`. On Esc, `cancel_edit` removes the empty vec, calls `self.file.days.remove(&edit.date)`, and clears `expanded_days` for that date. Handled explicitly in § 5.3. |
 
 ---
 

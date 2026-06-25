@@ -141,9 +141,7 @@ struct App {
     // UI state
     focus: Panel,                   // which panel has keyboard focus
     filter_cursor: usize,           // cursor position within selectable filter items
-    view: TableView,                // Collapsed | DrillIn(NaiveDate)
-    table_state: TableState,        // scroll/selection for drill-in view
-    collapsed_table_state: TableState, // scroll/selection for collapsed view
+    collapsed_table_state: TableState, // scroll/selection for the accordion table
     expanded_days: BTreeSet<NaiveDate>, // accordion-expanded days
 
     // Derived (recomputed on every filter change)
@@ -169,21 +167,16 @@ struct App {
 }
 ```
 
-`App::new(file, path, watch_enabled)` scans all entries to discover tags and projects, enables all filters, stores the file path for later reloading, initializes `FileWatch`, and calls `recompute()` to populate the initial data. The default view is `TableView::Collapsed`.
+`App::new(file, path, watch_enabled)` scans all entries to discover tags and projects, enables all filters, stores the file path for later reloading, initializes `FileWatch`, and calls `recompute()` to populate the initial data. All days start collapsed in the accordion table.
 
-### Table View Modes
+### Accordion Entries Table
 
-```rust
-enum TableView {
-    Collapsed,           // day summary rows (default)
-    DrillIn(NaiveDate),  // single day's full entries
-}
-```
+The Entries Table is a single accordion view — one `DaySummary` row per day, with child `FlatRow` entries shown inline when the day is expanded.
 
-- **Collapsed**: the Entries Table shows one `DaySummary` row per day. Days can be accordion-expanded via `Space` to show child `FlatRow` entries inline.
-- **DrillIn**: entered via `Enter`; shows only one day's entries with full columns. `Esc`/`Backspace` returns to Collapsed.
+- **Day rows**: toggled with `Enter` or `Space`; `e` / `c` expand or collapse all days at once.
+- **Entry rows** (visible when expanded): `Enter` opens inline field editing; `x` deletes the selected entry.
 
-`DisplayRow` is an enum used to build the visual row list for the collapsed table:
+`DisplayRow` is an enum used to build the visual row list:
 
 ```rust
 enum DisplayRow {
@@ -226,7 +219,7 @@ recompute()
    │     Sync overlap detail lines into message_log (Validation kind)
    │
    └── clamp_selections():
-         Ensure both collapsed_table_state and table_state stay within bounds
+         Ensure collapsed_table_state stays within bounds
 ```
 
 `matches_entry()` tag logic: entries without tags are always shown (they can't be filtered by tag). Entries with tags must have at least one tag in `active_tags`.
@@ -244,10 +237,10 @@ The filter sidebar is a single `List` widget built from `Vec<FilterItem>`. Each 
 
 ### TUI Layout Tree
 
-The TUI is composed of four named panels. The Entries Table area switches between two renderers depending on `app.view`:
+The TUI is composed of four named panels:
 
 - **Filter Sidebar** (left, 22 cols fixed): Date range radios, tag/project/billable checkboxes.
-- **Entries Table** (right top, fills remaining space): Either collapsed day summaries or drill-in detail view.
+- **Entries Table** (right top, fills remaining space): Accordion day summaries with inline entry rows.
 - **Notes Panel** (right bottom, variable height): Read-only list of notes/todos. Hidden when no notes exist.
 - **Summary Bar** (bottom, 1 row): Live totals + context-sensitive key binding hints.
 
@@ -274,17 +267,12 @@ draw()
   │     │     │           │     │
   │     │     │           │     ├── chunks[0]: Min(1) ── ENTRIES TABLE
   │     │     │           │     │     │
-  │     │     │           │     │     ├── if Collapsed: draw_collapsed_table()
-  │     │     │           │     │     │     Block: "Days"
-  │     │     │           │     │     │     Uses collapsed_table_state
-  │     │     │           │     │     │     Rows from display_rows:
-  │     │     │           │     │     │       ├── DisplayRow::Day  (bold, ▶/▼ marker)
-  │     │     │           │     │     │       └── DisplayRow::Entry (indented, if expanded)
-  │     │     │           │     │     │
-  │     │     │           │     │     └── if DrillIn(date): draw_drill_in_table()
-  │     │     │           │     │           Block: "Entries — {weekday, dd.mm.yyyy}"
-  │     │     │           │     │           Uses table_state
-  │     │     │           │     │           Rows from filtered_rows where date matches
+  │     │     │           │     │     └── draw_collapsed_table()
+  │     │     │           │     │           Block: "Days"
+  │     │     │           │     │           Uses collapsed_table_state
+  │     │     │           │     │           Rows from display_rows:
+  │     │     │           │     │             ├── DisplayRow::Day  (bold, ▶/▼ marker)
+  │     │     │           │     │             └── DisplayRow::Entry (indented, if expanded)
   │     │     │           │     │
   │     │     │           │     └── chunks[1]: Length(N) ── NOTES PANEL
   │     │     │           │           │                     draw_notes()
@@ -314,11 +302,11 @@ draw()
   │                 └── Key hints (context-sensitive, dark gray)
 ```
 
-### Visual Mapping -- Collapsed View (default)
+### Visual Mapping -- Accordion Table
 
 ```
 +--------------------+--------------------------------------------+
-| FILTER SIDEBAR     | DAYS TABLE (collapsed)                     |
+| FILTER SIDEBAR     | DAYS TABLE (accordion)                     |
 | draw_filters()     | draw_collapsed_table()                     |
 | 22 cols fixed      | Uses collapsed_table_state                 |
 |                    |                                            |
@@ -346,29 +334,6 @@ draw()
 +-----------------------------------------------------------------+
 ```
 
-### Visual Mapping -- Drill-In View
-
-```
-+--------------------+--------------------------------------------+
-| FILTER SIDEBAR     | ENTRIES — Tuesday, 24.06.2026              |
-| (same as above)    | draw_drill_in_table()                      |
-|                    | Uses table_state                           |
-|                    |                                            |
-|                    | Columns:                                   |
-|                    |   Start   5 chars                          |
-|                    |   End     5 chars                          |
-|                    |   Net     9 chars                          |
-|                    |   $       1 char  (✓ green / ✗ red)        |
-|                    |   Project 14 chars                         |
-|                    |   Account 16 chars                         |
-|                    |   Desc    remaining (Min 10)               |
-|                    +--------------------------------------------+
-|                    | NOTES PANEL                                |
-+--------------------+--------------------------------------------+
-| SUMMARY BAR (hints: "q:Quit  Esc:Back  ↑↓:Nav  e:Edit  a/w/d:Date") |
-+----------------------------------------------------------------------+
-```
-
 ### Event Loop
 
 `run_loop()` uses a non-blocking poll pattern so file changes can be detected between keypresses:
@@ -384,7 +349,7 @@ loop {
 }
 ```
 
-There is no async runtime and no background threads. When watch mode is off, the 200ms poll timeout adds negligible latency to key response. When watch is on, external file changes trigger reload without requiring the `e` key.
+There is no async runtime and no background threads. When watch mode is off, the 200ms poll timeout adds negligible latency to key response. When watch is on, external file changes trigger reload without requiring the `E` key.
 
 ### File Watcher (`watcher.rs`)
 
@@ -398,24 +363,25 @@ Three focusable panels when the messages panel is visible: `Panel::Filters`, `Pa
 
 Navigation keys (`Up`/`Down`/`j`/`k`) act on whichever panel has focus:
 - **Filters**: moves `filter_cursor` through selectable items
-- **Entries (collapsed)**: moves `collapsed_table_state` through display rows (day summaries + expanded entries)
-- **Entries (drill-in)**: moves `table_state` through the single day's entries
+- **Entries**: moves `collapsed_table_state` through display rows (day summaries + expanded entries)
+- **Messages**: scrolls the message log
 
-### Key Binding Behavior by View
+### Key Binding Behavior
 
-| Key | Collapsed view (Entries focus) | Drill-In view (Entries focus) | Filters focus |
-|---|---|---|---|
-| `q` | Quit | Quit | Quit |
-| `Esc` | Quit | Back to collapsed | Quit |
-| `Backspace` | -- | Back to collapsed | -- |
-| `Space` | Toggle accordion expand/collapse | -- | Toggle filter |
-| `Enter` | Drill into selected day | Edit selected entry | Toggle filter |
-| `e` | Open file in `$EDITOR`, reload on exit | same | -- |
-| `n` | Start creation flow (today as tentative date) | Start creation flow (current day) | -- |
-| `x` | -- | Delete selected entry | -- |
-| `s` | Save to disk | Save to disk | -- |
-| `W` | Toggle file watch | Toggle file watch | Toggle file watch |
-| `↑`/`↓`/`j`/`k` | Navigate display rows | Navigate entry rows | Navigate filters |
+| Key | Entries focus | Filters focus |
+|---|---|---|
+| `q` | Quit | Quit |
+| `Esc` | Quit | Quit |
+| `Space` | Toggle accordion expand/collapse (selected day) | Toggle filter |
+| `Enter` | Toggle expand/collapse on day row; edit on entry row | Toggle filter |
+| `e` | Expand all days | -- |
+| `c` | Collapse all days | -- |
+| `E` | Open file in `$EDITOR`, reload on exit | -- |
+| `n` | Start creation flow (selected day or today) | -- |
+| `x` | Delete selected entry | -- |
+| `s` | Save to disk | -- |
+| `W` | Toggle file watch | Toggle file watch |
+| `↑`/`↓`/`j`/`k` | Navigate display rows | Navigate filters |
 
 ### Date Filter Hotkeys
 
@@ -427,7 +393,7 @@ Navigation keys (`Up`/`Down`/`j`/`k`) act on whichever panel has focus:
 
 ### Editor Integration
 
-The `e` key binding uses `src/editor.rs` to resolve and launch the external editor:
+The `E` key binding uses `src/editor.rs` to resolve and launch the external editor:
 
 **`App::open_external_editor(terminal)`** — suspends the TUI, spawns the editor, restores the TUI, and reloads on success:
 
@@ -438,23 +404,23 @@ The `e` key binding uses `src/editor.rs` to resolve and launch the external edit
 
 **`App::reload()`** — re-reads the YAML file from disk and restores UI context:
 
-1. Snapshots filters, view, expanded days, and selection via `snapshot_reload_context()`
+1. Snapshots filters, expanded days, and selection via `snapshot_reload_context()`
 2. Re-parses the file with `serde_saphyr` and refreshes tag/project metadata
 3. Restores prior filter state; newly discovered tags/projects are enabled by default
-4. Restores drill-in/collapsed view, expanded days, and selection where still valid
+4. Restores expanded days and selection where still valid
 5. Calls `recompute()` to rebuild derived rows and summaries
 
 ### Inline Field Editing
 
-Drill-in view supports in-place editing of individual `TimeEntry` fields without leaving the TUI. Pressing `n` from collapsed or drill-in view opens the same overlay machinery in **creation mode** (see below).
+The accordion table supports in-place editing of individual `TimeEntry` fields without leaving the TUI. Pressing `n` opens the same overlay machinery in **creation mode** (see below).
 
 **Data flow (edit existing entry):**
 
 ```
-Enter on drill-in row
+Enter on expanded entry row
         │
         v
-start_edit() — builds EditWidget for first field
+start_edit_by_index() — builds EditWidget for first field
         │
         v
 Edit overlay drawn at bottom of entries panel (height varies by widget)
@@ -497,7 +463,7 @@ struct EditState {
 
 `EditWidget::for_field()` (in `state.rs`) picks the widget from the field type and current entry. List pickers use `App.all_projects`, `App.all_accounts`, `App.all_descriptions`, and tag checkboxes use `App.all_tags` (all derived from file data via `edit::collect_entry_metadata()`). Tags commit via `EditField::apply_tags()` without comma-splitting.
 
-`FlatRow` carries `entry_index` so filtered drill-in rows map back to the correct `TimeEntry` in `file.days`, even when filters hide other entries.
+`FlatRow` carries `entry_index` so accordion entry rows map back to the correct `TimeEntry` in `file.days`, even when filters hide other entries.
 
 ### Entry Creation Flow
 
@@ -512,7 +478,7 @@ Field order during creation: **Date → Start → … → Tags**. `EditField::pr
 **Date field** (`EditField::Date`): handled as a special branch in `commit_edit_field()` because the date lives in the `BTreeMap` key, not in `TimeEntry`. On confirm:
 - Parses `YYYY-MM-DD`; invalid input stays in edit mode with an error message.
 - If the date changed, `move_draft_entry()` relocates the draft (creates the target day via `Entry::or_default()` if needed).
-- Switches to `TableView::DrillIn(new_date)` and advances to the Start field.
+- Calls `select_collapsed_entry(new_date, entry_index)` to expand the day and select the draft row, then advances to the Start field.
 - Warns if the new date is hidden by the active date filter.
 
 **Finalisation:** `Tab` from Tags with `creating: true` sets `dirty = true` and closes edit mode. `Esc` during creation calls `cancel_edit()`, which removes the draft entry and deletes the day key if it became empty.
