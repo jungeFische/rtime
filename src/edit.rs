@@ -4,6 +4,34 @@ use chrono::{NaiveTime, Timelike};
 
 use crate::model::TimesheetFile;
 
+/// Seed values carried into a freshly-created TimeEntry.
+#[derive(Debug, Default)]
+pub struct EntryDefaults {
+    pub project: String,
+    pub account: String,
+    pub billable: bool,
+    pub tags: Vec<String>,
+}
+
+/// Returns field values from the chronologically last entry in `file`,
+/// or safe defaults when the sheet is empty.
+pub fn last_entry_defaults(file: &TimesheetFile) -> EntryDefaults {
+    file.days
+        .values()
+        .next_back()
+        .and_then(|v| v.last())
+        .map(|e| EntryDefaults {
+            project: e.project.clone(),
+            account: e.account.clone(),
+            billable: e.billable,
+            tags: e.tags.clone(),
+        })
+        .unwrap_or_else(|| EntryDefaults {
+            billable: true,
+            ..Default::default()
+        })
+}
+
 /// Upper bound for break minutes (one full day).
 pub const MAX_BREAK_MINUTES: u32 = 24 * 60;
 
@@ -266,5 +294,61 @@ mod tests {
         let mut tag_order = vec!["dev".into()];
         assert!(apply_pending_tag_add(&mut items, &mut selected, &mut tag_order, "   ").is_none());
         assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn last_entry_defaults_returns_empty_sheet_fallback() {
+        let file = TimesheetFile {
+            notes: vec![],
+            days: BTreeMap::new(),
+        };
+        let d = last_entry_defaults(&file);
+        assert_eq!(d.project, "");
+        assert_eq!(d.account, "");
+        assert!(d.billable);
+        assert!(d.tags.is_empty());
+    }
+
+    #[test]
+    fn last_entry_defaults_uses_last_date_and_last_entry() {
+        let mut days = BTreeMap::new();
+        days.insert(
+            NaiveDate::from_ymd_opt(2026, 6, 23).unwrap(),
+            vec![TimeEntry {
+                project: "Old".into(),
+                account: "OLD".into(),
+                billable: false,
+                tags: vec!["legacy".into()],
+                ..sample_entry()
+            }],
+        );
+        days.insert(
+            NaiveDate::from_ymd_opt(2026, 6, 24).unwrap(),
+            vec![
+                TimeEntry {
+                    project: "First".into(),
+                    account: "ACC-A".into(),
+                    billable: true,
+                    tags: vec!["a".into()],
+                    ..sample_entry()
+                },
+                TimeEntry {
+                    project: "Latest".into(),
+                    account: "ACC-B".into(),
+                    billable: false,
+                    tags: vec!["x".into(), "y".into()],
+                    ..sample_entry()
+                },
+            ],
+        );
+        let file = TimesheetFile {
+            notes: vec![],
+            days,
+        };
+        let d = last_entry_defaults(&file);
+        assert_eq!(d.project, "Latest");
+        assert_eq!(d.account, "ACC-B");
+        assert!(!d.billable);
+        assert_eq!(d.tags, vec!["x", "y"]);
     }
 }

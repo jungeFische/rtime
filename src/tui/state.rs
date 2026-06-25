@@ -13,7 +13,7 @@ use tui_input::Input;
 
 use crate::edit::{
     self, apply_pending_tag_add, build_list_items, clamp_break_minutes, collect_entry_metadata,
-    ordered_selected_tags, parse_time_field, TimeSegment,
+    last_entry_defaults, ordered_selected_tags, parse_time_field, TimeSegment,
 };
 use crate::editor;
 use crate::model::{
@@ -1389,16 +1389,17 @@ impl App {
     }
 
     pub(crate) fn add_entry_and_start_edit(&mut self, date: NaiveDate) {
+        let defaults = last_entry_defaults(&self.file);
         let entries = self.file.days.entry(date).or_default();
         entries.push(TimeEntry {
-            project: String::new(),
-            account: String::new(),
+            project: defaults.project,
+            account: defaults.account,
             start: "09:00".to_string(),
             end_time: "17:00".to_string(),
             break_mins: 0,
-            billable: true,
+            billable: defaults.billable,
             description: String::new(),
-            tags: Vec::new(),
+            tags: defaults.tags,
         });
         self.refresh_metadata();
         self.recompute();
@@ -1791,7 +1792,8 @@ mod creation_flow_tests {
 
     use chrono::NaiveDate;
 
-    use crate::model::TimesheetFile;
+    use crate::edit::last_entry_defaults;
+    use crate::model::{TimeEntry, TimesheetFile};
 
     use super::*;
 
@@ -1902,5 +1904,50 @@ mod creation_flow_tests {
         assert!(!app.dirty);
         assert!(app.edit.as_ref().is_some_and(|e| e.creating));
         assert!(matches!(app.edit.as_ref().unwrap().field, EditField::Start));
+    }
+
+    #[test]
+    fn add_entry_seeds_defaults_from_last_entry() {
+        let prior_date = NaiveDate::from_ymd_opt(2026, 6, 23).unwrap();
+        let mut app = test_app();
+        app.file.days.insert(
+            prior_date,
+            vec![TimeEntry {
+                project: "Alpha".into(),
+                account: "ACC-1".into(),
+                start: "10:00".into(),
+                end_time: "18:00".into(),
+                break_mins: 45,
+                billable: false,
+                description: "Prior work".into(),
+                tags: vec!["backend".into(), "dev".into()],
+            }],
+        );
+        app.view = TableView::DrillIn(DATE);
+        app.add_entry_and_start_edit(DATE);
+
+        let entry = &app.file.days[&DATE][0];
+        assert_eq!(entry.project, "Alpha");
+        assert_eq!(entry.account, "ACC-1");
+        assert!(!entry.billable);
+        assert_eq!(entry.tags, vec!["backend", "dev"]);
+        assert_eq!(entry.start, "09:00");
+        assert_eq!(entry.end_time, "17:00");
+        assert_eq!(entry.break_mins, 0);
+        assert!(entry.description.is_empty());
+    }
+
+    #[test]
+    fn add_entry_uses_empty_sheet_fallback() {
+        let mut app = test_app();
+        app.view = TableView::DrillIn(DATE);
+        app.add_entry_and_start_edit(DATE);
+
+        let entry = &app.file.days[&DATE][0];
+        assert!(entry.project.is_empty());
+        assert!(entry.account.is_empty());
+        assert!(entry.billable);
+        assert!(entry.tags.is_empty());
+        assert_eq!(last_entry_defaults(&app.file).billable, true);
     }
 }
