@@ -39,12 +39,7 @@ pub fn build_list_items(known: &[String], current: &str) -> (Vec<String>, usize)
 
 pub fn collect_entry_metadata(
     file: &TimesheetFile,
-) -> (
-    BTreeSet<String>,
-    BTreeSet<String>,
-    BTreeSet<String>,
-    BTreeSet<String>,
-) {
+) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
     let mut tags = BTreeSet::new();
     let mut projects = BTreeSet::new();
     let mut accounts = BTreeSet::new();
@@ -67,7 +62,12 @@ pub fn collect_entry_metadata(
             }
         }
     }
-    (tags, projects, accounts, descriptions)
+    (
+        tags.into_iter().collect(),
+        projects.into_iter().collect(),
+        accounts.into_iter().collect(),
+        descriptions.into_iter().collect(),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,11 +205,11 @@ mod tests {
             days,
         };
         let (tags, projects, accounts, descriptions) = collect_entry_metadata(&file);
-        assert!(!projects.contains(""));
-        assert!(!accounts.contains(""));
-        assert!(!descriptions.contains(""));
-        assert!(!tags.contains(""));
-        assert!(tags.contains("dev"));
+        assert!(!projects.iter().any(|s| s.is_empty()));
+        assert!(!accounts.iter().any(|s| s.is_empty()));
+        assert!(!descriptions.iter().any(|s| s.is_empty()));
+        assert!(!tags.iter().any(|s| s.is_empty()));
+        assert!(tags.iter().any(|t| t == "dev"));
         assert!(projects.is_empty());
     }
 

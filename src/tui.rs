@@ -818,8 +818,8 @@ impl App {
             file,
             path,
             date_filter: DateFilter::All,
-            active_tags: all_tags.clone(),
-            active_projects: all_projects.clone(),
+            active_tags: all_tags.iter().cloned().collect(),
+            active_projects: all_projects.iter().cloned().collect(),
             show_billable: true,
             show_non_billable: true,
             focus: Panel::Entries,
@@ -833,10 +833,10 @@ impl App {
             display_rows: Vec::new(),
             validation_issues: Vec::new(),
             invalid_entries: HashSet::new(),
-            all_tags: all_tags.iter().cloned().collect(),
-            all_projects: all_projects.iter().cloned().collect(),
-            all_accounts: all_accounts.iter().cloned().collect(),
-            all_descriptions: all_descriptions.iter().cloned().collect(),
+            all_tags,
+            all_projects,
+            all_accounts,
+            all_descriptions,
             dirty: false,
             edit: None,
             quit_pending: false,
@@ -1274,20 +1274,25 @@ impl App {
             collect_entry_metadata(&self.file);
         let old_tags: BTreeSet<String> = self.all_tags.iter().cloned().collect();
         let old_projects: BTreeSet<String> = self.all_projects.iter().cloned().collect();
-        self.all_tags = all_tags.iter().cloned().collect();
-        self.all_projects = all_projects.iter().cloned().collect();
-        self.all_accounts = all_accounts.iter().cloned().collect();
-        self.all_descriptions = all_descriptions.iter().cloned().collect();
+        self.all_tags = all_tags;
+        self.all_projects = all_projects;
+        self.all_accounts = all_accounts;
+        self.all_descriptions = all_descriptions;
         // Only auto-enable tags/projects that are brand-new; preserve user's filter choices.
-        for tag in all_tags.difference(&old_tags) {
+        for tag in self.all_tags.iter().filter(|t| !old_tags.contains(*t)) {
             self.active_tags.insert(tag.clone());
         }
-        for proj in all_projects.difference(&old_projects) {
+        for proj in self
+            .all_projects
+            .iter()
+            .filter(|p| !old_projects.contains(*p))
+        {
             self.active_projects.insert(proj.clone());
         }
         // Drop active entries that no longer exist.
-        self.active_tags.retain(|t| all_tags.contains(t));
-        self.active_projects.retain(|p| all_projects.contains(p));
+        self.active_tags.retain(|t| self.all_tags.contains(t));
+        self.active_projects
+            .retain(|p| self.all_projects.contains(p));
     }
 
     fn start_edit(&mut self, date: NaiveDate, filtered_idx: usize) {
@@ -1467,10 +1472,10 @@ impl App {
 
         let (all_tags, all_projects, all_accounts, all_descriptions) =
             collect_entry_metadata(&self.file);
-        self.all_tags = all_tags.iter().cloned().collect();
-        self.all_projects = all_projects.iter().cloned().collect();
-        self.all_accounts = all_accounts.iter().cloned().collect();
-        self.all_descriptions = all_descriptions.iter().cloned().collect();
+        self.all_tags = all_tags;
+        self.all_projects = all_projects;
+        self.all_accounts = all_accounts;
+        self.all_descriptions = all_descriptions;
 
         self.edit = None;
         self.dirty = false;
