@@ -15,7 +15,7 @@ pub(crate) mod state;
 pub(crate) use state::{
     App, AppMessageKind, DateFilter, DisplayRow, EditField, EditState,
     EditWidget, FieldNavDirection,
-    Panel, TableView, flatten_message_log, MESSAGES_PANEL_HEIGHT, MESSAGES_VIEWPORT_LINES,
+    Panel, flatten_message_log, MESSAGES_PANEL_HEIGHT, MESSAGES_VIEWPORT_LINES,
 };
 
 impl App {
@@ -34,8 +34,6 @@ impl App {
             show_non_billable: true,
             focus: Panel::Entries,
             filter_cursor: 0,
-            view: TableView::Collapsed,
-            table_state: TableState::default(),
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::new(),
             filtered_rows: Vec::new(),

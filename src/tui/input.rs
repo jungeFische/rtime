@@ -9,7 +9,7 @@ use ratatui::{
 use crate::watcher::WatchEvent;
 
 use super::{
-    App, AppMessageKind, DateFilter, EditWidget, FieldNavDirection, Panel, TableView, draw,
+    App, AppMessageKind, DateFilter, DisplayRow, EditWidget, FieldNavDirection, Panel, draw,
 };
 
 pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
@@ -60,18 +60,7 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                 }
 
                 match key.code {
-                KeyCode::Esc => match &app.view {
-                    TableView::DrillIn(_) => {
-                        app.view = TableView::Collapsed;
-                    }
-                    TableView::Collapsed => return Ok(()),
-                },
-
-                KeyCode::Backspace => {
-                    if matches!(app.view, TableView::DrillIn(_)) {
-                        app.view = TableView::Collapsed;
-                    }
-                }
+                KeyCode::Esc => return Ok(()),
 
                 KeyCode::Tab | KeyCode::BackTab => {
                     app.focus = app.next_focus(key.code == KeyCode::BackTab);
@@ -79,13 +68,9 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
 
                 KeyCode::Up | KeyCode::Char('k') => match app.focus {
                     Panel::Entries => {
-                        let state = match &app.view {
-                            TableView::Collapsed => &mut app.collapsed_table_state,
-                            TableView::DrillIn(_) => &mut app.table_state,
-                        };
-                        if let Some(sel) = state.selected()
+                        if let Some(sel) = app.collapsed_table_state.selected()
                             && sel > 0 {
-                                state.select(Some(sel - 1));
+                                app.collapsed_table_state.select(Some(sel - 1));
                             }
                     }
                     Panel::Filters => {
@@ -99,21 +84,12 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                 },
 
                 KeyCode::Down | KeyCode::Char('j') => match app.focus {
-                    Panel::Entries => match &app.view {
-                        TableView::Collapsed => {
-                            if let Some(sel) = app.collapsed_table_state.selected()
-                                && sel + 1 < app.collapsed_row_count() {
-                                    app.collapsed_table_state.select(Some(sel + 1));
-                                }
-                        }
-                        TableView::DrillIn(date) => {
-                            let count = app.drill_in_rows(*date).len();
-                            if let Some(sel) = app.table_state.selected()
-                                && sel + 1 < count {
-                                    app.table_state.select(Some(sel + 1));
-                                }
-                        }
-                    },
+                    Panel::Entries => {
+                        if let Some(sel) = app.collapsed_table_state.selected()
+                            && sel + 1 < app.collapsed_row_count() {
+                                app.collapsed_table_state.select(Some(sel + 1));
+                            }
+                    }
                     Panel::Filters => {
                         let max = app.selectable_indices().len();
                         if app.filter_cursor + 1 < max {
@@ -127,35 +103,29 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
 
                 KeyCode::Enter => match app.focus {
                     Panel::Filters => app.toggle_current_filter(),
-                    Panel::Entries => match &app.view {
-                        TableView::Collapsed => {
-                            if let Some(date) = app.selected_day() {
-                                app.view = TableView::DrillIn(date);
-                                app.table_state.select(Some(0));
+                    Panel::Entries => {
+                        let sel = app.collapsed_table_state.selected();
+                        match sel.and_then(|s| app.display_rows.get(s)) {
+                            Some(DisplayRow::Day(si)) => {
+                                let date = app.day_summaries[*si].date;
+                                app.toggle_day_expansion(date);
                             }
-                        }
-                        TableView::DrillIn(date) => {
-                            if let Some(sel) = app.table_state.selected() {
-                                app.start_edit(*date, sel);
+                            Some(DisplayRow::Entry(ri)) => {
+                                let row = &app.filtered_rows[*ri];
+                                app.start_edit_by_index(row.date, row.entry_index);
                             }
+                            None => {}
                         }
-                    },
+                    }
                     Panel::Messages => {}
                 },
 
                 KeyCode::Char(' ') => match app.focus {
                     Panel::Filters => app.toggle_current_filter(),
                     Panel::Entries => {
-                        if matches!(app.view, TableView::Collapsed)
-                            && let Some(date) = app.selected_day() {
-                                if app.expanded_days.contains(&date) {
-                                    app.expanded_days.remove(&date);
-                                } else {
-                                    app.expanded_days.insert(date);
-                                }
-                                app.rebuild_display_rows();
-                                app.clamp_selections();
-                            }
+                        if let Some(date) = app.selected_day() {
+                            app.toggle_day_expansion(date);
+                        }
                     }
                     Panel::Messages => {}
                 },
@@ -175,6 +145,12 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
 
                 KeyCode::Char('e') => {
                     if app.focus == Panel::Entries {
+                        app.expand_all_days();
+                    }
+                }
+
+                KeyCode::Char('E') => {
+                    if app.focus == Panel::Entries {
                         if app.dirty {
                             app.push_app_message(
                                 AppMessageKind::Warning,
@@ -183,6 +159,12 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                         } else {
                             app.open_external_editor(terminal);
                         }
+                    }
+                }
+
+                KeyCode::Char('c') => {
+                    if app.focus == Panel::Entries {
+                        app.collapse_all_days();
                     }
                 }
 
@@ -195,22 +177,17 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
 
                 KeyCode::Char('n') => {
                     if app.focus == Panel::Entries {
-                        match app.view {
-                            TableView::DrillIn(date) => app.add_entry_and_start_edit(date),
-                            TableView::Collapsed => {
-                                let today = chrono::Local::now().date_naive();
-                                app.add_entry_and_start_edit(today);
-                            }
-                        }
+                        let date = app
+                            .selected_day()
+                            .unwrap_or_else(|| chrono::Local::now().date_naive());
+                        app.add_entry_and_start_edit(date);
                     }
                 }
 
                 KeyCode::Char('x') => {
-                    if app.focus == Panel::Entries
-                        && let TableView::DrillIn(date) = app.view
-                            && let Some(sel) = app.table_state.selected() {
-                                app.delete_selected_entry(date, sel);
-                            }
+                    if app.focus == Panel::Entries {
+                        app.delete_selected_collapsed_entry();
+                    }
                 }
 
                 KeyCode::Char('W') => {

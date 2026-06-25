@@ -1,4 +1,4 @@
-use chrono::{NaiveDate, Timelike};
+use chrono::Timelike;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -11,7 +11,7 @@ use crate::edit::TimeSegment;
 use crate::model::{format_hm, Note};
 
 use super::{
-    App, AppMessageKind, DisplayRow, EditField, EditState, EditWidget, Panel, TableView,
+    App, AppMessageKind, DisplayRow, EditField, EditState, EditWidget, Panel,
     flatten_message_log, MESSAGES_PANEL_HEIGHT,
 };
 
@@ -129,10 +129,7 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let chunks = Layout::vertical(constraints).split(area);
 
-    match &app.view {
-        TableView::Collapsed => draw_collapsed_table(f, app, chunks[0]),
-        TableView::DrillIn(date) => draw_drill_in_table(f, app, *date, chunks[0]),
-    }
+    draw_collapsed_table(f, app, chunks[0]);
     if app.edit.is_some() {
         draw_edit_overlay(f, app, chunks[0]);
     }
@@ -242,85 +239,6 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
         .highlight_symbol("▶ ");
 
     f.render_stateful_widget(table, area, &mut app.collapsed_table_state);
-}
-
-fn draw_drill_in_table(f: &mut Frame, app: &mut App, date: NaiveDate, area: Rect) {
-    let title = format!(" Entries — {} ", date.format("%A, %d.%m.%Y"));
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(if app.focus == Panel::Entries {
-            Style::default().fg(Color::Cyan)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        });
-
-    let header = Row::new(vec![
-        Cell::from("Start"),
-        Cell::from("End"),
-        Cell::from("Net"),
-        Cell::from("$"),
-        Cell::from("Project"),
-        Cell::from("Account"),
-        Cell::from("Description"),
-    ])
-    .style(
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-    )
-    .bottom_margin(1);
-
-    let rows: Vec<Row> = app
-        .filtered_rows
-        .iter()
-        .filter(|r| r.date == date)
-        .map(|row| {
-            let bill = if row.billable { "✓" } else { "✗" };
-            let bill_style = if row.billable {
-                Style::default().fg(Color::Green)
-            } else {
-                Style::default().fg(Color::Red)
-            };
-            let row_style = if app.is_invalid_entry(row.date, row.entry_index) {
-                Style::default().fg(Color::Red)
-            } else {
-                Style::default()
-            };
-            Row::new(vec![
-                Cell::from(row.start.clone()),
-                Cell::from(row.end_time.clone()),
-                Cell::from(format_hm(row.net_minutes)),
-                Cell::from(bill).style(bill_style),
-                Cell::from(row.project.clone()),
-                Cell::from(row.account.clone()),
-                Cell::from(row.description.clone()),
-            ])
-            .style(row_style)
-        })
-        .collect();
-
-    let widths = [
-        Constraint::Length(5),
-        Constraint::Length(5),
-        Constraint::Length(9),
-        Constraint::Length(1),
-        Constraint::Length(14),
-        Constraint::Length(16),
-        Constraint::Min(10),
-    ];
-
-    let table = Table::new(rows, widths)
-        .header(header)
-        .block(block)
-        .row_highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▶ ");
-
-    f.render_stateful_widget(table, area, &mut app.table_state);
 }
 
 fn draw_edit_overlay(f: &mut Frame, app: &App, area: Rect) {
@@ -533,14 +451,7 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
     let hints = if let Some(h) = &edit_hints {
         h.as_str()
     } else {
-        match &app.view {
-            TableView::Collapsed => {
-                "q:Quit  Tab:Focus  ↑↓:Nav  Space:Expand  Enter:Detail  e:Edit  a/w/d:Date  W:Watch"
-            }
-            TableView::DrillIn(_) => {
-                "q:Quit  Esc:Back  ↑↓:Nav  Enter:Edit  n:New  x:Delete  s:Save  e:Ext  W:Watch"
-            }
-        }
+        "q:Quit  Tab:Focus  ↑↓:Nav  Enter/Space:Expand  e:Expand All  c:Collapse All  E:ExtEdit  n:New  x:Delete  s:Save  a/w/d:Date  W:Watch"
     };
 
     let mut spans = vec![

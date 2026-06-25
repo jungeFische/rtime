@@ -41,11 +41,6 @@ pub(crate) enum Panel {
     Messages,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TableView {
-    Collapsed,
-    DrillIn(NaiveDate),
-}
 
 pub(crate) struct FlatRow {
     pub(crate) date: NaiveDate,
@@ -677,7 +672,6 @@ struct ReloadContext {
     show_non_billable: bool,
     known_tags: BTreeSet<String>,
     known_projects: BTreeSet<String>,
-    view: TableView,
     expanded_days: BTreeSet<NaiveDate>,
     selected_date: Option<NaiveDate>,
     selected_entry_index: Option<usize>,
@@ -798,9 +792,7 @@ pub(crate) struct App {
     // UI
     pub(crate) focus: Panel,
     pub(crate) filter_cursor: usize,
-    // Table views
-    pub(crate) view: TableView,
-    pub(crate) table_state: TableState,
+    // Table
     pub(crate) collapsed_table_state: TableState,
     pub(crate) expanded_days: BTreeSet<NaiveDate>,
     // Derived data
@@ -1036,8 +1028,46 @@ impl App {
         }
     }
 
+    pub(crate) fn toggle_day_expansion(&mut self, date: NaiveDate) {
+        if self.expanded_days.contains(&date) {
+            self.expanded_days.remove(&date);
+        } else {
+            self.expanded_days.insert(date);
+        }
+        self.rebuild_display_rows();
+        self.clamp_selections();
+    }
+
+    pub(crate) fn expand_all_days(&mut self) {
+        for summary in &self.day_summaries {
+            self.expanded_days.insert(summary.date);
+        }
+        self.rebuild_display_rows();
+        self.clamp_selections();
+    }
+
+    pub(crate) fn collapse_all_days(&mut self) {
+        self.expanded_days.clear();
+        self.rebuild_display_rows();
+        self.clamp_selections();
+    }
+
+    fn select_collapsed_entry(&mut self, date: NaiveDate, entry_index: usize) {
+        self.expanded_days.insert(date);
+        self.rebuild_display_rows();
+        for (sel, display_row) in self.display_rows.iter().enumerate() {
+            if let DisplayRow::Entry(ri) = display_row {
+                let row = &self.filtered_rows[*ri];
+                if row.date == date && row.entry_index == entry_index {
+                    self.collapsed_table_state.select(Some(sel));
+                    return;
+                }
+            }
+        }
+        self.clamp_selections();
+    }
+
     pub(crate) fn clamp_selections(&mut self) {
-        // Collapsed view
         if let Some(sel) = self.collapsed_table_state.selected() {
             if sel >= self.display_rows.len() {
                 self.collapsed_table_state.select(if self.display_rows.is_empty() {
@@ -1048,19 +1078,6 @@ impl App {
             }
         } else if !self.display_rows.is_empty() {
             self.collapsed_table_state.select(Some(0));
-        }
-
-        // Drill-in view
-        if let TableView::DrillIn(date) = self.view {
-            let count = self.filtered_rows.iter().filter(|r| r.date == date).count();
-            if let Some(sel) = self.table_state.selected() {
-                if sel >= count {
-                    self.table_state
-                        .select(if count == 0 { None } else { Some(count - 1) });
-                }
-            } else if count > 0 {
-                self.table_state.select(Some(0));
-            }
         }
     }
 
@@ -1094,16 +1111,54 @@ impl App {
         self.display_rows.len()
     }
 
-    fn drill_in_entry_index(&self, date: NaiveDate, filtered_idx: usize) -> Option<usize> {
-        self.filtered_rows
-            .iter()
-            .filter(|row| row.date == date)
-            .nth(filtered_idx)
-            .map(|row| row.entry_index)
+    pub(crate) fn start_edit_by_index(&mut self, date: NaiveDate, entry_index: usize) {
+        let field = EditField::Start;
+        let Some(entry) = self
+            .file
+            .days
+            .get(&date)
+            .and_then(|entries| entries.get(entry_index))
+        else {
+            return;
+        };
+        let (edit, warn) = self.edit_state_for_field(date, entry_index, field, entry);
+        if let Some(msg) = warn {
+            self.push_app_message(AppMessageKind::Warning, msg);
+        }
+        self.edit = Some(edit);
     }
 
-    pub(crate) fn drill_in_rows(&self, date: NaiveDate) -> Vec<&FlatRow> {
-        self.filtered_rows.iter().filter(|r| r.date == date).collect()
+    pub(crate) fn delete_selected_collapsed_entry(&mut self) {
+        let Some(sel) = self.collapsed_table_state.selected() else {
+            return;
+        };
+        let Some(DisplayRow::Entry(ri)) = self.display_rows.get(sel) else {
+            return;
+        };
+        let row = &self.filtered_rows[*ri];
+        let date = row.date;
+        let entry_index = row.entry_index;
+        self.delete_entry_by_index(date, entry_index);
+    }
+
+    pub(crate) fn delete_entry_by_index(&mut self, date: NaiveDate, entry_index: usize) {
+        let Some(entries) = self.file.days.get_mut(&date) else {
+            return;
+        };
+        if entry_index >= entries.len() {
+            return;
+        }
+        entries.remove(entry_index);
+        if entries.is_empty() {
+            self.file.days.remove(&date);
+            self.expanded_days.remove(&date);
+            self.edit = None;
+        }
+        self.dirty = true;
+        self.quit_pending = false;
+        self.refresh_metadata();
+        self.recompute();
+        self.clamp_selections();
     }
 
     pub(crate) fn summary(&self) -> (i64, i64, i64) {
@@ -1268,28 +1323,23 @@ impl App {
             .retain(|p| self.all_projects.contains(p));
     }
 
-    pub(crate) fn start_edit(&mut self, date: NaiveDate, filtered_idx: usize) {
-        let Some(entry_index) = self
-            .drill_in_rows(date)
-            .get(filtered_idx)
-            .map(|row| row.entry_index)
-        else {
-            return;
-        };
-        let field = EditField::Start;
-        let Some(entry) = self
-            .file
-            .days
-            .get(&date)
-            .and_then(|entries| entries.get(entry_index))
-        else {
-            return;
-        };
-        let (edit, warn) = self.edit_state_for_field(date, entry_index, field, entry);
-        if let Some(msg) = warn {
-            self.push_app_message(AppMessageKind::Warning, msg);
+    pub(crate) fn cancel_edit(&mut self) {
+        if let Some(edit) = self.edit.take()
+            && edit.creating
+        {
+            if let Some(entries) = self.file.days.get_mut(&edit.date) {
+                if edit.entry_index < entries.len() {
+                    entries.remove(edit.entry_index);
+                }
+                if entries.is_empty() {
+                    self.file.days.remove(&edit.date);
+                    self.expanded_days.remove(&edit.date);
+                }
+            }
+            self.refresh_metadata();
+            self.recompute();
         }
-        self.edit = Some(edit);
+        self.maybe_retry_auto_reload();
     }
 
     fn edit_state_for_field(
@@ -1332,25 +1382,6 @@ impl App {
         )
     }
 
-    pub(crate) fn cancel_edit(&mut self) {
-        if let Some(edit) = self.edit.take()
-            && edit.creating
-        {
-            if let Some(entries) = self.file.days.get_mut(&edit.date) {
-                if edit.entry_index < entries.len() {
-                    entries.remove(edit.entry_index);
-                }
-                if entries.is_empty() {
-                    self.file.days.remove(&edit.date);
-                    self.view = TableView::Collapsed;
-                }
-            }
-            self.refresh_metadata();
-            self.recompute();
-        }
-        self.maybe_retry_auto_reload();
-    }
-
     pub(crate) fn commit_edit_field(&mut self, dir: FieldNavDirection) {
         let Some(edit) = self.edit.take() else {
             return;
@@ -1379,11 +1410,7 @@ impl App {
                         self.recompute();
                         edit.entry_index
                     };
-                    self.view = TableView::DrillIn(new_date);
-                    let count = self.drill_in_rows(new_date).len();
-                    if count > 0 {
-                        self.table_state.select(Some(count - 1));
-                    }
+                    self.select_collapsed_entry(new_date, entry_index);
                     if !self.date_matches_filter(new_date) {
                         self.push_app_message(
                             AppMessageKind::Warning,
@@ -1513,10 +1540,7 @@ impl App {
         self.recompute();
 
         let entry_index = self.file.days[&date].len() - 1;
-        let count = self.drill_in_rows(date).len();
-        if count > 0 {
-            self.table_state.select(Some(count - 1));
-        }
+        self.select_collapsed_entry(date, entry_index);
 
         let Some(entry) = self
             .file
@@ -1577,31 +1601,73 @@ impl App {
         }
     }
 
-    pub(crate) fn delete_selected_entry(&mut self, date: NaiveDate, filtered_idx: usize) {
-        let Some(entry_index) = self
-            .drill_in_rows(date)
-            .get(filtered_idx)
-            .map(|row| row.entry_index)
-        else {
-            return;
+    fn snapshot_reload_context(&self) -> ReloadContext {
+        let (selected_date, selected_entry_index) = {
+            let Some(sel) = self.collapsed_table_state.selected() else {
+                return self.base_reload_context(None, None);
+            };
+            match self.display_rows.get(sel) {
+                Some(DisplayRow::Day(si)) => (
+                    Some(self.day_summaries[*si].date),
+                    None,
+                ),
+                Some(DisplayRow::Entry(ri)) => {
+                    let row = &self.filtered_rows[*ri];
+                    (Some(row.date), Some(row.entry_index))
+                }
+                None => (None, None),
+            }
         };
-        let Some(entries) = self.file.days.get_mut(&date) else {
-            return;
-        };
-        if entry_index >= entries.len() {
-            return;
+
+        self.base_reload_context(selected_date, selected_entry_index)
+    }
+
+    fn base_reload_context(
+        &self,
+        selected_date: Option<NaiveDate>,
+        selected_entry_index: Option<usize>,
+    ) -> ReloadContext {
+        ReloadContext {
+            date_filter: self.date_filter,
+            active_tags: self.active_tags.clone(),
+            active_projects: self.active_projects.clone(),
+            show_billable: self.show_billable,
+            show_non_billable: self.show_non_billable,
+            known_tags: self.all_tags.iter().cloned().collect(),
+            known_projects: self.all_projects.iter().cloned().collect(),
+            expanded_days: self.expanded_days.clone(),
+            selected_date,
+            selected_entry_index,
         }
-        entries.remove(entry_index);
-        if entries.is_empty() {
-            self.file.days.remove(&date);
-            self.view = TableView::Collapsed;
-            self.edit = None;
+    }
+
+    fn restore_reload_context(&mut self, ctx: ReloadContext) {
+        self.date_filter = ctx.date_filter;
+        self.show_billable = ctx.show_billable;
+        self.show_non_billable = ctx.show_non_billable;
+
+        self.active_tags = ctx.active_tags;
+        for tag in &self.all_tags {
+            if !ctx.known_tags.contains(tag) {
+                self.active_tags.insert(tag.clone());
+            }
         }
-        self.dirty = true;
-        self.quit_pending = false;
-        self.refresh_metadata();
+
+        self.active_projects = ctx.active_projects;
+        for project in &self.all_projects {
+            if !ctx.known_projects.contains(project) {
+                self.active_projects.insert(project.clone());
+            }
+        }
+
+        self.expanded_days = ctx
+            .expanded_days
+            .into_iter()
+            .filter(|date| self.file.days.contains_key(date))
+            .collect();
+
         self.recompute();
-        self.clamp_selections();
+        self.restore_selection(ctx.selected_date, ctx.selected_entry_index);
     }
 
     fn reload(&mut self) -> io::Result<()> {
@@ -1658,92 +1724,6 @@ impl App {
         );
     }
 
-    fn snapshot_reload_context(&self) -> ReloadContext {
-        let (selected_date, selected_entry_index) = match &self.view {
-            TableView::DrillIn(date) => {
-                let entry_index = self
-                    .table_state
-                    .selected()
-                    .and_then(|sel| self.drill_in_entry_index(*date, sel));
-                (Some(*date), entry_index)
-            }
-            TableView::Collapsed => {
-                let Some(sel) = self.collapsed_table_state.selected() else {
-                    return self.base_reload_context(None, None);
-                };
-                match self.display_rows.get(sel) {
-                    Some(DisplayRow::Day(si)) => (
-                        Some(self.day_summaries[*si].date),
-                        None,
-                    ),
-                    Some(DisplayRow::Entry(ri)) => {
-                        let row = &self.filtered_rows[*ri];
-                        (Some(row.date), Some(row.entry_index))
-                    }
-                    None => (None, None),
-                }
-            }
-        };
-
-        self.base_reload_context(selected_date, selected_entry_index)
-    }
-
-    fn base_reload_context(
-        &self,
-        selected_date: Option<NaiveDate>,
-        selected_entry_index: Option<usize>,
-    ) -> ReloadContext {
-        ReloadContext {
-            date_filter: self.date_filter,
-            active_tags: self.active_tags.clone(),
-            active_projects: self.active_projects.clone(),
-            show_billable: self.show_billable,
-            show_non_billable: self.show_non_billable,
-            known_tags: self.all_tags.iter().cloned().collect(),
-            known_projects: self.all_projects.iter().cloned().collect(),
-            view: self.view.clone(),
-            expanded_days: self.expanded_days.clone(),
-            selected_date,
-            selected_entry_index,
-        }
-    }
-
-    fn restore_reload_context(&mut self, ctx: ReloadContext) {
-        self.date_filter = ctx.date_filter;
-        self.show_billable = ctx.show_billable;
-        self.show_non_billable = ctx.show_non_billable;
-
-        self.active_tags = ctx.active_tags;
-        for tag in &self.all_tags {
-            if !ctx.known_tags.contains(tag) {
-                self.active_tags.insert(tag.clone());
-            }
-        }
-
-        self.active_projects = ctx.active_projects;
-        for project in &self.all_projects {
-            if !ctx.known_projects.contains(project) {
-                self.active_projects.insert(project.clone());
-            }
-        }
-
-        self.expanded_days = ctx
-            .expanded_days
-            .into_iter()
-            .filter(|date| self.file.days.contains_key(date))
-            .collect();
-
-        self.view = match ctx.view {
-            TableView::DrillIn(date) if self.file.days.contains_key(&date) => {
-                TableView::DrillIn(date)
-            }
-            _ => TableView::Collapsed,
-        };
-
-        self.recompute();
-        self.restore_selection(ctx.selected_date, ctx.selected_entry_index);
-    }
-
     fn restore_selection(
         &mut self,
         selected_date: Option<NaiveDate>,
@@ -1756,29 +1736,7 @@ impl App {
             return;
         };
 
-        match self.view {
-            TableView::DrillIn(drill_date) => {
-                if let Some(entry_index) = selected_entry_index {
-                    for (sel, row) in self
-                        .filtered_rows
-                        .iter()
-                        .filter(|row| row.date == drill_date)
-                        .enumerate()
-                    {
-                        if row.entry_index == entry_index {
-                            self.table_state.select(Some(sel));
-                            return;
-                        }
-                    }
-                }
-                if self.drill_in_rows(drill_date).is_empty() {
-                    self.table_state.select(None);
-                } else {
-                    self.table_state.select(Some(0));
-                }
-            }
-            TableView::Collapsed => self.restore_collapsed_selection(date, selected_entry_index),
-        }
+        self.restore_collapsed_selection(date, selected_entry_index);
     }
 
     fn restore_collapsed_selection(
@@ -1817,24 +1775,15 @@ impl App {
     }
 
     fn selected_file_entry(&self) -> Option<(NaiveDate, usize)> {
-        match &self.view {
-            TableView::DrillIn(date) => {
-                let sel = self.table_state.selected()?;
-                let entry_index = self.drill_in_entry_index(*date, sel)?;
-                Some((*date, entry_index))
+        let sel = self.collapsed_table_state.selected()?;
+        match self.display_rows.get(sel)? {
+            DisplayRow::Entry(ri) => {
+                let row = self.filtered_rows.get(*ri)?;
+                Some((row.date, row.entry_index))
             }
-            TableView::Collapsed => {
-                let sel = self.collapsed_table_state.selected()?;
-                match self.display_rows.get(sel)? {
-                    DisplayRow::Entry(ri) => {
-                        let row = self.filtered_rows.get(*ri)?;
-                        Some((row.date, row.entry_index))
-                    }
-                    DisplayRow::Day(si) => {
-                        let date = self.day_summaries.get(*si)?.date;
-                        Some((date, 0))
-                    }
-                }
+            DisplayRow::Day(si) => {
+                let date = self.day_summaries.get(*si)?.date;
+                Some((date, 0))
             }
         }
     }
@@ -1959,8 +1908,6 @@ mod creation_flow_tests {
             show_non_billable: true,
             focus: Panel::Entries,
             filter_cursor: 0,
-            view: TableView::Collapsed,
-            table_state: TableState::default(),
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::new(),
             filtered_rows: Vec::new(),
@@ -1993,7 +1940,6 @@ mod creation_flow_tests {
     #[test]
     fn add_entry_and_start_edit_leaves_dirty_false() {
         let mut app = test_app();
-        app.view = TableView::DrillIn(DATE);
         app.add_entry_and_start_edit(DATE);
         assert!(!app.dirty);
         assert!(app.edit.as_ref().is_some_and(|e| e.creating));
@@ -2003,19 +1949,16 @@ mod creation_flow_tests {
     #[test]
     fn cancel_edit_discards_draft_entry() {
         let mut app = test_app();
-        app.view = TableView::DrillIn(DATE);
         app.add_entry_and_start_edit(DATE);
         app.cancel_edit();
         assert!(!app.dirty);
         assert!(app.edit.is_none());
         assert!(!app.file.days.contains_key(&DATE));
-        assert_eq!(app.view, TableView::Collapsed);
     }
 
     #[test]
     fn tab_through_fields_finalises_entry() {
         let mut app = test_app();
-        app.view = TableView::DrillIn(DATE);
         app.add_entry_and_start_edit(DATE);
 
         // 8 Tab presses advance through Date→Start→End→Break→Billable→Project→Account→Description→Tags
@@ -2038,7 +1981,6 @@ mod creation_flow_tests {
     #[test]
     fn stay_during_creation_on_date_field_advances_to_start() {
         let mut app = test_app();
-        app.view = TableView::DrillIn(DATE);
         app.add_entry_and_start_edit(DATE);
         assert!(matches!(app.edit.as_ref().unwrap().field, EditField::Date));
         // Enter on Date field confirms the date and opens Start.
@@ -2051,7 +1993,6 @@ mod creation_flow_tests {
     #[test]
     fn prev_during_creation_from_start_returns_to_date() {
         let mut app = test_app();
-        app.view = TableView::DrillIn(DATE);
         app.add_entry_and_start_edit(DATE);
         // Tab: Date → Start
         app.commit_edit_field(FieldNavDirection::Next);
@@ -2080,7 +2021,6 @@ mod creation_flow_tests {
                 tags: vec!["backend".into(), "dev".into()],
             }],
         );
-        app.view = TableView::DrillIn(DATE);
         app.add_entry_and_start_edit(DATE);
 
         let entry = &app.file.days[&DATE][0];
@@ -2099,7 +2039,6 @@ mod creation_flow_tests {
         let now = chrono::Local::now().time();
         let (expected_start, expected_end) = default_entry_times_at(now);
         let mut app = test_app();
-        app.view = TableView::DrillIn(DATE);
         app.add_entry_and_start_edit(DATE);
 
         let entry = &app.file.days[&DATE][0];
@@ -2118,7 +2057,6 @@ mod creation_flow_tests {
     #[test]
     fn add_entry_uses_empty_sheet_fallback() {
         let mut app = test_app();
-        app.view = TableView::DrillIn(DATE);
         app.add_entry_and_start_edit(DATE);
 
         let entry = &app.file.days[&DATE][0];
@@ -2137,7 +2075,6 @@ mod creation_flow_tests {
     fn n_from_collapsed_opens_date_field_in_creation_mode() {
         let mut app = test_app();
         // Ensure we start in Collapsed view.
-        assert_eq!(app.view, TableView::Collapsed);
         let today = chrono::Local::now().date_naive();
         app.add_entry_and_start_edit(today);
         let edit = app.edit.as_ref().expect("edit should be open");
@@ -2167,7 +2104,7 @@ mod creation_flow_tests {
         assert!(!app.file.days.contains_key(&DATE), "old day should be removed");
         assert!(app.file.days.contains_key(&other_date), "new day should be created");
         assert_eq!(app.file.days[&other_date].len(), 1);
-        assert_eq!(app.view, TableView::DrillIn(other_date));
+        assert!(app.expanded_days.contains(&other_date));
         // Creation continues at Start field.
         assert!(app.edit.as_ref().is_some_and(|e| {
             e.creating && matches!(e.field, EditField::Start) && e.date == other_date
@@ -2185,14 +2122,12 @@ mod creation_flow_tests {
 
         assert!(app.edit.is_none());
         assert!(!app.file.days.contains_key(&DATE));
-        assert_eq!(app.view, TableView::Collapsed);
         assert!(!app.dirty);
     }
 
     #[test]
-    fn full_creation_from_collapsed_ends_with_dirty_and_drill_in() {
+    fn full_creation_from_collapsed_ends_with_dirty_and_expanded_day() {
         let mut app = test_app();
-        assert_eq!(app.view, TableView::Collapsed);
         app.add_entry_and_start_edit(DATE);
 
         // 9 Tabs: Date + 7 entry fields lands on Tags; one more finalises.
@@ -2202,7 +2137,7 @@ mod creation_flow_tests {
 
         assert!(app.dirty);
         assert!(app.edit.is_none());
-        assert_eq!(app.view, TableView::DrillIn(DATE));
+        assert!(app.expanded_days.contains(&DATE));
         assert_eq!(app.file.days[&DATE].len(), 1);
     }
 
@@ -2244,5 +2179,122 @@ mod creation_flow_tests {
             .iter()
             .any(|m| m.kind == AppMessageKind::Warning && m.text.contains("date filter"));
         assert!(has_filter_warning, "expected a filter-mismatch warning");
+    }
+}
+
+#[cfg(test)]
+mod accordion_tests {
+    use std::path::PathBuf;
+
+    use chrono::NaiveDate;
+
+    use crate::edit::collect_entry_metadata;
+    use crate::model::{TimeEntry, TimesheetFile};
+
+    use super::*;
+
+    fn test_app_with_day(date: NaiveDate, entries: Vec<TimeEntry>) -> App {
+        let mut file = TimesheetFile {
+            notes: vec![],
+            days: Default::default(),
+        };
+        file.days.insert(date, entries);
+        let (all_tags, all_projects, all_accounts, all_descriptions) =
+            collect_entry_metadata(&file);
+
+        let mut app = App {
+            file,
+            path: PathBuf::from("test.yaml"),
+            date_filter: DateFilter::All,
+            active_tags: all_tags.iter().cloned().collect(),
+            active_projects: all_projects.iter().cloned().collect(),
+            show_billable: true,
+            show_non_billable: true,
+            focus: Panel::Entries,
+            filter_cursor: 0,
+            collapsed_table_state: TableState::default(),
+            expanded_days: BTreeSet::new(),
+            filtered_rows: Vec::new(),
+            day_summaries: Vec::new(),
+            display_rows: Vec::new(),
+            validation_issues: Vec::new(),
+            invalid_entries: HashSet::new(),
+            all_tags,
+            all_projects,
+            all_accounts,
+            all_descriptions,
+            dirty: false,
+            edit: None,
+            quit_pending: false,
+            message_log: Vec::new(),
+            message_scroll_offset: 0,
+            message_scroll_pending: false,
+            messages_panel_width: 80,
+            messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
+            validation_summary: None,
+            watch: FileWatch::new(&PathBuf::from("test.yaml"), false),
+        };
+        app.recompute();
+        app.collapsed_table_state.select(Some(0));
+        app
+    }
+
+    fn sample_entry() -> TimeEntry {
+        TimeEntry {
+            project: "P".into(),
+            account: "A".into(),
+            start: "09:00".into(),
+            end_time: "12:00".into(),
+            break_mins: 0,
+            billable: true,
+            description: "Work".into(),
+            tags: Vec::new(),
+        }
+    }
+
+    const DATE: NaiveDate = match NaiveDate::from_ymd_opt(2026, 6, 24) {
+        Some(d) => d,
+        None => panic!("invalid test date"),
+    };
+
+    #[test]
+    fn toggle_day_expansion_shows_child_rows() {
+        let mut app = test_app_with_day(DATE, vec![sample_entry()]);
+        assert_eq!(app.display_rows.len(), 1);
+
+        app.toggle_day_expansion(DATE);
+
+        assert!(app.expanded_days.contains(&DATE));
+        assert_eq!(app.display_rows.len(), 2);
+        assert!(matches!(app.display_rows[1], DisplayRow::Entry(_)));
+    }
+
+    #[test]
+    fn expand_all_then_collapse_all() {
+        let other_date = NaiveDate::from_ymd_opt(2026, 6, 23).unwrap();
+        let mut app = test_app_with_day(DATE, vec![sample_entry()]);
+        app.file.days.insert(other_date, vec![sample_entry()]);
+        app.refresh_metadata();
+        app.recompute();
+
+        app.expand_all_days();
+        assert_eq!(app.expanded_days.len(), 2);
+        assert_eq!(app.display_rows.len(), 4);
+
+        app.collapse_all_days();
+        assert!(app.expanded_days.is_empty());
+        assert_eq!(app.display_rows.len(), 2);
+    }
+
+    #[test]
+    fn delete_day_clears_expanded() {
+        let mut app = test_app_with_day(DATE, vec![sample_entry()]);
+        app.expand_all_days();
+        assert!(app.expanded_days.contains(&DATE));
+
+        app.delete_entry_by_index(DATE, 0);
+
+        assert!(!app.file.days.contains_key(&DATE));
+        assert!(!app.expanded_days.contains(&DATE));
     }
 }
