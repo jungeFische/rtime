@@ -881,7 +881,7 @@ impl App {
                     account: entry.account.clone(),
                     start: entry.start.clone(),
                     end_time: entry.end_time.clone(),
-                    net_minutes: entry.net_minutes(),
+                    net_minutes: entry.net_minutes().unwrap_or(0),
                     billable: entry.billable,
                     description: entry.description.clone(),
                 });

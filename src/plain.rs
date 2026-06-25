@@ -41,7 +41,13 @@ pub fn evaluate(file: &TimesheetFile) {
         let mut day_billable: i64 = 0;
 
         for entry in entries {
-            let mins = entry.net_minutes();
+            let mins = match entry.net_minutes() {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("warning: {e}");
+                    0
+                }
+            };
             day_total += mins;
             if entry.billable {
                 day_billable += mins;

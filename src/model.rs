@@ -47,16 +47,6 @@ pub struct TimesheetFile {
 }
 
 impl TimeEntry {
-    pub fn parse_start(&self) -> NaiveTime {
-        NaiveTime::parse_from_str(&self.start, "%H:%M")
-            .unwrap_or_else(|e| panic!("Invalid start time '{}': {}", self.start, e))
-    }
-
-    pub fn parse_end(&self) -> NaiveTime {
-        NaiveTime::parse_from_str(&self.end_time, "%H:%M")
-            .unwrap_or_else(|e| panic!("Invalid end time '{}': {}", self.end_time, e))
-    }
-
     pub fn try_parse_start(&self) -> Result<NaiveTime, String> {
         NaiveTime::parse_from_str(&self.start, "%H:%M")
             .map_err(|_| format!("Invalid start time '{}', use HH:MM", self.start))
@@ -67,9 +57,18 @@ impl TimeEntry {
             .map_err(|_| format!("Invalid end time '{}', use HH:MM", self.end_time))
     }
 
-    pub fn net_minutes(&self) -> i64 {
-        let duration = self.parse_end() - self.parse_start();
-        duration.num_minutes() - self.break_mins as i64
+    pub fn net_minutes(&self) -> Result<i64, String> {
+        let start = self.try_parse_start()?;
+        let end = self.try_parse_end()?;
+        let duration_mins = (end - start).num_minutes();
+        duration_mins
+            .checked_sub(self.break_mins as i64)
+            .ok_or_else(|| {
+                format!(
+                    "Arithmetic overflow computing net minutes for entry '{}–{}'",
+                    self.start, self.end_time
+                )
+            })
     }
 }
 
