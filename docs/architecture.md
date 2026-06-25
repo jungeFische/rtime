@@ -137,7 +137,10 @@ struct App {
     dirty: bool,
     edit: Option<EditState>,
     quit_pending: bool,
-    status_message: Option<String>,
+    message_log: Vec<AppMessage>,          // session log for messages panel
+    message_scroll_offset: usize,          // scroll position in messages panel
+    message_scroll_pending: bool,          // reset scroll to top on next draw
+    validation_summary: Option<String>,    // persistent overlap indicator for summary bar
     watch: FileWatch,               // mtime polling for auto-reload
 }
 ```
@@ -192,6 +195,11 @@ recompute()
    │       Push DisplayRow::Day
    │       If date in expanded_days:
    │         Push DisplayRow::Entry for each matching filtered_row
+   │
+   ├── update_validation():
+   │     validate_timesheet() -> validation_issues, invalid_entries
+   │     Set validation_summary for summary bar
+   │     Sync overlap detail lines into message_log (Validation kind)
    │
    └── clamp_selections():
          Ensure both collapsed_table_state and table_state stay within bounds
@@ -262,15 +270,23 @@ draw()
   │     │     │           │                 ├── "• text" for Note::Text
   │     │     │           │                 └── "☑/☐ text" for Note::Todo
   │     │     │           │
+  │     │     │           │     └── chunks[2]: Length(5) or 0 ── MESSAGES PANEL
+  │     │     │           │           │                     draw_messages_panel()
+  │     │     │           │           │  (5 = 3 content lines + border/title, or 0 if log empty)
+  │     │     │           │           │
+  │     │     │           │           └── List widget (Block: "Messages")
+  │     │     │           │                 Session log, scroll via [ ] / PgUp/PgDn
   │     │     │
   │     └── outer[1]: Length(1) ── SUMMARY BAR
   │           │                    draw_summary()
   │           │
   │           └── Paragraph widget (single styled Line)
+  │                 ├── Dirty * / Watch W● indicators
   │                 ├── Total (bold white)
   │                 ├── Billable (green)
   │                 ├── Non-billable (red)
   │                 ├── Entry count (dark gray)
+  │                 ├── Validation indicator (yellow, when overlaps exist)
   │                 └── Key hints (context-sensitive, dark gray)
 ```
 
@@ -350,11 +366,11 @@ There is no async runtime and no background threads. When watch mode is off, the
 
 `FileWatch` tracks the file's modification time and debounces rapid writes (~300ms) before emitting `WatchEvent::Changed`. `note_write()` is called after `save()` and successful `reload()` to suppress self-triggered reloads.
 
-`App::try_auto_reload()` guards against reload while inline editing or when `dirty` is set (shows a status warning instead).
+`App::try_auto_reload()` guards against reload while inline editing or when `dirty` is set (shows a messages-panel warning instead).
 
 ### Focus System
 
-Two focusable panels: `Panel::Filters` and `Panel::Entries`. `Tab` / `Shift+Tab` toggles between them. The focused panel gets a cyan border; unfocused panels get dark gray borders.
+Three focusable panels when the messages panel is visible: `Panel::Filters`, `Panel::Entries`, and `Panel::Messages`. `Tab` / `Shift+Tab` cycles Filters → Entries → Messages → Filters. The focused panel gets a cyan border; unfocused panels get dark gray borders. When the message log is empty, Tab skips Messages.
 
 Navigation keys (`Up`/`Down`/`j`/`k`) act on whichever panel has focus:
 - **Filters**: moves `filter_cursor` through selectable items
@@ -394,7 +410,7 @@ The `e` key binding uses `src/editor.rs` to resolve and launch the external edit
 1. `ratatui::restore()` — returns the terminal to normal mode
 2. `editor::spawn_editor(path, line)` — resolves `RTIME_EDITOR` → `VISUAL` → `EDITOR` → `vi`, parses the command with `shlex`, auto-appends `--wait` for known GUI editors, adds goto-line args when an entry is selected, and blocks until exit
 3. `*terminal = ratatui::init()` — re-enters raw mode and alternate screen
-4. `App::reload()` on success, or a status-bar error on failure
+4. `App::reload()` on success, or a messages-panel error on failure
 
 **`App::reload()`** — re-reads the YAML file from disk and restores UI context:
 

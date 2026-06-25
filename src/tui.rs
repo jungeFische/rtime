@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -20,7 +20,10 @@ use crate::edit::{
     ordered_selected_tags, parse_time_field, TimeSegment,
 };
 use crate::editor;
-use crate::model::{Note, TimeEntry, TimesheetFile, format_hm, save_timesheet};
+use crate::model::{
+    collect_overlap_warnings, EntryValidation, Note, TimeEntry, TimesheetFile, format_hm,
+    save_timesheet, validate_timesheet, validation_status_summary,
+};
 use crate::watcher::{FileWatch, WatchEvent};
 
 // ---------------------------------------------------------------------------
@@ -38,6 +41,7 @@ enum DateFilter {
 enum Panel {
     Filters,
     Entries,
+    Messages,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -646,6 +650,107 @@ struct ReloadContext {
     selected_entry_index: Option<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppMessageKind {
+    Info,
+    Warning,
+    Error,
+    Validation,
+}
+
+struct AppMessage {
+    kind: AppMessageKind,
+    text: String,
+}
+
+/// Width reserved for message number + separator (e.g. `12 │ `).
+const MSG_PREFIX_WIDTH: usize = 5;
+
+struct FlatMessageLine {
+    text: String,
+    kind: AppMessageKind,
+}
+
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![text.to_string()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if current.is_empty() {
+            current = word.to_string();
+        } else if current.len() + 1 + word.len() <= width {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(current);
+            current = word.to_string();
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn message_kind_color(kind: AppMessageKind) -> Color {
+    match kind {
+        AppMessageKind::Error => Color::Red,
+        AppMessageKind::Warning | AppMessageKind::Validation => Color::Yellow,
+        AppMessageKind::Info => Color::Cyan,
+    }
+}
+
+const MESSAGE_LOG_CAP: usize = 100;
+const MESSAGES_PANEL_HEIGHT: u16 = 5;
+const MESSAGES_VIEWPORT_LINES: u16 = 3;
+
+fn flatten_message_log(log: &[AppMessage], width: usize) -> Vec<FlatMessageLine> {
+    let content_width = width.saturating_sub(MSG_PREFIX_WIDTH);
+    let mut items = Vec::new();
+    for (i, msg) in log.iter().enumerate() {
+        let num = i + 1;
+        for (j, line) in wrap_text(&msg.text, content_width).into_iter().enumerate() {
+            let text = if j == 0 {
+                format!("{num:>2} │ {line}")
+            } else {
+                format!("    │ {line}")
+            };
+            items.push(FlatMessageLine {
+                text,
+                kind: msg.kind,
+            });
+        }
+    }
+    items
+}
+
+fn cap_message_log(log: &mut Vec<AppMessage>) {
+    // Session messages are at the front; drop the oldest (furthest from 0)
+    // while keeping validation lines at the end intact when possible.
+    while log.len() > MESSAGE_LOG_CAP {
+        if let Some(pos) = log.iter().rposition(|m| m.kind != AppMessageKind::Validation) {
+            log.remove(pos);
+        } else if let Some(pos) = log.iter().rposition(|m| m.kind == AppMessageKind::Validation) {
+            log.remove(pos);
+        } else {
+            break;
+        }
+    }
+}
+
+fn validation_indicator_text(base: &str, total_invalid: usize, visible_invalid: usize) -> String {
+    if visible_invalid < total_invalid {
+        format!(
+            "{base} ({} hidden by filters)",
+            total_invalid - visible_invalid
+        )
+    } else {
+        base.to_string()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // App state
 // ---------------------------------------------------------------------------
@@ -671,6 +776,8 @@ struct App {
     filtered_rows: Vec<FlatRow>,
     day_summaries: Vec<DaySummary>,
     display_rows: Vec<DisplayRow>,
+    validation_issues: Vec<EntryValidation>,
+    invalid_entries: HashSet<(NaiveDate, usize)>,
     // Reference
     all_tags: Vec<String>,
     all_projects: Vec<String>,
@@ -680,7 +787,12 @@ struct App {
     dirty: bool,
     edit: Option<EditState>,
     quit_pending: bool,
-    status_message: Option<String>,
+    message_log: Vec<AppMessage>,
+    message_scroll_offset: usize,
+    message_scroll_pending: bool,
+    messages_panel_width: u16,
+    messages_viewport_lines: u16,
+    validation_summary: Option<String>,
     watch: FileWatch,
 }
 
@@ -707,6 +819,8 @@ impl App {
             filtered_rows: Vec::new(),
             day_summaries: Vec::new(),
             display_rows: Vec::new(),
+            validation_issues: Vec::new(),
+            invalid_entries: HashSet::new(),
             all_tags: all_tags.iter().cloned().collect(),
             all_projects: all_projects.iter().cloned().collect(),
             all_accounts: all_accounts.iter().cloned().collect(),
@@ -714,7 +828,12 @@ impl App {
             dirty: false,
             edit: None,
             quit_pending: false,
-            status_message: None,
+            message_log: Vec::new(),
+            message_scroll_offset: 0,
+            message_scroll_pending: false,
+            messages_panel_width: 80,
+            messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
+            validation_summary: None,
             watch,
         };
         app.recompute();
@@ -766,6 +885,132 @@ impl App {
         self.rebuild_day_summaries();
         self.rebuild_display_rows();
         self.clamp_selections();
+        self.update_validation();
+    }
+
+    fn update_validation(&mut self) {
+        let issues = validate_timesheet(&self.file);
+        let changed = issues != self.validation_issues;
+        self.validation_issues = issues;
+        self.invalid_entries = self
+            .validation_issues
+            .iter()
+            .map(|issue| (issue.date, issue.index))
+            .collect();
+        self.validation_summary = if self.invalid_entries.is_empty() {
+            None
+        } else {
+            Some(self.build_validation_indicator())
+        };
+        if changed {
+            self.sync_validation_messages();
+        }
+        self.clamp_messages_focus();
+    }
+
+    fn sync_validation_messages(&mut self) {
+        // Remove old validation lines, then append fresh ones at the end so
+        // session messages remain at the top where offset-0 shows them.
+        self.message_log
+            .retain(|m| m.kind != AppMessageKind::Validation);
+        let warnings = collect_overlap_warnings(&self.file);
+        for text in warnings {
+            self.message_log.push(AppMessage {
+                kind: AppMessageKind::Validation,
+                text,
+            });
+        }
+    }
+
+    fn messages_panel_visible(&self) -> bool {
+        !self.message_log.is_empty()
+    }
+
+    fn clamp_messages_focus(&mut self) {
+        if self.focus == Panel::Messages && !self.messages_panel_visible() {
+            self.focus = Panel::Entries;
+        }
+    }
+
+    fn next_focus(&self, reverse: bool) -> Panel {
+        let visible = self.messages_panel_visible();
+        if reverse {
+            match self.focus {
+                Panel::Filters => {
+                    if visible {
+                        Panel::Messages
+                    } else {
+                        Panel::Entries
+                    }
+                }
+                Panel::Entries => Panel::Filters,
+                Panel::Messages => Panel::Entries,
+            }
+        } else {
+            match self.focus {
+                Panel::Filters => Panel::Entries,
+                Panel::Entries => {
+                    if visible {
+                        Panel::Messages
+                    } else {
+                        Panel::Filters
+                    }
+                }
+                Panel::Messages => Panel::Filters,
+            }
+        }
+    }
+
+    fn build_validation_indicator(&self) -> String {
+        let base = validation_status_summary(&self.validation_issues);
+        let visible_invalid = self
+            .filtered_rows
+            .iter()
+            .filter(|row| self.invalid_entries.contains(&(row.date, row.entry_index)))
+            .map(|row| (row.date, row.entry_index))
+            .collect::<HashSet<_>>()
+            .len();
+        validation_indicator_text(&base, self.invalid_entries.len(), visible_invalid)
+    }
+
+    fn push_app_message(&mut self, kind: AppMessageKind, text: impl Into<String>) {
+        // Prepend: session messages always go at index 0 so offset-0 shows
+        // the latest action immediately. Validation lines live at the end.
+        self.message_log.insert(
+            0,
+            AppMessage {
+                kind,
+                text: text.into(),
+            },
+        );
+        cap_message_log(&mut self.message_log);
+        self.message_scroll_pending = true;
+        self.clamp_messages_focus();
+    }
+
+    fn message_line_count(&self, width: usize) -> usize {
+        flatten_message_log(&self.message_log, width).len()
+    }
+
+    fn scroll_messages_panel(&mut self, direction: i8) {
+        if self.message_log.is_empty() {
+            return;
+        }
+        let width = self.messages_panel_width.max(1) as usize;
+        let viewport = self.messages_viewport_lines.max(1) as usize;
+        let max_offset = self.message_line_count(width).saturating_sub(viewport);
+        if max_offset == 0 {
+            return;
+        }
+        if direction < 0 {
+            self.message_scroll_offset = self.message_scroll_offset.saturating_sub(1);
+        } else {
+            self.message_scroll_offset = (self.message_scroll_offset + 1).min(max_offset);
+        }
+    }
+
+    fn is_invalid_entry(&self, date: NaiveDate, entry_index: usize) -> bool {
+        self.invalid_entries.contains(&(date, entry_index))
     }
 
     fn rebuild_day_summaries(&mut self) {
@@ -1053,7 +1298,7 @@ impl App {
         };
         let (edit, warn) = self.edit_state_for_field(date, entry_index, field, entry);
         if let Some(msg) = warn {
-            self.status_message = Some(msg);
+            self.push_app_message(AppMessageKind::Warning, msg);
         }
         self.edit = Some(edit);
     }
@@ -1105,7 +1350,6 @@ impl App {
             Some(Ok(())) => {
                 self.dirty = true;
                 self.quit_pending = false;
-                self.status_message = None;
                 self.refresh_metadata();
                 self.recompute();
                 if advance {
@@ -1123,18 +1367,18 @@ impl App {
                             entry,
                         );
                         if let Some(msg) = warn {
-                            self.status_message = Some(msg);
+                            self.push_app_message(AppMessageKind::Warning, msg);
                         }
                         self.edit = Some(next);
                     }
                 }
             }
             Some(Err(err)) => {
-                self.status_message = Some(err);
+                self.push_app_message(AppMessageKind::Error, err);
                 self.edit = Some(edit);
             }
             None => {
-                self.status_message = Some("Entry not found".to_string());
+                self.push_app_message(AppMessageKind::Error, "Entry not found");
             }
         }
         if self.edit.is_none() {
@@ -1159,7 +1403,6 @@ impl App {
             Some(Ok(())) => {
                 self.dirty = true;
                 self.quit_pending = false;
-                self.status_message = None;
                 self.refresh_metadata();
                 self.recompute();
                 let field = edit.field.prev();
@@ -1176,17 +1419,17 @@ impl App {
                         entry,
                     );
                     if let Some(msg) = warn {
-                        self.status_message = Some(msg);
+                        self.push_app_message(AppMessageKind::Warning, msg);
                     }
                     self.edit = Some(next);
                 }
             }
             Some(Err(err)) => {
-                self.status_message = Some(err);
+                self.push_app_message(AppMessageKind::Error, err);
                 self.edit = Some(edit);
             }
             None => {
-                self.status_message = Some("Entry not found".to_string());
+                self.push_app_message(AppMessageKind::Error, "Entry not found");
             }
         }
         if self.edit.is_none() {
@@ -1199,6 +1442,7 @@ impl App {
         self.dirty = false;
         self.quit_pending = false;
         self.watch.note_write(&self.path);
+        self.recompute();
         Ok(())
     }
 
@@ -1278,14 +1522,15 @@ impl App {
             return;
         }
         if self.dirty {
-            self.status_message = Some(
-                "Disk changed — save (s) or discard (q) before reload".to_string(),
+            self.push_app_message(
+                AppMessageKind::Warning,
+                "Disk changed — save (s) or discard (q) before reload",
             );
             return;
         }
         match self.reload() {
-            Ok(()) => self.status_message = Some("Reloaded from disk".to_string()),
-            Err(e) => self.status_message = Some(format!("Reload failed: {e}")),
+            Ok(()) => self.push_app_message(AppMessageKind::Info, "Reloaded from disk"),
+            Err(e) => self.push_app_message(AppMessageKind::Error, format!("Reload failed: {e}")),
         }
     }
 
@@ -1298,11 +1543,10 @@ impl App {
     fn toggle_watch(&mut self) {
         let enabled = !self.watch.enabled();
         self.watch.set_enabled(enabled);
-        self.status_message = Some(if enabled {
-            "Watch on".to_string()
-        } else {
-            "Watch off".to_string()
-        });
+        self.push_app_message(
+            AppMessageKind::Info,
+            if enabled { "Watch on" } else { "Watch off" },
+        );
     }
 
     fn snapshot_reload_context(&self) -> ReloadContext {
@@ -1498,10 +1742,10 @@ impl App {
 
         match result {
             Ok(()) => match self.reload() {
-                Ok(()) => self.status_message = Some("Reloaded from disk".to_string()),
-                Err(e) => self.status_message = Some(format!("Reload failed: {e}")),
+                Ok(()) => self.push_app_message(AppMessageKind::Info, "Reloaded from disk"),
+                Err(e) => self.push_app_message(AppMessageKind::Error, format!("Reload failed: {e}")),
             },
-            Err(e) => self.status_message = Some(format!("Editor failed: {e}")),
+            Err(e) => self.push_app_message(AppMessageKind::Error, format!("Editor failed: {e}")),
         }
     }
 }
@@ -1587,6 +1831,20 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                     continue;
                 }
 
+                if app.focus == Panel::Messages && !app.message_log.is_empty() {
+                    match key.code {
+                        KeyCode::Char('[') | KeyCode::PageUp | KeyCode::Up | KeyCode::Char('k') => {
+                            app.scroll_messages_panel(-1);
+                            continue;
+                        }
+                        KeyCode::Char(']') | KeyCode::PageDown | KeyCode::Down | KeyCode::Char('j') => {
+                            app.scroll_messages_panel(1);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+
                 // `q` and Ctrl-C always quit (with unsaved-changes guard)
                 if key.code == KeyCode::Char('q')
                     || (key.code == KeyCode::Char('c')
@@ -1594,8 +1852,10 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                 {
                     if app.dirty && !app.quit_pending {
                         app.quit_pending = true;
-                        app.status_message =
-                            Some("Unsaved changes — press q again to quit".to_string());
+                        app.push_app_message(
+                            AppMessageKind::Warning,
+                            "Unsaved changes — press q again to quit",
+                        );
                         continue;
                     }
                     return Ok(());
@@ -1616,10 +1876,7 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                 }
 
                 KeyCode::Tab | KeyCode::BackTab => {
-                    app.focus = match app.focus {
-                        Panel::Filters => Panel::Entries,
-                        Panel::Entries => Panel::Filters,
-                    };
+                    app.focus = app.next_focus(key.code == KeyCode::BackTab);
                 }
 
                 KeyCode::Up | KeyCode::Char('k') => match app.focus {
@@ -1638,6 +1895,9 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                         if app.filter_cursor > 0 {
                             app.filter_cursor -= 1;
                         }
+                    }
+                    Panel::Messages => {
+                        app.scroll_messages_panel(-1);
                     }
                 },
 
@@ -1665,6 +1925,9 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                             app.filter_cursor += 1;
                         }
                     }
+                    Panel::Messages => {
+                        app.scroll_messages_panel(1);
+                    }
                 },
 
                 KeyCode::Enter => match app.focus {
@@ -1682,6 +1945,7 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                             }
                         }
                     },
+                    Panel::Messages => {}
                 },
 
                 KeyCode::Char(' ') => match app.focus {
@@ -1699,6 +1963,7 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                             }
                         }
                     }
+                    Panel::Messages => {}
                 },
 
                 KeyCode::Char('a') => {
@@ -1717,8 +1982,10 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                 KeyCode::Char('e') => {
                     if app.focus == Panel::Entries {
                         if app.dirty {
-                            app.status_message =
-                                Some("Unsaved changes — save first (s) or quit without saving (q)".to_string());
+                            app.push_app_message(
+                                AppMessageKind::Warning,
+                                "Unsaved changes — save first (s) or quit without saving (q)",
+                            );
                         } else {
                             app.open_external_editor(terminal);
                         }
@@ -1727,8 +1994,8 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
 
                 KeyCode::Char('s') => {
                     match app.save() {
-                        Ok(()) => app.status_message = Some("Saved".to_string()),
-                        Err(e) => app.status_message = Some(format!("Save failed: {e}")),
+                        Ok(()) => app.push_app_message(AppMessageKind::Info, "Saved"),
+                        Err(e) => app.push_app_message(AppMessageKind::Error, format!("Save failed: {e}")),
                     }
                 }
 
@@ -1822,14 +2089,30 @@ fn draw_filters(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
     let has_notes = !app.file.notes.is_empty();
-    let notes_height = if has_notes {
+    let has_messages = app.messages_panel_visible();
+
+    let messages_height = if has_messages {
+        MESSAGES_PANEL_HEIGHT
+    } else {
+        0
+    };
+    let mut notes_height = if has_notes {
         (app.file.notes.len() as u16 + 2).min(8)
     } else {
         0
     };
+    if notes_height > 0 && messages_height > 0 {
+        notes_height = notes_height.min(area.height.saturating_sub(messages_height + 1));
+    }
 
-    let chunks =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(notes_height)]).split(area);
+    let mut constraints = vec![Constraint::Min(1)];
+    if notes_height > 0 {
+        constraints.push(Constraint::Length(notes_height));
+    }
+    if messages_height > 0 {
+        constraints.push(Constraint::Length(messages_height));
+    }
+    let chunks = Layout::vertical(constraints).split(area);
 
     match &app.view {
         TableView::Collapsed => draw_collapsed_table(f, app, chunks[0]),
@@ -1838,8 +2121,14 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
     if app.edit.is_some() {
         draw_edit_overlay(f, app, chunks[0]);
     }
-    if has_notes {
-        draw_notes(f, app, chunks[1]);
+
+    let mut idx = 1;
+    if notes_height > 0 {
+        draw_notes(f, app, chunks[idx]);
+        idx += 1;
+    }
+    if messages_height > 0 {
+        draw_messages_panel(f, app, chunks[idx]);
     }
 }
 
@@ -1898,6 +2187,11 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     Style::default().fg(Color::Red)
                 };
+                let row_style = if app.is_invalid_entry(row.date, row.entry_index) {
+                    Style::default().fg(Color::Red)
+                } else {
+                    Style::default().fg(Color::White)
+                };
                 Row::new(vec![
                     Cell::from(""),
                     Cell::from(format!("  {} – {}", row.start, row.end_time)),
@@ -1907,7 +2201,7 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
                     Cell::from(row.account.clone()),
                     Cell::from(row.description.clone()),
                 ])
-                .style(Style::default().fg(Color::White))
+                .style(row_style)
             }
         })
         .collect();
@@ -1973,6 +2267,11 @@ fn draw_drill_in_table(f: &mut Frame, app: &mut App, date: NaiveDate, area: Rect
             } else {
                 Style::default().fg(Color::Red)
             };
+            let row_style = if app.is_invalid_entry(row.date, row.entry_index) {
+                Style::default().fg(Color::Red)
+            } else {
+                Style::default()
+            };
             Row::new(vec![
                 Cell::from(row.start.clone()),
                 Cell::from(row.end_time.clone()),
@@ -1982,6 +2281,7 @@ fn draw_drill_in_table(f: &mut Frame, app: &mut App, date: NaiveDate, area: Rect
                 Cell::from(row.account.clone()),
                 Cell::from(row.description.clone()),
             ])
+            .style(row_style)
         })
         .collect();
 
@@ -2235,12 +2535,149 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
         Span::styled(hints, Style::default().fg(Color::Gray)),
     ]);
 
-    if let Some(message) = &app.status_message {
+    if let Some(summary) = &app.validation_summary {
         spans.push(Span::raw("  │  "));
-        spans.push(Span::styled(message.clone(), Style::default().fg(Color::Yellow)));
+        spans.push(Span::styled(
+            format!("⚠ {summary}"),
+            Style::default().fg(Color::Yellow),
+        ));
     }
 
     let text = Line::from(spans);
     let bar = Paragraph::new(text).style(Style::default().bg(Color::Black));
     f.render_widget(bar, area);
+}
+
+fn draw_messages_panel(f: &mut Frame, app: &mut App, area: Rect) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let inner_width = area.width.saturating_sub(2).max(1) as usize;
+    app.messages_panel_width = inner_width as u16;
+    let viewport = area.height.saturating_sub(2).max(1) as usize;
+    app.messages_viewport_lines = viewport as u16;
+
+    let lines = flatten_message_log(&app.message_log, inner_width);
+    let overflow = lines.len() > viewport;
+
+    if app.message_scroll_pending {
+        app.message_scroll_offset = 0;
+        app.message_scroll_pending = false;
+    }
+
+    let max_offset = lines.len().saturating_sub(viewport);
+    if app.message_scroll_offset > max_offset {
+        app.message_scroll_offset = max_offset;
+    }
+
+    let offset = app.message_scroll_offset;
+
+    let title = if overflow {
+        let start = offset + 1;
+        let end = (offset + viewport).min(lines.len());
+        format!(" Messages {start}-{end}/{} (↑↓) ", lines.len())
+    } else if lines.is_empty() {
+        " Messages ".to_string()
+    } else {
+        format!(" Messages 1-{}/{} ", lines.len(), lines.len())
+    };
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(if app.focus == Panel::Messages {
+            Style::default().fg(Color::Cyan)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        });
+
+    let items: Vec<ListItem> = lines
+        .iter()
+        .skip(offset)
+        .take(viewport)
+        .map(|line| {
+            ListItem::new(line.text.as_str())
+                .style(Style::default().fg(message_kind_color(line.kind)))
+        })
+        .collect();
+
+    let list = List::new(items).block(block);
+    f.render_widget(list, area);
+}
+
+#[cfg(test)]
+mod bar_tests {
+    use super::*;
+
+    #[test]
+    fn validation_indicator_text_no_hidden() {
+        let text = validation_indicator_text("2 overlapping entries on Tue 24.06.2026", 2, 2);
+        assert_eq!(text, "2 overlapping entries on Tue 24.06.2026");
+    }
+
+    #[test]
+    fn validation_indicator_text_with_hidden() {
+        let text = validation_indicator_text("2 overlapping entries on Tue 24.06.2026", 2, 1);
+        assert_eq!(
+            text,
+            "2 overlapping entries on Tue 24.06.2026 (1 hidden by filters)"
+        );
+    }
+
+    #[test]
+    fn wrap_text_splits_long_lines() {
+        let lines = wrap_text("one two three four five", 10);
+        assert_eq!(lines, vec!["one two", "three four", "five"]);
+    }
+
+    #[test]
+    fn flatten_message_log_wraps_and_numbers() {
+        let log = vec![
+            AppMessage {
+                kind: AppMessageKind::Info,
+                text: "Saved".into(),
+            },
+            AppMessage {
+                kind: AppMessageKind::Error,
+                text: "one two three four five".into(),
+            },
+        ];
+        let lines = flatten_message_log(&log, 14);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].text, " 1 │ Saved");
+        assert_eq!(lines[1].text, " 2 │ one two");
+        assert_eq!(lines[2].text, "    │ three");
+        assert_eq!(lines[3].text, "    │ four five");
+    }
+
+    #[test]
+    fn cap_message_log_drops_oldest() {
+        // Session messages are at the front; cap drops the last (oldest) session
+        // message, so msg 100 (last) is dropped and msg 0..99 survive.
+        let mut log: Vec<AppMessage> = (0..MESSAGE_LOG_CAP + 1)
+            .map(|i| AppMessage {
+                kind: AppMessageKind::Info,
+                text: format!("msg {i}"),
+            })
+            .collect();
+        cap_message_log(&mut log);
+        assert_eq!(log.len(), MESSAGE_LOG_CAP);
+        assert_eq!(log[0].text, "msg 0");
+        assert_eq!(log.last().unwrap().text, "msg 99");
+    }
+
+    #[test]
+    fn cap_message_log_trims_validation_when_only_validation() {
+        let mut log: Vec<AppMessage> = (0..MESSAGE_LOG_CAP + 1)
+            .map(|i| AppMessage {
+                kind: AppMessageKind::Validation,
+                text: format!("overlap {i}"),
+            })
+            .collect();
+        cap_message_log(&mut log);
+        assert_eq!(log.len(), MESSAGE_LOG_CAP);
+        assert_eq!(log[0].text, "overlap 0");
+        assert_eq!(log.last().unwrap().text, "overlap 99");
+    }
 }

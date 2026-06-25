@@ -1,4 +1,14 @@
-use crate::model::{format_hm, Note, TimesheetFile};
+use std::process;
+
+use crate::model::{collect_overlap_warnings, format_hm, Note, TimesheetFile};
+
+fn print_overlap_warnings(file: &TimesheetFile) -> bool {
+    let warnings = collect_overlap_warnings(file);
+    for warning in &warnings {
+        eprintln!("warning: {warning}");
+    }
+    !warnings.is_empty()
+}
 
 fn print_notes(notes: &[Note]) {
     if notes.is_empty() {
@@ -18,6 +28,8 @@ fn print_notes(notes: &[Note]) {
 }
 
 pub fn evaluate(file: &TimesheetFile) {
+    let has_overlaps = print_overlap_warnings(file);
+
     let mut grand_total: i64 = 0;
     let mut grand_billable: i64 = 0;
     let mut grand_non_billable: i64 = 0;
@@ -83,4 +95,8 @@ pub fn evaluate(file: &TimesheetFile) {
     }
 
     print_notes(&file.notes);
+
+    if has_overlaps {
+        process::exit(1);
+    }
 }

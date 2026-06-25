@@ -104,6 +104,14 @@ Only `project`, `account`, `start`, and `end` are required. Everything else has 
 
 This defaults to `break: 0`, `billable: true`, empty description, no tags.
 
+### Validation
+
+Overlapping time entries on the same day are treated as invalid. rtime uses half-open intervals `[start, end)`, so back-to-back entries that share a boundary minute are allowed — e.g. `09:00–12:00` followed by `12:00–13:00` is valid, but `09:00–12:00` and `11:00–13:00` is not.
+
+In the **TUI**, overlapping entries are highlighted in red. A short summary appears in the summary bar; full overlap details (date and times for each pair) appear in the **messages panel**. Saving is not blocked — fix overlaps via inline editing or an external editor.
+
+In **plain mode**, overlap warnings are printed to stderr and the process exits with code `1` when overlaps exist. The report is still printed to stdout.
+
 ---
 
 ## Plain Text Mode
@@ -141,6 +149,7 @@ Grand total: 8h 15min  (billable: 7h 00min | non-billable: 1h 15min)
 - `✓` = billable, `✗` = non-billable
 - Tags shown in brackets after the account
 - Net time = `end - start - break`
+- Overlapping entries produce warnings on stderr and exit code `1` (see [Validation](#validation))
 
 ---
 
@@ -207,34 +216,49 @@ Press `Esc` or `Backspace` to return to the collapsed view.
 | **Filters**    | Left sidebar with date range, tags, projects, and billable filters  |
 | **Days/Entries** | Collapsed day summaries, accordion-expandable, or drill-in detail |
 | **Notes**      | Read-only list of notes/todos (shown below entries if present)      |
-| **Summary**    | Bottom bar with totals and key binding hints                        |
+| **Summary**    | Bottom bar with totals, validation indicator, and key binding hints |
+| **Messages**   | Session log under Notes: overlap details, save/reload/errors; hidden when empty |
 
 ### Key Bindings
 
-| Key                   | Collapsed / Accordion         | Drill-In              | Filters panel  |
-|-----------------------|-------------------------------|-----------------------|----------------|
-| `q`                   | Quit                          | Quit                  | Quit           |
-| `Esc`                 | Quit                          | Back to collapsed     | Quit           |
-| `Backspace`           | —                             | Back to collapsed     | —              |
-| `Ctrl+C`              | Quit                          | Quit                  | Quit           |
-| `Tab` / `Shift+Tab`   | Focus: Filters <-> Entries    | Focus: Filters <-> Entries | same      |
-| `↑`/`↓` or `k`/`j`   | Navigate day rows             | Navigate entry rows   | Navigate filters |
-| `Space`               | Expand/collapse selected day  | —                     | Toggle filter  |
-| `Enter`               | Drill into selected day       | Edit selected entry   | Toggle filter  |
-| `e`                   | Open file in `$EDITOR`        | Open file in `$EDITOR`| —              |
-| `n`                   | —                             | Add new entry         | —              |
-| `x`                   | —                             | Delete selected entry | —              |
-| `s`                   | Save to disk                  | Save to disk          | —              |
-| `a`                   | Date filter: All              | Date filter: All      | same           |
-| `w`                   | Date filter: This week        | Date filter: This week| same           |
-| `d`                   | Date filter: Today            | Date filter: Today    | same           |
-| `W`                   | Toggle file watch on/off      | Toggle file watch on/off | same        |
+| Key                   | Collapsed / Accordion         | Drill-In              | Filters panel  | Messages panel |
+|-----------------------|-------------------------------|-----------------------|----------------|----------------|
+| `q`                   | Quit                          | Quit                  | Quit           | Quit           |
+| `Esc`                 | Quit                          | Back to collapsed     | Quit           | Quit           |
+| `Backspace`           | —                             | Back to collapsed     | —              | —              |
+| `Ctrl+C`              | Quit                          | Quit                  | Quit           | Quit           |
+| `Tab` / `Shift+Tab`   | Focus: Filters ↔ Entries ↔ Messages (when visible) | same | same | same |
+| `↑`/`↓` or `k`/`j`   | Navigate day rows             | Navigate entry rows   | Navigate filters | Scroll messages |
+| `Space`               | Expand/collapse selected day  | —                     | Toggle filter  | —              |
+| `Enter`               | Drill into selected day       | Edit selected entry   | Toggle filter  | —              |
+| `e`                   | Open file in `$EDITOR`        | Open file in `$EDITOR`| —              | —              |
+| `n`                   | —                             | Add new entry         | —              | —              |
+| `x`                   | —                             | Delete selected entry | —              | —              |
+| `s`                   | Save to disk                  | Save to disk          | —              | —              |
+| `a`                   | Date filter: All              | Date filter: All      | same           | —              |
+| `w`                   | Date filter: This week        | Date filter: This week| same           | —              |
+| `d`                   | Date filter: Today            | Date filter: Today    | same           | —              |
+| `W`                   | Toggle file watch on/off      | Toggle file watch on/off | same        | —              |
+| `[` / `]` or `PgUp`/`PgDn` | —                        | —                     | —              | Scroll messages |
+
+### Summary bar
+
+The summary bar (always one row) shows:
+
+- `*` when there are unsaved in-memory edits
+- `W●` when file watch mode is active
+- Filtered totals (total, billable, non-billable) and entry count
+- **Validation indicator** when overlapping entries exist — persistent while overlaps remain, independent of other messages
+- Context-specific key binding hints
+
+### Messages panel
+
+The messages panel appears below Notes when there are overlap validation details or session messages. **Session messages** (cyan/yellow/red) log save/reload confirmations, edit errors, and similar events — newest at the top. **Overlap details** (yellow) are listed below; scroll down to see them. Each message is numbered (`1 │ …`); wrapped continuation lines use `│` without a number. The panel title shows the visible line range when scrolling (e.g. `4-6/12`). Three lines are visible at a time. Press `Tab` until the panel border turns cyan, then scroll with `↑`/`↓` or `[`/`]`. New session messages reset the view to the top.
 
 ### Filters
 
 All filters are **live** — the entries table and summary bar update immediately when any filter changes.
 
-- **Date Range** (radio): Show all dates, only the current week (Mon-Sun), or only today.
 - **Tags** (checkboxes): Toggle individual tags. Only entries with at least one active tag are shown. Entries without tags are always shown.
 - **Projects** (checkboxes): Toggle individual projects.
 - **Billable** (checkboxes): Toggle visibility of billable / non-billable entries independently.
@@ -284,7 +308,7 @@ Use `--watch` (or `-w`) at startup, or press `W` during the session, to enable a
 When watch mode is active, a `W●` indicator appears in the summary bar.
 
 - Changes are detected via file modification time, with a short debounce to handle multi-step editor saves.
-- If you have unsaved in-memory edits (`*`), external changes are not applied automatically — a status warning is shown instead.
+- If you have unsaved in-memory edits (`*`), external changes are not applied automatically — a warning appears in the messages panel instead.
 - Saving with `s` does not trigger a spurious reload.
 - Inline field editing is not interrupted; reload is deferred until edit mode ends.
 
@@ -318,7 +342,7 @@ When a day or entry is selected, rtime opens the file at that location:
 | emacs | `+line:1` |
 | Sublime Text | `file:line` |
 
-Errors (editor not found, non-zero exit, invalid YAML on reload) appear in the status bar.
+Errors (editor not found, non-zero exit, invalid YAML on reload) appear in the messages panel.
 
 ##### VS Code (macOS)
 
