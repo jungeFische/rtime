@@ -4,7 +4,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Table},
+    widgets::{Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, Wrap},
 };
 
 use crate::edit::TimeSegment;
@@ -103,7 +103,7 @@ fn draw_filters(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
-    let has_notes = !app.file.notes.is_empty();
+    let has_notes = app.notes_panel_visible();
     let has_messages = app.messages_panel_visible();
 
     let messages_height = if has_messages {
@@ -417,39 +417,107 @@ fn draw_edit_overlay(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_notes(f: &mut Frame, app: &App, area: Rect) {
+    let focused = app.focus == Panel::Notes;
+    let editing = app.notes_editing;
+
+    let border_style = if editing {
+        Style::default().fg(Color::Yellow)
+    } else if focused {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+
+    let title = if editing {
+        " Notes [editing] "
+    } else {
+        " Notes "
+    };
+
     let block = Block::default()
-        .title(" Notes ")
+        .title(title)
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray));
+        .border_style(border_style);
+
+    if app.file.notes.is_empty() {
+        // Empty state: show a hint paragraph so the panel has visible content.
+        let hint = if focused || editing {
+            "  press i to add a note"
+        } else {
+            "  (no notes)"
+        };
+        let para = Paragraph::new(hint)
+            .style(Style::default().fg(Color::DarkGray))
+            .block(block)
+            .wrap(Wrap { trim: false });
+        f.render_widget(para, area);
+        return;
+    }
 
     let items: Vec<ListItem> = app
         .file
         .notes
         .iter()
-        .map(|note| match note {
-            Note::Text(s) => ListItem::new(format!("  • {s}")),
-            Note::Todo { text, done } => {
-                let marker = if *done { "☑" } else { "☐" };
-                let style = if *done {
-                    Style::default().fg(Color::DarkGray)
-                } else {
-                    Style::default()
-                };
-                ListItem::new(format!("  {marker} {text}")).style(style)
+        .enumerate()
+        .map(|(i, note)| {
+            if editing && i == app.notes_cursor {
+                // Show the live edit buffer with a block cursor indicator.
+                let buf = format!("  {} █", app.notes_edit_buffer);
+                ListItem::new(buf).style(Style::default().fg(Color::Yellow))
+            } else {
+                match note {
+                    Note::Text(s) => {
+                        let style = if focused && i == app.notes_cursor {
+                            Style::default().add_modifier(Modifier::REVERSED)
+                        } else {
+                            Style::default()
+                        };
+                        ListItem::new(format!("  • {s}")).style(style)
+                    }
+                    Note::Todo { text, done } => {
+                        let marker = if *done { "☑" } else { "☐" };
+                        let base_style = if *done {
+                            Style::default().fg(Color::DarkGray)
+                        } else {
+                            Style::default()
+                        };
+                        let style = if focused && i == app.notes_cursor {
+                            base_style.add_modifier(Modifier::REVERSED)
+                        } else {
+                            base_style
+                        };
+                        ListItem::new(format!("  {marker} {text}")).style(style)
+                    }
+                }
             }
         })
         .collect();
 
+    let mut list_state = ListState::default();
+    if focused || editing {
+        list_state.select(Some(app.notes_cursor));
+    }
+
     let list = List::new(items).block(block);
-    f.render_widget(list, area);
+    f.render_stateful_widget(list, area, &mut list_state);
 }
 
 fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
     let (total, billable, non_billable) = app.summary();
 
     let edit_hints = app.edit.as_ref().map(edit_summary_hints);
+    let notes_hints;
     let hints = if let Some(h) = &edit_hints {
         h.as_str()
+    } else if app.notes_editing {
+        "Esc/Enter:Done  Backspace:Delete char  (typing appends to note)"
+    } else if app.focus == Panel::Notes {
+        notes_hints = format!(
+            "Tab:Focus  ↑↓:Nav  i/Enter:Edit  a:New Note  s:Save  q:Quit  ({} note{})",
+            app.file.notes.len(),
+            if app.file.notes.len() == 1 { "" } else { "s" }
+        );
+        notes_hints.as_str()
     } else {
         "q:Quit  Tab:Focus  ↑↓:Nav  Enter/Space:Expand  e:Expand All  c:Collapse All  E:ExtEdit  n:New  x:Delete  s:Save  a/w/d:Date  W:Watch"
     };

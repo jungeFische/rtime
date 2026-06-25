@@ -29,6 +29,52 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                     continue;
                 }
 
+                if app.notes_editing {
+                    handle_notes_edit_key(&mut app, key.code);
+                    continue;
+                }
+
+                if app.focus == Panel::Notes {
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            if app.notes_cursor > 0 {
+                                app.notes_cursor -= 1;
+                            }
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            let max = app.file.notes.len().saturating_sub(1);
+                            if app.notes_cursor < max {
+                                app.notes_cursor += 1;
+                            }
+                        }
+                        KeyCode::Char('i') | KeyCode::Enter => {
+                            app.start_notes_edit();
+                        }
+                        KeyCode::Char('a') => {
+                            // move cursor past the last note to create a new one
+                            app.notes_cursor = app.file.notes.len();
+                            app.start_notes_edit();
+                        }
+                        // let q / s / Tab / Esc fall through to global handlers
+                        _ => {}
+                    }
+                    // Only continue for non-global keys; Tab and q must still
+                    // reach the handlers below, so we do NOT blanket-continue here.
+                    // Instead, skip the rest of the match for keys we handled above.
+                    if matches!(
+                        key.code,
+                        KeyCode::Up
+                            | KeyCode::Down
+                            | KeyCode::Char('k')
+                            | KeyCode::Char('j')
+                            | KeyCode::Char('i')
+                            | KeyCode::Enter
+                            | KeyCode::Char('a')
+                    ) {
+                        continue;
+                    }
+                }
+
                 if app.focus == Panel::Messages && !app.message_log.is_empty() {
                     match key.code {
                         KeyCode::Char('[') | KeyCode::PageUp | KeyCode::Up | KeyCode::Char('k') => {
@@ -81,6 +127,7 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                     Panel::Messages => {
                         app.scroll_messages_panel(-1);
                     }
+                    Panel::Notes => {}
                 },
 
                 KeyCode::Down | KeyCode::Char('j') => match app.focus {
@@ -99,6 +146,7 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                     Panel::Messages => {
                         app.scroll_messages_panel(1);
                     }
+                    Panel::Notes => {}
                 },
 
                 KeyCode::Enter => match app.focus {
@@ -117,7 +165,7 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                             None => {}
                         }
                     }
-                    Panel::Messages => {}
+                    Panel::Messages | Panel::Notes => {}
                 },
 
                 KeyCode::Char(' ') => match app.focus {
@@ -127,7 +175,7 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                             app.toggle_day_expansion(date);
                         }
                     }
-                    Panel::Messages => {}
+                    Panel::Messages | Panel::Notes => {}
                 },
 
                 KeyCode::Char('a') => {
@@ -252,5 +300,23 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
 
     if let Some(edit) = &mut app.edit {
         edit.widget.handle_key(key, event);
+    }
+}
+
+fn handle_notes_edit_key(app: &mut App, code: KeyCode) {
+    match code {
+        KeyCode::Char(c) => {
+            app.notes_edit_buffer.push(c);
+        }
+        KeyCode::Backspace => {
+            app.notes_edit_buffer.pop();
+        }
+        KeyCode::Enter => {
+            app.commit_notes_edit();
+        }
+        KeyCode::Esc => {
+            app.cancel_notes_edit();
+        }
+        _ => {}
     }
 }

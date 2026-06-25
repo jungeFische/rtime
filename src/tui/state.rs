@@ -38,6 +38,7 @@ pub(crate) enum DateFilter {
 pub(crate) enum Panel {
     Filters,
     Entries,
+    Notes,
     Messages,
 }
 
@@ -806,6 +807,10 @@ pub(crate) struct App {
     pub(crate) all_projects: Vec<String>,
     pub(crate) all_accounts: Vec<String>,
     pub(crate) all_descriptions: Vec<String>,
+    // Notes editing
+    pub(crate) notes_cursor: usize,
+    pub(crate) notes_editing: bool,
+    pub(crate) notes_edit_buffer: String,
     // Editing
     pub(crate) dirty: bool,
     pub(crate) edit: Option<EditState>,
@@ -903,31 +908,94 @@ impl App {
         !self.message_log.is_empty()
     }
 
+    /// Notes panel is visible when there are notes, or when the user has
+    /// focused it (so an empty panel can be used to create the first note).
+    pub(crate) fn notes_panel_visible(&self) -> bool {
+        !self.file.notes.is_empty() || self.focus == Panel::Notes
+    }
+
     fn clamp_messages_focus(&mut self) {
         if self.focus == Panel::Messages && !self.messages_panel_visible() {
             self.focus = Panel::Entries;
         }
     }
 
+    /// Enter inline edit mode for the note at `notes_cursor`.  If the notes
+    /// list is empty the cursor is implicitly pointing at a new (empty) note.
+    pub(crate) fn start_notes_edit(&mut self) {
+        use crate::model::Note;
+        let text = self.file.notes.get(self.notes_cursor).map(|n| match n {
+            Note::Text(s) => s.clone(),
+            Note::Todo { text, .. } => text.clone(),
+        }).unwrap_or_default();
+        self.notes_edit_buffer = text;
+        self.notes_editing = true;
+    }
+
+    /// Commit the current `notes_edit_buffer` back into the notes list and
+    /// mark the file dirty.
+    pub(crate) fn commit_notes_edit(&mut self) {
+        use crate::model::Note;
+        let buf = self.notes_edit_buffer.clone();
+        if self.notes_cursor < self.file.notes.len() {
+            match &mut self.file.notes[self.notes_cursor] {
+                Note::Text(s) => *s = buf,
+                Note::Todo { text, .. } => *text = buf,
+            }
+        } else {
+            self.file.notes.push(Note::Text(buf));
+            // keep cursor pointing at the newly created note
+            self.notes_cursor = self.file.notes.len().saturating_sub(1);
+        }
+        self.dirty = true;
+        self.notes_editing = false;
+        self.notes_edit_buffer.clear();
+    }
+
+    /// Discard any in-progress notes edit without mutating the notes list.
+    pub(crate) fn cancel_notes_edit(&mut self) {
+        self.notes_editing = false;
+        self.notes_edit_buffer.clear();
+    }
+
     pub(crate) fn next_focus(&self, reverse: bool) -> Panel {
-        let visible = self.messages_panel_visible();
+        let has_notes = !self.file.notes.is_empty();
+        let has_messages = self.messages_panel_visible();
         if reverse {
             match self.focus {
                 Panel::Filters => {
-                    if visible {
+                    if has_messages {
                         Panel::Messages
+                    } else if has_notes {
+                        Panel::Notes
                     } else {
                         Panel::Entries
                     }
                 }
                 Panel::Entries => Panel::Filters,
-                Panel::Messages => Panel::Entries,
+                Panel::Notes => Panel::Entries,
+                Panel::Messages => {
+                    if has_notes {
+                        Panel::Notes
+                    } else {
+                        Panel::Entries
+                    }
+                }
             }
         } else {
             match self.focus {
                 Panel::Filters => Panel::Entries,
                 Panel::Entries => {
-                    if visible {
+                    if has_notes {
+                        Panel::Notes
+                    } else if has_messages {
+                        Panel::Messages
+                    } else {
+                        Panel::Filters
+                    }
+                }
+                Panel::Notes => {
+                    if has_messages {
                         Panel::Messages
                     } else {
                         Panel::Filters
