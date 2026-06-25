@@ -1040,7 +1040,7 @@ impl App {
         if !entry.billable && !self.show_non_billable {
             return false;
         }
-        if !self.active_projects.contains(&entry.project) {
+        if !entry.project.is_empty() && !self.active_projects.contains(&entry.project) {
             return false;
         }
         if (!self.active_tags.is_empty() || !entry.tags.is_empty())
