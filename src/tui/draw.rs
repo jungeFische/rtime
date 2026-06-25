@@ -337,6 +337,17 @@ fn draw_edit_overlay(f: &mut Frame, app: &App, area: Rect) {
         .border_style(Style::default().fg(Color::Yellow));
 
     match &edit.widget {
+        EditWidget::DateInput { input } => {
+            let width = overlay_area.width.saturating_sub(2) as usize;
+            let scroll = input.visual_scroll(width);
+            let paragraph = Paragraph::new(input.value())
+                .style(Style::default().fg(Color::White))
+                .scroll((0, scroll as u16))
+                .block(block);
+            f.render_widget(paragraph, overlay_area);
+            let x = input.visual_cursor().max(scroll) - scroll + 1;
+            f.set_cursor_position((overlay_area.x + x as u16, overlay_area.y + 1));
+        }
         EditWidget::Time {
             time,
             segment,

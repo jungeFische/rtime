@@ -89,6 +89,7 @@ pub(crate) enum FilterKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EditField {
+    Date,
     Start,
     End,
     Break,
@@ -102,6 +103,7 @@ pub(crate) enum EditField {
 impl EditField {
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Self::Date => "Date",
             Self::Start => "Start",
             Self::End => "End",
             Self::Break => "Break (min)",
@@ -115,6 +117,7 @@ impl EditField {
 
     fn next(self) -> Self {
         match self {
+            Self::Date => Self::Start,
             Self::Start => Self::End,
             Self::End => Self::Break,
             Self::Break => Self::Billable,
@@ -128,6 +131,7 @@ impl EditField {
 
     fn prev(self) -> Self {
         match self {
+            Self::Date => Self::Date,
             Self::Start => Self::Tags,
             Self::End => Self::Start,
             Self::Break => Self::End,
@@ -139,9 +143,21 @@ impl EditField {
         }
     }
 
+    /// Backward navigation within the creation flow: `Start` goes back to `Date`
+    /// instead of wrapping to `Tags`.
+    fn prev_in_creation_flow(self) -> Self {
+        match self {
+            Self::Start => Self::Date,
+            other => other.prev(),
+        }
+    }
+
     fn apply(self, entry: &mut TimeEntry, value: &str) -> Result<(), String> {
         let value = value.trim();
         match self {
+            Self::Date => {
+                return Err("date changes are handled separately".to_string());
+            }
             Self::Start | Self::End => {
                 chrono::NaiveTime::parse_from_str(value, "%H:%M")
                     .map_err(|_| format!("Invalid time '{value}', use HH:MM"))?;
@@ -179,6 +195,9 @@ impl EditField {
 }
 
 pub(crate) enum EditWidget {
+    DateInput {
+        input: Input,
+    },
     Time {
         time: NaiveTime,
         segment: TimeSegment,
@@ -222,6 +241,9 @@ impl EditWidget {
         all_descriptions: &[String],
     ) -> (Self, Option<String>) {
         match field {
+            EditField::Date => {
+                unreachable!("Date widget is constructed directly in edit_state_for_field")
+            }
             EditField::Start | EditField::End => {
                 let raw = if matches!(field, EditField::Start) {
                     &entry.start
@@ -293,7 +315,7 @@ impl EditWidget {
 
     pub(crate) fn overlay_height(&self) -> u16 {
         match self {
-            Self::Time { .. } | Self::BreakMinutes { .. } | Self::BillableToggle { .. } => 3,
+            Self::DateInput { .. } | Self::Time { .. } | Self::BreakMinutes { .. } | Self::BillableToggle { .. } => 3,
             Self::ListSelect { items, custom, .. } => {
                 if custom.is_some() {
                     3
@@ -313,6 +335,7 @@ impl EditWidget {
 
     fn commit_payload(&self) -> CommitPayload {
         match self {
+            Self::DateInput { input } => CommitPayload::Text(input.value().to_string()),
             Self::Time { time, .. } => CommitPayload::Text(time.format("%H:%M").to_string()),
             Self::BreakMinutes { minutes, .. } => CommitPayload::Text(minutes.to_string()),
             Self::BillableToggle { billable } => {
@@ -340,6 +363,9 @@ impl EditWidget {
 
     pub(crate) fn edit_hints(&self) -> &'static str {
         match self {
+            Self::DateInput { .. } => {
+                "Type YYYY-MM-DD  Tab:Confirm  Esc:Discard & cancel"
+            }
             Self::Time { .. } => {
                 "←→:Segment  ↑↓:Adjust  0-9:Type  Esc:Cancel  Enter:Save  Tab:Next"
             }
@@ -411,6 +437,9 @@ impl EditWidget {
 
     pub(crate) fn handle_key(&mut self, key: &event::KeyEvent, event: &Event) {
         match self {
+            Self::DateInput { input } => {
+                input.handle_event(event);
+            }
             Self::Time {
                 time,
                 segment,
@@ -1269,6 +1298,19 @@ impl App {
         field: EditField,
         entry: &TimeEntry,
     ) -> (EditState, Option<String>) {
+        if field == EditField::Date {
+            let input: Input = date.format("%Y-%m-%d").to_string().into();
+            return (
+                EditState {
+                    date,
+                    entry_index,
+                    field,
+                    widget: EditWidget::DateInput { input },
+                    creating: false,
+                },
+                None,
+            );
+        }
         let (widget, warn) = EditWidget::for_field(
             field,
             entry,
@@ -1312,6 +1354,67 @@ impl App {
         let Some(edit) = self.edit.take() else {
             return;
         };
+
+        // The Date field is only present during creation and needs special handling
+        // because the date lives in the BTreeMap key, not in TimeEntry.
+        if edit.field == EditField::Date {
+            let date_str = match edit.widget.commit_payload() {
+                CommitPayload::Text(s) => s,
+                CommitPayload::Tags(_) => unreachable!(),
+            };
+            match NaiveDate::parse_from_str(&date_str, "%Y-%m-%d") {
+                Err(_) => {
+                    self.push_app_message(
+                        AppMessageKind::Error,
+                        format!("Invalid date '{date_str}', use YYYY-MM-DD"),
+                    );
+                    self.edit = Some(edit);
+                }
+                Ok(new_date) => {
+                    let entry_index = if new_date != edit.date {
+                        self.move_draft_entry(edit.date, edit.entry_index, new_date)
+                    } else {
+                        self.refresh_metadata();
+                        self.recompute();
+                        edit.entry_index
+                    };
+                    self.view = TableView::DrillIn(new_date);
+                    let count = self.drill_in_rows(new_date).len();
+                    if count > 0 {
+                        self.table_state.select(Some(count - 1));
+                    }
+                    if !self.date_matches_filter(new_date) {
+                        self.push_app_message(
+                            AppMessageKind::Warning,
+                            "Entry hidden by current date filter — press 'a' to show all",
+                        );
+                    }
+                    let Some(entry) = self
+                        .file
+                        .days
+                        .get(&new_date)
+                        .and_then(|v| v.get(entry_index))
+                    else {
+                        return;
+                    };
+                    let (next_state, warn) = self.edit_state_for_field(
+                        new_date,
+                        entry_index,
+                        EditField::Start,
+                        entry,
+                    );
+                    if let Some(msg) = warn {
+                        self.push_app_message(AppMessageKind::Warning, msg);
+                    }
+                    self.edit = Some(EditState {
+                        creating: true,
+                        ..next_state
+                    });
+                }
+            }
+            return;
+        }
+
         let payload = edit.widget.commit_payload();
         let apply_result = self
             .file
@@ -1339,6 +1442,9 @@ impl App {
                 } else {
                     let next_field = match dir {
                         FieldNavDirection::Next => Some(edit.field.next()),
+                        FieldNavDirection::Prev if edit.creating => {
+                            Some(edit.field.prev_in_creation_flow())
+                        }
                         FieldNavDirection::Prev => Some(edit.field.prev()),
                         FieldNavDirection::Stay if edit.creating => Some(edit.field),
                         FieldNavDirection::Stay => None,
@@ -1419,7 +1525,7 @@ impl App {
             return;
         };
         let (base_state, warn) =
-            self.edit_state_for_field(date, entry_index, EditField::Start, entry);
+            self.edit_state_for_field(date, entry_index, EditField::Date, entry);
         if let Some(msg) = warn {
             self.push_app_message(AppMessageKind::Warning, msg);
         }
@@ -1427,6 +1533,46 @@ impl App {
             creating: true,
             ..base_state
         });
+    }
+
+    /// Move the draft entry at `(from, idx)` to the `to` date during creation.
+    /// Uses the idiomatic `Entry::or_default()` upsert to create the target day
+    /// if it does not yet exist. Returns the new `entry_index` in the target day.
+    fn move_draft_entry(&mut self, from: NaiveDate, idx: usize, to: NaiveDate) -> usize {
+        let entry = self
+            .file
+            .days
+            .get_mut(&from)
+            .filter(|v| idx < v.len())
+            .map(|v| v.remove(idx));
+        if let Some(removed) = self.file.days.get(&from)
+            .map(|v| v.is_empty())
+            .filter(|&empty| empty)
+        {
+            let _ = removed;
+            self.file.days.remove(&from);
+        }
+        if let Some(entry) = entry {
+            self.file.days.entry(to).or_default().push(entry);
+        }
+        self.refresh_metadata();
+        self.recompute();
+        self.file.days.get(&to).map(|v| v.len() - 1).unwrap_or(0)
+    }
+
+    /// Returns `true` when `date` is visible under the current `date_filter`.
+    fn date_matches_filter(&self, date: NaiveDate) -> bool {
+        let today = Local::now().date_naive();
+        match self.date_filter {
+            DateFilter::All => true,
+            DateFilter::Today => date == today,
+            DateFilter::ThisWeek => {
+                let week_start = today
+                    - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
+                let week_end = week_start + chrono::Duration::days(6);
+                date >= week_start && date <= week_end
+            }
+        }
     }
 
     pub(crate) fn delete_selected_entry(&mut self, date: NaiveDate, filtered_idx: usize) {
@@ -1870,7 +2016,9 @@ mod creation_flow_tests {
         app.view = TableView::DrillIn(DATE);
         app.add_entry_and_start_edit(DATE);
 
-        for _ in 0..7 {
+        // 8 Tab presses advance through Date→Start→End→Break→Billable→Project→Account→Description→Tags
+        // without finalising (dirty stays false, creating stays true).
+        for _ in 0..8 {
             app.commit_edit_field(FieldNavDirection::Next);
             assert!(
                 !app.dirty,
@@ -1878,6 +2026,7 @@ mod creation_flow_tests {
             );
             assert!(app.edit.as_ref().is_some_and(|e| e.creating));
         }
+        // 9th Tab: on Tags field → finalises the creation.
         app.commit_edit_field(FieldNavDirection::Next);
         assert!(app.dirty);
         assert!(app.edit.is_none());
@@ -1885,25 +2034,31 @@ mod creation_flow_tests {
     }
 
     #[test]
-    fn stay_during_creation_keeps_creating_true() {
+    fn stay_during_creation_on_date_field_advances_to_start() {
         let mut app = test_app();
         app.view = TableView::DrillIn(DATE);
         app.add_entry_and_start_edit(DATE);
+        assert!(matches!(app.edit.as_ref().unwrap().field, EditField::Date));
+        // Enter on Date field confirms the date and opens Start.
         app.commit_edit_field(FieldNavDirection::Stay);
         assert!(!app.dirty);
         assert!(app.edit.as_ref().is_some_and(|e| e.creating));
+        assert!(matches!(app.edit.as_ref().unwrap().field, EditField::Start));
     }
 
     #[test]
-    fn prev_during_creation_keeps_creating_true() {
+    fn prev_during_creation_from_start_returns_to_date() {
         let mut app = test_app();
         app.view = TableView::DrillIn(DATE);
         app.add_entry_and_start_edit(DATE);
+        // Tab: Date → Start
         app.commit_edit_field(FieldNavDirection::Next);
+        assert!(matches!(app.edit.as_ref().unwrap().field, EditField::Start));
+        // Shift+Tab: Start → Date (via prev_in_creation_flow)
         app.commit_edit_field(FieldNavDirection::Prev);
         assert!(!app.dirty);
         assert!(app.edit.as_ref().is_some_and(|e| e.creating));
-        assert!(matches!(app.edit.as_ref().unwrap().field, EditField::Start));
+        assert!(matches!(app.edit.as_ref().unwrap().field, EditField::Date));
     }
 
     #[test]
@@ -1949,5 +2104,122 @@ mod creation_flow_tests {
         assert!(entry.billable);
         assert!(entry.tags.is_empty());
         assert_eq!(last_entry_defaults(&app.file).billable, true);
+    }
+
+    // -----------------------------------------------------------------------
+    // Implicit Day Creation tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn n_from_collapsed_opens_date_field_in_creation_mode() {
+        let mut app = test_app();
+        // Ensure we start in Collapsed view.
+        assert_eq!(app.view, TableView::Collapsed);
+        let today = chrono::Local::now().date_naive();
+        app.add_entry_and_start_edit(today);
+        let edit = app.edit.as_ref().expect("edit should be open");
+        assert!(edit.creating);
+        assert!(matches!(edit.field, EditField::Date));
+        // Draft entry is inserted at today.
+        assert_eq!(app.file.days[&today].len(), 1);
+    }
+
+    #[test]
+    fn confirming_different_date_moves_draft_entry() {
+        let mut app = test_app();
+        let other_date = NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
+        // Start creation for DATE; draft is at DATE.
+        app.add_entry_and_start_edit(DATE);
+        assert!(app.file.days.contains_key(&DATE));
+
+        // Overwrite the DateInput value with a different date string.
+        if let Some(edit) = &mut app.edit {
+            if let EditWidget::DateInput { input } = &mut edit.widget {
+                *input = other_date.format("%Y-%m-%d").to_string().into();
+            }
+        }
+        // Tab confirms the date — draft should move to other_date.
+        app.commit_edit_field(FieldNavDirection::Next);
+
+        assert!(!app.file.days.contains_key(&DATE), "old day should be removed");
+        assert!(app.file.days.contains_key(&other_date), "new day should be created");
+        assert_eq!(app.file.days[&other_date].len(), 1);
+        assert_eq!(app.view, TableView::DrillIn(other_date));
+        // Creation continues at Start field.
+        assert!(app.edit.as_ref().is_some_and(|e| {
+            e.creating && matches!(e.field, EditField::Start) && e.date == other_date
+        }));
+    }
+
+    #[test]
+    fn cancel_on_date_field_removes_draft_and_returns_collapsed() {
+        let mut app = test_app();
+        app.add_entry_and_start_edit(DATE);
+        assert!(app.file.days.contains_key(&DATE));
+        assert!(matches!(app.edit.as_ref().unwrap().field, EditField::Date));
+
+        app.cancel_edit();
+
+        assert!(app.edit.is_none());
+        assert!(!app.file.days.contains_key(&DATE));
+        assert_eq!(app.view, TableView::Collapsed);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn full_creation_from_collapsed_ends_with_dirty_and_drill_in() {
+        let mut app = test_app();
+        assert_eq!(app.view, TableView::Collapsed);
+        app.add_entry_and_start_edit(DATE);
+
+        // 9 Tabs: Date + 7 entry fields lands on Tags; one more finalises.
+        for _ in 0..9 {
+            app.commit_edit_field(FieldNavDirection::Next);
+        }
+
+        assert!(app.dirty);
+        assert!(app.edit.is_none());
+        assert_eq!(app.view, TableView::DrillIn(DATE));
+        assert_eq!(app.file.days[&DATE].len(), 1);
+    }
+
+    #[test]
+    fn invalid_date_string_shows_error_and_keeps_date_field() {
+        let mut app = test_app();
+        app.add_entry_and_start_edit(DATE);
+
+        // Replace DateInput value with garbage.
+        if let Some(edit) = &mut app.edit {
+            if let EditWidget::DateInput { input } = &mut edit.widget {
+                *input = "not-a-date".to_string().into();
+            }
+        }
+        app.commit_edit_field(FieldNavDirection::Next);
+
+        // Should stay on Date field, not advance.
+        assert!(app.edit.as_ref().is_some_and(|e| {
+            e.creating && matches!(e.field, EditField::Date)
+        }));
+        assert!(!app.dirty);
+        // An error message should have been pushed.
+        assert!(app.message_log.iter().any(|m| m.kind == AppMessageKind::Error));
+    }
+
+    #[test]
+    fn date_outside_filter_pushes_warning_message() {
+        let mut app = test_app();
+        // Set filter to Today so any other date is hidden.
+        app.date_filter = DateFilter::Today;
+        // Use a fixed historical date that is definitely not today.
+        app.add_entry_and_start_edit(DATE);
+        // Tab to confirm the date (2026-06-24 is not "today").
+        app.commit_edit_field(FieldNavDirection::Next);
+
+        // A warning should be in the message log.
+        let has_filter_warning = app
+            .message_log
+            .iter()
+            .any(|m| m.kind == AppMessageKind::Warning && m.text.contains("date filter"));
+        assert!(has_filter_warning, "expected a filter-mismatch warning");
     }
 }
