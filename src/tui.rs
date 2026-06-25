@@ -442,8 +442,10 @@ impl EditWidget {
                 key,
                 event,
                 items,
-                selected,
-                tag_order,
+                TagSelection {
+                    selected,
+                    tag_order,
+                },
                 cursor,
                 add_input,
                 list_state,
@@ -569,16 +571,21 @@ fn handle_list_select_key(
     }
 }
 
+struct TagSelection<'a> {
+    selected: &'a mut BTreeSet<String>,
+    tag_order: &'a mut Vec<String>,
+}
+
 fn handle_tag_key(
     key: &event::KeyEvent,
     event: &Event,
     items: &mut Vec<String>,
-    selected: &mut BTreeSet<String>,
-    tag_order: &mut Vec<String>,
+    tags: TagSelection<'_>,
     cursor: &mut usize,
     add_input: &mut Option<Input>,
     list_state: &mut ListState,
 ) {
+    let TagSelection { selected, tag_order } = tags;
     if let Some(input) = add_input {
         if key.code == KeyCode::Enter {
             if let Some(idx) = apply_pending_tag_add(items, selected, tag_order, input.value()) {
@@ -602,15 +609,14 @@ fn handle_tag_key(
             list_state.select(Some(*cursor));
         }
         KeyCode::Char(' ') => {
-            if let Some(tag) = items.get(*cursor).cloned() {
-                if !tag.is_empty() {
+            if let Some(tag) = items.get(*cursor).cloned()
+                && !tag.is_empty() {
                     if selected.contains(&tag) {
                         selected.remove(&tag);
                     } else {
                         selected.insert(tag);
                     }
                 }
-            }
         }
         KeyCode::Char('a') => {
             *add_input = Some(String::new().into());
@@ -1089,11 +1095,10 @@ impl App {
         if !self.active_projects.contains(&entry.project) {
             return false;
         }
-        if !self.active_tags.is_empty() || !entry.tags.is_empty() {
-            if !entry.tags.is_empty() && !entry.tags.iter().any(|t| self.active_tags.contains(t)) {
+        if (!self.active_tags.is_empty() || !entry.tags.is_empty())
+            && !entry.tags.is_empty() && !entry.tags.iter().any(|t| self.active_tags.contains(t)) {
                 return false;
             }
-        }
         true
     }
 
@@ -1690,12 +1695,11 @@ impl App {
         }
 
         for (sel, display_row) in self.display_rows.iter().enumerate() {
-            if let DisplayRow::Day(si) = display_row {
-                if self.day_summaries[*si].date == date {
+            if let DisplayRow::Day(si) = display_row
+                && self.day_summaries[*si].date == date {
                     self.collapsed_table_state.select(Some(sel));
                     return;
                 }
-            }
         }
 
         if !self.display_rows.is_empty() {
@@ -1763,23 +1767,21 @@ pub fn run(file: TimesheetFile, path: PathBuf, watch: bool) -> io::Result<()> {
 
 fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
     if key.code == KeyCode::Esc {
-        if let Some(edit) = &mut app.edit {
-            if edit.widget.in_submode() {
+        if let Some(edit) = &mut app.edit
+            && edit.widget.in_submode() {
                 edit.widget.cancel_submode();
                 return;
             }
-        }
         app.cancel_edit();
         return;
     }
 
     if key.code == KeyCode::Enter {
-        if let Some(edit) = &mut app.edit {
-            if matches!(edit.widget, EditWidget::TagSelect { add_input: Some(_), .. }) {
+        if let Some(edit) = &mut app.edit
+            && matches!(edit.widget, EditWidget::TagSelect { add_input: Some(_), .. }) {
                 edit.widget.handle_key(key, event);
                 return;
             }
-        }
         app.commit_edit_field(false);
         return;
     }
@@ -1787,11 +1789,10 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
     if matches!(
         key.code,
         KeyCode::Tab | KeyCode::BackTab
-    ) {
-        if let Some(edit) = &mut app.edit {
+    )
+        && let Some(edit) = &mut app.edit {
             edit.widget.flush_submode_input();
         }
-    }
 
     match key.code {
         KeyCode::Tab => {
@@ -1820,8 +1821,8 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
     loop {
         terminal.draw(|f| draw(f, &mut app))?;
 
-        if event::poll(Duration::from_millis(POLL_MS))? {
-            if let Event::Key(key) = event::read()? {
+        if event::poll(Duration::from_millis(POLL_MS))?
+            && let Event::Key(key) = event::read()? {
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
@@ -1885,11 +1886,10 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                             TableView::Collapsed => &mut app.collapsed_table_state,
                             TableView::DrillIn(_) => &mut app.table_state,
                         };
-                        if let Some(sel) = state.selected() {
-                            if sel > 0 {
+                        if let Some(sel) = state.selected()
+                            && sel > 0 {
                                 state.select(Some(sel - 1));
                             }
-                        }
                     }
                     Panel::Filters => {
                         if app.filter_cursor > 0 {
@@ -1904,19 +1904,17 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                 KeyCode::Down | KeyCode::Char('j') => match app.focus {
                     Panel::Entries => match &app.view {
                         TableView::Collapsed => {
-                            if let Some(sel) = app.collapsed_table_state.selected() {
-                                if sel + 1 < app.collapsed_row_count() {
+                            if let Some(sel) = app.collapsed_table_state.selected()
+                                && sel + 1 < app.collapsed_row_count() {
                                     app.collapsed_table_state.select(Some(sel + 1));
                                 }
-                            }
                         }
                         TableView::DrillIn(date) => {
                             let count = app.drill_in_rows(*date).len();
-                            if let Some(sel) = app.table_state.selected() {
-                                if sel + 1 < count {
+                            if let Some(sel) = app.table_state.selected()
+                                && sel + 1 < count {
                                     app.table_state.select(Some(sel + 1));
                                 }
-                            }
                         }
                     },
                     Panel::Filters => {
@@ -1951,8 +1949,8 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                 KeyCode::Char(' ') => match app.focus {
                     Panel::Filters => app.toggle_current_filter(),
                     Panel::Entries => {
-                        if matches!(app.view, TableView::Collapsed) {
-                            if let Some(date) = app.selected_day() {
+                        if matches!(app.view, TableView::Collapsed)
+                            && let Some(date) = app.selected_day() {
                                 if app.expanded_days.contains(&date) {
                                     app.expanded_days.remove(&date);
                                 } else {
@@ -1961,7 +1959,6 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                                 app.rebuild_display_rows();
                                 app.clamp_selections();
                             }
-                        }
                     }
                     Panel::Messages => {}
                 },
@@ -2000,21 +1997,18 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                 }
 
                 KeyCode::Char('n') => {
-                    if app.focus == Panel::Entries {
-                        if let TableView::DrillIn(date) = app.view {
+                    if app.focus == Panel::Entries
+                        && let TableView::DrillIn(date) = app.view {
                             app.add_entry(date);
                         }
-                    }
                 }
 
                 KeyCode::Char('x') => {
-                    if app.focus == Panel::Entries {
-                        if let TableView::DrillIn(date) = app.view {
-                            if let Some(sel) = app.table_state.selected() {
+                    if app.focus == Panel::Entries
+                        && let TableView::DrillIn(date) = app.view
+                            && let Some(sel) = app.table_state.selected() {
                                 app.delete_selected_entry(date, sel);
                             }
-                        }
-                    }
                 }
 
                 KeyCode::Char('W') => {
@@ -2024,13 +2018,11 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                 _ => {}
             }
             }
-        }
 
-        if app.watch.enabled() {
-            if let WatchEvent::Changed = app.watch.poll(&app.path) {
+        if app.watch.enabled()
+            && let WatchEvent::Changed = app.watch.poll(&app.path) {
                 app.try_auto_reload();
             }
-        }
     }
 }
 
@@ -2416,7 +2408,7 @@ fn draw_edit_overlay(f: &mut Frame, app: &App, area: Rect) {
                             .bg(Color::DarkGray)
                             .add_modifier(Modifier::BOLD),
                     );
-                let mut state = list_state.clone();
+                let mut state = *list_state;
                 state.select(Some(*cursor));
                 f.render_stateful_widget(list, overlay_area, &mut state);
             }
@@ -2456,7 +2448,7 @@ fn draw_edit_overlay(f: &mut Frame, app: &App, area: Rect) {
                             .bg(Color::DarkGray)
                             .add_modifier(Modifier::BOLD),
                     );
-                let mut state = list_state.clone();
+                let mut state = *list_state;
                 state.select(Some(*cursor));
                 f.render_stateful_widget(list, overlay_area, &mut state);
             }

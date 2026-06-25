@@ -14,11 +14,10 @@ struct EditorSpec {
 /// Resolve editor command from `RTIME_EDITOR`, then `VISUAL`, then `EDITOR`, then `vi`.
 pub fn resolve_editor_command() -> io::Result<String> {
     for var in ["RTIME_EDITOR", "VISUAL", "EDITOR"] {
-        if let Ok(value) = std::env::var(var) {
-            if !value.trim().is_empty() {
+        if let Ok(value) = std::env::var(var)
+            && !value.trim().is_empty() {
                 return Ok(value);
             }
-        }
     }
     Ok("vi".to_string())
 }
@@ -56,8 +55,7 @@ pub fn spawn_editor(path: &Path, line: Option<usize>) -> io::Result<()> {
     }
 
     if !status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
+        return Err(io::Error::other(
             format!("Editor exited with status {status}"),
         ));
     }

@@ -48,10 +48,8 @@ fn main() {
 
     if cli.plain {
         plain::evaluate(&file);
-    } else {
-        if let Err(e) = tui::run(file, cli.file, cli.watch) {
-            eprintln!("TUI error: {}", e);
-            process::exit(1);
-        }
+    } else if let Err(e) = tui::run(file, cli.file, cli.watch) {
+        eprintln!("TUI error: {}", e);
+        process::exit(1);
     }
 }

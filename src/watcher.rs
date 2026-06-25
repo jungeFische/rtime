@@ -75,11 +75,10 @@ impl FileWatch {
             return WatchEvent::Unchanged;
         }
 
-        if let Some(deadline) = self.debounce_until {
-            if now < deadline {
+        if let Some(deadline) = self.debounce_until
+            && now < deadline {
                 return WatchEvent::Unchanged;
             }
-        }
 
         self.notified_mtime = Some(mtime);
         self.debounce_until = None;
