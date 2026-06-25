@@ -220,7 +220,7 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
 
     let widths = [
         Constraint::Length(1),
-        Constraint::Length(12),
+        Constraint::Length(16),
         Constraint::Length(9),
         Constraint::Length(9),
         Constraint::Length(9),
