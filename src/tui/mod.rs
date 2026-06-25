@@ -5,12 +5,9 @@ use std::time::Duration;
 
 use chrono::{Datelike, Local, NaiveDate, NaiveTime, Timelike};
 use ratatui::{
-    DefaultTerminal, Frame,
+    DefaultTerminal,
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
-    layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
-    text::{Line, Span},
-    widgets::{Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, TableState},
+    widgets::{ListState, TableState},
 };
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
@@ -21,69 +18,71 @@ use crate::edit::{
 };
 use crate::editor;
 use crate::model::{
-    collect_overlap_warnings, EntryValidation, Note, TimeEntry, TimesheetFile, format_hm,
+    collect_overlap_warnings, EntryValidation, TimeEntry, TimesheetFile,
     save_timesheet, validate_timesheet, validation_status_summary,
 };
 use crate::watcher::{FileWatch, WatchEvent};
+
+pub(crate) mod draw;
 
 // ---------------------------------------------------------------------------
 // Enums & small types
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DateFilter {
+pub(crate) enum DateFilter {
     All,
     ThisWeek,
     Today,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Panel {
+pub(crate) enum Panel {
     Filters,
     Entries,
     Messages,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum TableView {
+pub(crate) enum TableView {
     Collapsed,
     DrillIn(NaiveDate),
 }
 
-struct FlatRow {
-    date: NaiveDate,
-    entry_index: usize,
-    project: String,
-    account: String,
-    start: String,
-    end_time: String,
-    net_minutes: i64,
-    billable: bool,
-    description: String,
+pub(crate) struct FlatRow {
+    pub(crate) date: NaiveDate,
+    pub(crate) entry_index: usize,
+    pub(crate) project: String,
+    pub(crate) account: String,
+    pub(crate) start: String,
+    pub(crate) end_time: String,
+    pub(crate) net_minutes: i64,
+    pub(crate) billable: bool,
+    pub(crate) description: String,
 }
 
-struct DaySummary {
-    date: NaiveDate,
-    entry_count: usize,
-    total_minutes: i64,
-    billable_minutes: i64,
-    projects: String,
+pub(crate) struct DaySummary {
+    pub(crate) date: NaiveDate,
+    pub(crate) entry_count: usize,
+    pub(crate) total_minutes: i64,
+    pub(crate) billable_minutes: i64,
+    pub(crate) projects: String,
 }
 
 /// A visual row in the collapsed table — either a day header or a child entry.
 #[derive(Clone)]
-enum DisplayRow {
+pub(crate) enum DisplayRow {
     Day(usize),
     Entry(usize),
 }
 
-struct FilterItem {
-    label: String,
-    kind: FilterKind,
+pub(crate) struct FilterItem {
+    pub(crate) label: String,
+    pub(crate) kind: FilterKind,
 }
 
 #[derive(Clone)]
-enum FilterKind {
+pub(crate) enum FilterKind {
     DateRadio(DateFilter),
     Tag(String),
     Project(String),
@@ -92,7 +91,7 @@ enum FilterKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EditField {
+pub(crate) enum EditField {
     Start,
     End,
     Break,
@@ -104,7 +103,7 @@ enum EditField {
 }
 
 impl EditField {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Start => "Start",
             Self::End => "End",
@@ -182,7 +181,7 @@ impl EditField {
     }
 }
 
-enum EditWidget {
+pub(crate) enum EditWidget {
     Time {
         time: NaiveTime,
         segment: TimeSegment,
@@ -295,7 +294,7 @@ impl EditWidget {
         }
     }
 
-    fn overlay_height(&self) -> u16 {
+    pub(crate) fn overlay_height(&self) -> u16 {
         match self {
             Self::Time { .. } | Self::BreakMinutes { .. } | Self::BillableToggle { .. } => 3,
             Self::ListSelect { items, custom, .. } => {
@@ -342,7 +341,7 @@ impl EditWidget {
         }
     }
 
-    fn edit_hints(&self) -> &'static str {
+    pub(crate) fn edit_hints(&self) -> &'static str {
         match self {
             Self::Time { .. } => {
                 "←→:Segment  ↑↓:Adjust  0-9:Type  Esc:Cancel  Enter:Save  Tab:Next"
@@ -635,11 +634,11 @@ fn apply_edit_payload(field: EditField, entry: &mut TimeEntry, payload: CommitPa
     }
 }
 
-struct EditState {
-    date: NaiveDate,
-    entry_index: usize,
-    field: EditField,
-    widget: EditWidget,
+pub(crate) struct EditState {
+    pub(crate) date: NaiveDate,
+    pub(crate) entry_index: usize,
+    pub(crate) field: EditField,
+    pub(crate) widget: EditWidget,
 }
 
 struct ReloadContext {
@@ -657,7 +656,7 @@ struct ReloadContext {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AppMessageKind {
+pub(crate) enum AppMessageKind {
     Info,
     Warning,
     Error,
@@ -670,17 +669,17 @@ enum FieldNavDirection {
     Prev,
 }
 
-struct AppMessage {
-    kind: AppMessageKind,
-    text: String,
+pub(crate) struct AppMessage {
+    pub(crate) kind: AppMessageKind,
+    pub(crate) text: String,
 }
 
 /// Width reserved for message number + separator (e.g. `12 │ `).
 const MSG_PREFIX_WIDTH: usize = 5;
 
-struct FlatMessageLine {
-    text: String,
-    kind: AppMessageKind,
+pub(crate) struct FlatMessageLine {
+    pub(crate) text: String,
+    pub(crate) kind: AppMessageKind,
 }
 
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
@@ -706,19 +705,11 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn message_kind_color(kind: AppMessageKind) -> Color {
-    match kind {
-        AppMessageKind::Error => Color::Red,
-        AppMessageKind::Warning | AppMessageKind::Validation => Color::Yellow,
-        AppMessageKind::Info => Color::Cyan,
-    }
-}
-
 const MESSAGE_LOG_CAP: usize = 100;
-const MESSAGES_PANEL_HEIGHT: u16 = 5;
+pub(crate) const MESSAGES_PANEL_HEIGHT: u16 = 5;
 const MESSAGES_VIEWPORT_LINES: u16 = 3;
 
-fn flatten_message_log(log: &[AppMessage], width: usize) -> Vec<FlatMessageLine> {
+pub(crate) fn flatten_message_log(log: &[AppMessage], width: usize) -> Vec<FlatMessageLine> {
     let content_width = width.saturating_sub(MSG_PREFIX_WIDTH);
     let mut items = Vec::new();
     for (i, msg) in log.iter().enumerate() {
@@ -767,45 +758,45 @@ fn validation_indicator_text(base: &str, total_invalid: usize, visible_invalid: 
 // App state
 // ---------------------------------------------------------------------------
 
-struct App {
-    file: TimesheetFile,
-    path: PathBuf,
+pub(crate) struct App {
+    pub(crate) file: TimesheetFile,
+    pub(crate) path: PathBuf,
     // Filters
-    date_filter: DateFilter,
-    active_tags: BTreeSet<String>,
-    active_projects: BTreeSet<String>,
-    show_billable: bool,
-    show_non_billable: bool,
+    pub(crate) date_filter: DateFilter,
+    pub(crate) active_tags: BTreeSet<String>,
+    pub(crate) active_projects: BTreeSet<String>,
+    pub(crate) show_billable: bool,
+    pub(crate) show_non_billable: bool,
     // UI
-    focus: Panel,
-    filter_cursor: usize,
+    pub(crate) focus: Panel,
+    pub(crate) filter_cursor: usize,
     // Table views
-    view: TableView,
-    table_state: TableState,
-    collapsed_table_state: TableState,
-    expanded_days: BTreeSet<NaiveDate>,
+    pub(crate) view: TableView,
+    pub(crate) table_state: TableState,
+    pub(crate) collapsed_table_state: TableState,
+    pub(crate) expanded_days: BTreeSet<NaiveDate>,
     // Derived data
-    filtered_rows: Vec<FlatRow>,
-    day_summaries: Vec<DaySummary>,
-    display_rows: Vec<DisplayRow>,
-    validation_issues: Vec<EntryValidation>,
-    invalid_entries: HashSet<(NaiveDate, usize)>,
+    pub(crate) filtered_rows: Vec<FlatRow>,
+    pub(crate) day_summaries: Vec<DaySummary>,
+    pub(crate) display_rows: Vec<DisplayRow>,
+    pub(crate) validation_issues: Vec<EntryValidation>,
+    pub(crate) invalid_entries: HashSet<(NaiveDate, usize)>,
     // Reference
-    all_tags: Vec<String>,
-    all_projects: Vec<String>,
-    all_accounts: Vec<String>,
-    all_descriptions: Vec<String>,
+    pub(crate) all_tags: Vec<String>,
+    pub(crate) all_projects: Vec<String>,
+    pub(crate) all_accounts: Vec<String>,
+    pub(crate) all_descriptions: Vec<String>,
     // Editing
-    dirty: bool,
-    edit: Option<EditState>,
-    quit_pending: bool,
-    message_log: Vec<AppMessage>,
-    message_scroll_offset: usize,
-    message_scroll_pending: bool,
-    messages_panel_width: u16,
-    messages_viewport_lines: u16,
-    validation_summary: Option<String>,
-    watch: FileWatch,
+    pub(crate) dirty: bool,
+    pub(crate) edit: Option<EditState>,
+    pub(crate) quit_pending: bool,
+    pub(crate) message_log: Vec<AppMessage>,
+    pub(crate) message_scroll_offset: usize,
+    pub(crate) message_scroll_pending: bool,
+    pub(crate) messages_panel_width: u16,
+    pub(crate) messages_viewport_lines: u16,
+    pub(crate) validation_summary: Option<String>,
+    pub(crate) watch: FileWatch,
 }
 
 impl App {
@@ -934,7 +925,7 @@ impl App {
         }
     }
 
-    fn messages_panel_visible(&self) -> bool {
+    pub(crate) fn messages_panel_visible(&self) -> bool {
         !self.message_log.is_empty()
     }
 
@@ -1021,7 +1012,7 @@ impl App {
         }
     }
 
-    fn is_invalid_entry(&self, date: NaiveDate, entry_index: usize) -> bool {
+    pub(crate) fn is_invalid_entry(&self, date: NaiveDate, entry_index: usize) -> bool {
         self.invalid_entries.contains(&(date, entry_index))
     }
 
@@ -1133,7 +1124,7 @@ impl App {
         self.filtered_rows.iter().filter(|r| r.date == date).collect()
     }
 
-    fn summary(&self) -> (i64, i64, i64) {
+    pub(crate) fn summary(&self) -> (i64, i64, i64) {
         let mut total = 0i64;
         let mut billable = 0i64;
         for row in &self.filtered_rows {
@@ -1147,7 +1138,7 @@ impl App {
 
     // -- Filter sidebar helpers (unchanged) ----------------------------------
 
-    fn build_filter_items(&self) -> Vec<FilterItem> {
+    pub(crate) fn build_filter_items(&self) -> Vec<FilterItem> {
         let mut items = Vec::new();
 
         items.push(FilterItem {
@@ -1230,7 +1221,7 @@ impl App {
         }
     }
 
-    fn selectable_indices(&self) -> Vec<usize> {
+    pub(crate) fn selectable_indices(&self) -> Vec<usize> {
         self.build_filter_items()
             .iter()
             .enumerate()
@@ -1782,7 +1773,7 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
     const POLL_MS: u64 = 200;
 
     loop {
-        terminal.draw(|f| draw(f, &mut app))?;
+        terminal.draw(|f| draw::draw(f, &mut app))?;
 
         if event::poll(Duration::from_millis(POLL_MS))?
             && let Event::Key(key) = event::read()? {
@@ -1987,578 +1978,6 @@ fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                 app.try_auto_reload();
             }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Drawing
-// ---------------------------------------------------------------------------
-
-fn draw(f: &mut Frame, app: &mut App) {
-    let area = f.area();
-    let outer = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
-    let main = Layout::horizontal([Constraint::Length(22), Constraint::Min(1)]).split(outer[0]);
-
-    draw_filters(f, app, main[0]);
-    draw_right(f, app, main[1]);
-    draw_summary(f, app, outer[1]);
-}
-
-fn draw_filters(f: &mut Frame, app: &App, area: Rect) {
-    let block = Block::default()
-        .title(" Filters ")
-        .borders(Borders::ALL)
-        .border_style(if app.focus == Panel::Filters {
-            Style::default().fg(Color::Cyan)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        });
-
-    let items = app.build_filter_items();
-    let selectable = app.selectable_indices();
-
-    let list_items: Vec<ListItem> = items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let is_cursor = app.focus == Panel::Filters
-                && selectable.get(app.filter_cursor).copied() == Some(i);
-            let style = if is_cursor {
-                Style::default().bg(Color::DarkGray).fg(Color::White)
-            } else if item.label.starts_with(' ')
-                && !item.label.starts_with("  ")
-                && !item.label.is_empty()
-            {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            ListItem::new(Line::from(item.label.clone())).style(style)
-        })
-        .collect();
-
-    let list = List::new(list_items).block(block);
-    f.render_widget(list, area);
-}
-
-fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
-    let has_notes = !app.file.notes.is_empty();
-    let has_messages = app.messages_panel_visible();
-
-    let messages_height = if has_messages {
-        MESSAGES_PANEL_HEIGHT
-    } else {
-        0
-    };
-    let mut notes_height = if has_notes {
-        (app.file.notes.len() as u16 + 2).min(8)
-    } else {
-        0
-    };
-    if notes_height > 0 && messages_height > 0 {
-        notes_height = notes_height.min(area.height.saturating_sub(messages_height + 1));
-    }
-
-    let mut constraints = vec![Constraint::Min(1)];
-    if notes_height > 0 {
-        constraints.push(Constraint::Length(notes_height));
-    }
-    if messages_height > 0 {
-        constraints.push(Constraint::Length(messages_height));
-    }
-    let chunks = Layout::vertical(constraints).split(area);
-
-    match &app.view {
-        TableView::Collapsed => draw_collapsed_table(f, app, chunks[0]),
-        TableView::DrillIn(date) => draw_drill_in_table(f, app, *date, chunks[0]),
-    }
-    if app.edit.is_some() {
-        draw_edit_overlay(f, app, chunks[0]);
-    }
-
-    let mut idx = 1;
-    if notes_height > 0 {
-        draw_notes(f, app, chunks[idx]);
-        idx += 1;
-    }
-    if messages_height > 0 {
-        draw_messages_panel(f, app, chunks[idx]);
-    }
-}
-
-fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
-    let block = Block::default()
-        .title(" Days ")
-        .borders(Borders::ALL)
-        .border_style(if app.focus == Panel::Entries {
-            Style::default().fg(Color::Cyan)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        });
-
-    let header = Row::new(vec![
-        Cell::from(""),
-        Cell::from("Date"),
-        Cell::from("Entries"),
-        Cell::from("Total"),
-        Cell::from("Billable"),
-        Cell::from("Non-bill."),
-        Cell::from("Projects"),
-    ])
-    .style(
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-    )
-    .bottom_margin(1);
-
-    let rows: Vec<Row> = app
-        .display_rows
-        .iter()
-        .map(|dr| match dr {
-            DisplayRow::Day(si) => {
-                let s = &app.day_summaries[*si];
-                let expanded = app.expanded_days.contains(&s.date);
-                let marker = if expanded { "▼" } else { "▶" };
-                let non_bill = s.total_minutes - s.billable_minutes;
-                Row::new(vec![
-                    Cell::from(marker),
-                    Cell::from(s.date.format("%a %d.%m").to_string()),
-                    Cell::from(format!("{}", s.entry_count)),
-                    Cell::from(format_hm(s.total_minutes)),
-                    Cell::from(format_hm(s.billable_minutes))
-                        .style(Style::default().fg(Color::Green)),
-                    Cell::from(format_hm(non_bill)).style(Style::default().fg(Color::Red)),
-                    Cell::from(s.projects.clone()),
-                ])
-                .style(Style::default().add_modifier(Modifier::BOLD))
-            }
-            DisplayRow::Entry(ri) => {
-                let row = &app.filtered_rows[*ri];
-                let bill = if row.billable { "✓" } else { "✗" };
-                let bill_style = if row.billable {
-                    Style::default().fg(Color::Green)
-                } else {
-                    Style::default().fg(Color::Red)
-                };
-                let row_style = if app.is_invalid_entry(row.date, row.entry_index) {
-                    Style::default().fg(Color::Red)
-                } else {
-                    Style::default().fg(Color::White)
-                };
-                Row::new(vec![
-                    Cell::from(""),
-                    Cell::from(format!("  {} – {}", row.start, row.end_time)),
-                    Cell::from(format_hm(row.net_minutes)),
-                    Cell::from(bill).style(bill_style),
-                    Cell::from(row.project.clone()),
-                    Cell::from(row.account.clone()),
-                    Cell::from(row.description.clone()),
-                ])
-                .style(row_style)
-            }
-        })
-        .collect();
-
-    let widths = [
-        Constraint::Length(1),
-        Constraint::Length(12),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Min(10),
-    ];
-
-    let table = Table::new(rows, widths)
-        .header(header)
-        .block(block)
-        .row_highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▶ ");
-
-    f.render_stateful_widget(table, area, &mut app.collapsed_table_state);
-}
-
-fn draw_drill_in_table(f: &mut Frame, app: &mut App, date: NaiveDate, area: Rect) {
-    let title = format!(" Entries — {} ", date.format("%A, %d.%m.%Y"));
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(if app.focus == Panel::Entries {
-            Style::default().fg(Color::Cyan)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        });
-
-    let header = Row::new(vec![
-        Cell::from("Start"),
-        Cell::from("End"),
-        Cell::from("Net"),
-        Cell::from("$"),
-        Cell::from("Project"),
-        Cell::from("Account"),
-        Cell::from("Description"),
-    ])
-    .style(
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-    )
-    .bottom_margin(1);
-
-    let rows: Vec<Row> = app
-        .filtered_rows
-        .iter()
-        .filter(|r| r.date == date)
-        .map(|row| {
-            let bill = if row.billable { "✓" } else { "✗" };
-            let bill_style = if row.billable {
-                Style::default().fg(Color::Green)
-            } else {
-                Style::default().fg(Color::Red)
-            };
-            let row_style = if app.is_invalid_entry(row.date, row.entry_index) {
-                Style::default().fg(Color::Red)
-            } else {
-                Style::default()
-            };
-            Row::new(vec![
-                Cell::from(row.start.clone()),
-                Cell::from(row.end_time.clone()),
-                Cell::from(format_hm(row.net_minutes)),
-                Cell::from(bill).style(bill_style),
-                Cell::from(row.project.clone()),
-                Cell::from(row.account.clone()),
-                Cell::from(row.description.clone()),
-            ])
-            .style(row_style)
-        })
-        .collect();
-
-    let widths = [
-        Constraint::Length(5),
-        Constraint::Length(5),
-        Constraint::Length(9),
-        Constraint::Length(1),
-        Constraint::Length(14),
-        Constraint::Length(16),
-        Constraint::Min(10),
-    ];
-
-    let table = Table::new(rows, widths)
-        .header(header)
-        .block(block)
-        .row_highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▶ ");
-
-    f.render_stateful_widget(table, area, &mut app.table_state);
-}
-
-fn draw_edit_overlay(f: &mut Frame, app: &App, area: Rect) {
-    let Some(edit) = &app.edit else {
-        return;
-    };
-
-    let height = edit.widget.overlay_height();
-    let overlay_area =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).split(area)[1];
-    let block = Block::default()
-        .title(format!(" Edit: {} ", edit.field.label()))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow));
-
-    match &edit.widget {
-        EditWidget::Time {
-            time,
-            segment,
-            ..
-        } => {
-            let h = format!("{:02}", time.hour());
-            let m = format!("{:02}", time.minute());
-            let highlight = Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD);
-            let normal = Style::default().fg(Color::White);
-            let line = match segment {
-                TimeSegment::Hour => Line::from(vec![
-                    Span::styled(format!("[{h}]"), highlight),
-                    Span::styled(":", normal),
-                    Span::styled(m, normal),
-                ]),
-                TimeSegment::Minute => Line::from(vec![
-                    Span::styled(h, normal),
-                    Span::styled(":", normal),
-                    Span::styled(format!("[{m}]"), highlight),
-                ]),
-            };
-            let paragraph = Paragraph::new(line).block(block);
-            f.render_widget(paragraph, overlay_area);
-        }
-        EditWidget::BreakMinutes { minutes, .. } => {
-            let highlight = Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD);
-            let line = Line::from(vec![
-                Span::raw("Break: "),
-                Span::styled(format!("[{minutes}]"), highlight),
-                Span::raw(" min"),
-            ]);
-            let paragraph = Paragraph::new(line).block(block);
-            f.render_widget(paragraph, overlay_area);
-        }
-        EditWidget::BillableToggle { billable } => {
-            let yes_style = if *billable {
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            let no_style = if *billable {
-                Style::default().fg(Color::DarkGray)
-            } else {
-                Style::default()
-                    .fg(Color::Red)
-                    .add_modifier(Modifier::BOLD)
-            };
-            let line = Line::from(vec![
-                Span::styled(if *billable { "[Yes]" } else { " Yes " }, yes_style),
-                Span::raw("  "),
-                Span::styled(if *billable { " No " } else { "[No]" }, no_style),
-            ]);
-            let paragraph = Paragraph::new(line).block(block);
-            f.render_widget(paragraph, overlay_area);
-        }
-        EditWidget::ListSelect {
-            items,
-            cursor,
-            custom,
-            list_state,
-        } => {
-            if let Some(input) = custom {
-                let width = overlay_area.width.saturating_sub(2) as usize;
-                let scroll = input.visual_scroll(width);
-                let paragraph = Paragraph::new(input.value())
-                    .style(Style::default().fg(Color::White))
-                    .scroll((0, scroll as u16))
-                    .block(block.title(format!(" Edit: {} (new) ", edit.field.label())));
-                f.render_widget(paragraph, overlay_area);
-                let x = input.visual_cursor().max(scroll) - scroll + 1;
-                f.set_cursor_position((overlay_area.x + x as u16, overlay_area.y + 1));
-            } else {
-                let list_items: Vec<ListItem> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, item)| {
-                        let prefix = if i == *cursor { "▶ " } else { "  " };
-                        let label = if item.is_empty() { "(none)" } else { item.as_str() };
-                        ListItem::new(format!("{prefix}{label}"))
-                    })
-                    .collect();
-                let list = List::new(list_items)
-                    .block(block)
-                    .highlight_style(
-                        Style::default()
-                            .bg(Color::DarkGray)
-                            .add_modifier(Modifier::BOLD),
-                    );
-                let mut state = *list_state;
-                state.select(Some(*cursor));
-                f.render_stateful_widget(list, overlay_area, &mut state);
-            }
-        }
-        EditWidget::TagSelect {
-            items,
-            selected,
-            cursor,
-            add_input,
-            list_state,
-            ..
-        } => {
-            if let Some(input) = add_input {
-                let width = overlay_area.width.saturating_sub(2) as usize;
-                let scroll = input.visual_scroll(width);
-                let paragraph = Paragraph::new(input.value())
-                    .style(Style::default().fg(Color::White))
-                    .scroll((0, scroll as u16))
-                    .block(block.title(" Edit: Tags (add) "));
-                f.render_widget(paragraph, overlay_area);
-                let x = input.visual_cursor().max(scroll) - scroll + 1;
-                f.set_cursor_position((overlay_area.x + x as u16, overlay_area.y + 1));
-            } else {
-                let list_items: Vec<ListItem> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, tag)| {
-                        let marker = if selected.contains(tag) { "☑" } else { "☐" };
-                        let prefix = if i == *cursor { "▶" } else { " " };
-                        ListItem::new(format!(" {prefix} {marker} {tag}"))
-                    })
-                    .collect();
-                let list = List::new(list_items)
-                    .block(block.title(" Edit: Tags "))
-                    .highlight_style(
-                        Style::default()
-                            .bg(Color::DarkGray)
-                            .add_modifier(Modifier::BOLD),
-                    );
-                let mut state = *list_state;
-                state.select(Some(*cursor));
-                f.render_stateful_widget(list, overlay_area, &mut state);
-            }
-        }
-    }
-}
-
-fn draw_notes(f: &mut Frame, app: &App, area: Rect) {
-    let block = Block::default()
-        .title(" Notes ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray));
-
-    let items: Vec<ListItem> = app
-        .file
-        .notes
-        .iter()
-        .map(|note| match note {
-            Note::Text(s) => ListItem::new(format!("  • {s}")),
-            Note::Todo { text, done } => {
-                let marker = if *done { "☑" } else { "☐" };
-                let style = if *done {
-                    Style::default().fg(Color::DarkGray)
-                } else {
-                    Style::default()
-                };
-                ListItem::new(format!("  {marker} {text}")).style(style)
-            }
-        })
-        .collect();
-
-    let list = List::new(items).block(block);
-    f.render_widget(list, area);
-}
-
-fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
-    let (total, billable, non_billable) = app.summary();
-
-    let hints = if let Some(edit) = &app.edit {
-        edit.widget.edit_hints()
-    } else {
-        match &app.view {
-            TableView::Collapsed => {
-                "q:Quit  Tab:Focus  ↑↓:Nav  Space:Expand  Enter:Detail  e:Edit  a/w/d:Date  W:Watch"
-            }
-            TableView::DrillIn(_) => {
-                "q:Quit  Esc:Back  ↑↓:Nav  Enter:Edit  n:New  x:Delete  s:Save  e:Ext  W:Watch"
-            }
-        }
-    };
-
-    let mut spans = vec![
-        Span::raw(if app.dirty { " *" } else { "  " }),
-    ];
-    if app.watch.enabled() {
-        spans.push(Span::styled("W● ", Style::default().fg(Color::Cyan)));
-    }
-    spans.extend([
-        Span::raw(" Total: "),
-        Span::styled(
-            format_hm(total),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  │  Billable: "),
-        Span::styled(format_hm(billable), Style::default().fg(Color::Green)),
-        Span::raw("  │  Non-billable: "),
-        Span::styled(format_hm(non_billable), Style::default().fg(Color::Red)),
-        Span::raw("  │  "),
-        Span::styled(
-            format!("{} entries", app.filtered_rows.len()),
-            Style::default().fg(Color::Gray),
-        ),
-        Span::raw("  │  "),
-        Span::styled(hints, Style::default().fg(Color::Gray)),
-    ]);
-
-    if let Some(summary) = &app.validation_summary {
-        spans.push(Span::raw("  │  "));
-        spans.push(Span::styled(
-            format!("⚠ {summary}"),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
-
-    let text = Line::from(spans);
-    let bar = Paragraph::new(text).style(Style::default().bg(Color::Black));
-    f.render_widget(bar, area);
-}
-
-fn draw_messages_panel(f: &mut Frame, app: &mut App, area: Rect) {
-    if area.height == 0 || area.width == 0 {
-        return;
-    }
-
-    let inner_width = area.width.saturating_sub(2).max(1) as usize;
-    app.messages_panel_width = inner_width as u16;
-    let viewport = area.height.saturating_sub(2).max(1) as usize;
-    app.messages_viewport_lines = viewport as u16;
-
-    let lines = flatten_message_log(&app.message_log, inner_width);
-    let overflow = lines.len() > viewport;
-
-    if app.message_scroll_pending {
-        app.message_scroll_offset = 0;
-        app.message_scroll_pending = false;
-    }
-
-    let max_offset = lines.len().saturating_sub(viewport);
-    if app.message_scroll_offset > max_offset {
-        app.message_scroll_offset = max_offset;
-    }
-
-    let offset = app.message_scroll_offset;
-
-    let title = if overflow {
-        let start = offset + 1;
-        let end = (offset + viewport).min(lines.len());
-        format!(" Messages {start}-{end}/{} (↑↓) ", lines.len())
-    } else if lines.is_empty() {
-        " Messages ".to_string()
-    } else {
-        format!(" Messages 1-{}/{} ", lines.len(), lines.len())
-    };
-
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(if app.focus == Panel::Messages {
-            Style::default().fg(Color::Cyan)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        });
-
-    let items: Vec<ListItem> = lines
-        .iter()
-        .skip(offset)
-        .take(viewport)
-        .map(|line| {
-            ListItem::new(line.text.as_str())
-                .style(Style::default().fg(message_kind_color(line.kind)))
-        })
-        .collect();
-
-    let list = List::new(items).block(block);
-    f.render_widget(list, area);
 }
 
 #[cfg(test)]
