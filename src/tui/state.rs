@@ -636,6 +636,7 @@ pub(crate) struct EditState {
     pub(crate) entry_index: usize,
     pub(crate) field: EditField,
     pub(crate) widget: EditWidget,
+    pub(crate) creating: bool,
 }
 
 struct ReloadContext {
@@ -1282,13 +1283,28 @@ impl App {
                 entry_index,
                 field,
                 widget,
+                creating: false,
             },
             warn,
         )
     }
 
     pub(crate) fn cancel_edit(&mut self) {
-        self.edit = None;
+        if let Some(edit) = self.edit.take()
+            && edit.creating
+        {
+            if let Some(entries) = self.file.days.get_mut(&edit.date) {
+                if edit.entry_index < entries.len() {
+                    entries.remove(edit.entry_index);
+                }
+                if entries.is_empty() {
+                    self.file.days.remove(&edit.date);
+                    self.view = TableView::Collapsed;
+                }
+            }
+            self.refresh_metadata();
+            self.recompute();
+        }
         self.maybe_retry_auto_reload();
     }
 
@@ -1306,32 +1322,48 @@ impl App {
 
         match apply_result {
             Some(Ok(())) => {
-                self.dirty = true;
-                self.quit_pending = false;
+                if !edit.creating {
+                    self.dirty = true;
+                    self.quit_pending = false;
+                }
                 self.refresh_metadata();
                 self.recompute();
-                let next_field = match dir {
-                    FieldNavDirection::Next => Some(edit.field.next()),
-                    FieldNavDirection::Prev => Some(edit.field.prev()),
-                    FieldNavDirection::Stay => None,
-                };
-                if let Some(field) = next_field
-                    && let Some(entry) = self
-                        .file
-                        .days
-                        .get(&edit.date)
-                        .and_then(|entries| entries.get(edit.entry_index))
-                {
-                    let (next, warn) = self.edit_state_for_field(
-                        edit.date,
-                        edit.entry_index,
-                        field,
-                        entry,
-                    );
-                    if let Some(msg) = warn {
-                        self.push_app_message(AppMessageKind::Warning, msg);
+
+                let finalising = edit.creating
+                    && matches!(edit.field, EditField::Tags)
+                    && matches!(dir, FieldNavDirection::Next);
+
+                if finalising {
+                    self.dirty = true;
+                    self.quit_pending = false;
+                } else {
+                    let next_field = match dir {
+                        FieldNavDirection::Next => Some(edit.field.next()),
+                        FieldNavDirection::Prev => Some(edit.field.prev()),
+                        FieldNavDirection::Stay if edit.creating => Some(edit.field),
+                        FieldNavDirection::Stay => None,
+                    };
+                    if let Some(field) = next_field
+                        && let Some(entry) = self
+                            .file
+                            .days
+                            .get(&edit.date)
+                            .and_then(|entries| entries.get(edit.entry_index))
+                    {
+                        let (next, warn) = self.edit_state_for_field(
+                            edit.date,
+                            edit.entry_index,
+                            field,
+                            entry,
+                        );
+                        if let Some(msg) = warn {
+                            self.push_app_message(AppMessageKind::Warning, msg);
+                        }
+                        self.edit = Some(EditState {
+                            creating: edit.creating,
+                            ..next
+                        });
                     }
-                    self.edit = Some(next);
                 }
             }
             Some(Err(err)) => {
@@ -1356,7 +1388,7 @@ impl App {
         Ok(())
     }
 
-    pub(crate) fn add_entry(&mut self, date: NaiveDate) {
+    pub(crate) fn add_entry_and_start_edit(&mut self, date: NaiveDate) {
         let entries = self.file.days.entry(date).or_default();
         entries.push(TimeEntry {
             project: String::new(),
@@ -1368,14 +1400,32 @@ impl App {
             description: String::new(),
             tags: Vec::new(),
         });
-        self.dirty = true;
-        self.quit_pending = false;
         self.refresh_metadata();
         self.recompute();
+
+        let entry_index = self.file.days[&date].len() - 1;
         let count = self.drill_in_rows(date).len();
         if count > 0 {
             self.table_state.select(Some(count - 1));
         }
+
+        let Some(entry) = self
+            .file
+            .days
+            .get(&date)
+            .and_then(|v| v.get(entry_index))
+        else {
+            return;
+        };
+        let (base_state, warn) =
+            self.edit_state_for_field(date, entry_index, EditField::Start, entry);
+        if let Some(msg) = warn {
+            self.push_app_message(AppMessageKind::Warning, msg);
+        }
+        self.edit = Some(EditState {
+            creating: true,
+            ..base_state
+        });
     }
 
     pub(crate) fn delete_selected_entry(&mut self, date: NaiveDate, filtered_idx: usize) {
@@ -1732,5 +1782,125 @@ mod bar_tests {
         assert_eq!(log.len(), MESSAGE_LOG_CAP);
         assert_eq!(log[0].text, "overlap 0");
         assert_eq!(log.last().unwrap().text, "overlap 99");
+    }
+}
+
+#[cfg(test)]
+mod creation_flow_tests {
+    use std::path::PathBuf;
+
+    use chrono::NaiveDate;
+
+    use crate::model::TimesheetFile;
+
+    use super::*;
+
+    fn test_app() -> App {
+        App {
+            file: TimesheetFile {
+                notes: vec![],
+                days: Default::default(),
+            },
+            path: PathBuf::from("test.yaml"),
+            date_filter: DateFilter::All,
+            active_tags: BTreeSet::new(),
+            active_projects: BTreeSet::new(),
+            show_billable: true,
+            show_non_billable: true,
+            focus: Panel::Entries,
+            filter_cursor: 0,
+            view: TableView::Collapsed,
+            table_state: TableState::default(),
+            collapsed_table_state: TableState::default(),
+            expanded_days: BTreeSet::new(),
+            filtered_rows: Vec::new(),
+            day_summaries: Vec::new(),
+            display_rows: Vec::new(),
+            validation_issues: Vec::new(),
+            invalid_entries: HashSet::new(),
+            all_tags: Vec::new(),
+            all_projects: Vec::new(),
+            all_accounts: Vec::new(),
+            all_descriptions: Vec::new(),
+            dirty: false,
+            edit: None,
+            quit_pending: false,
+            message_log: Vec::new(),
+            message_scroll_offset: 0,
+            message_scroll_pending: false,
+            messages_panel_width: 80,
+            messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
+            validation_summary: None,
+            watch: FileWatch::new(&PathBuf::from("test.yaml"), false),
+        }
+    }
+
+    const DATE: NaiveDate = match NaiveDate::from_ymd_opt(2026, 6, 24) {
+        Some(d) => d,
+        None => panic!("invalid test date"),
+    };
+
+    #[test]
+    fn add_entry_and_start_edit_leaves_dirty_false() {
+        let mut app = test_app();
+        app.view = TableView::DrillIn(DATE);
+        app.add_entry_and_start_edit(DATE);
+        assert!(!app.dirty);
+        assert!(app.edit.as_ref().is_some_and(|e| e.creating));
+        assert_eq!(app.file.days[&DATE].len(), 1);
+    }
+
+    #[test]
+    fn cancel_edit_discards_draft_entry() {
+        let mut app = test_app();
+        app.view = TableView::DrillIn(DATE);
+        app.add_entry_and_start_edit(DATE);
+        app.cancel_edit();
+        assert!(!app.dirty);
+        assert!(app.edit.is_none());
+        assert!(!app.file.days.contains_key(&DATE));
+        assert_eq!(app.view, TableView::Collapsed);
+    }
+
+    #[test]
+    fn tab_through_fields_finalises_entry() {
+        let mut app = test_app();
+        app.view = TableView::DrillIn(DATE);
+        app.add_entry_and_start_edit(DATE);
+
+        for _ in 0..7 {
+            app.commit_edit_field(FieldNavDirection::Next);
+            assert!(
+                !app.dirty,
+                "dirty should stay false until final Tab from Tags"
+            );
+            assert!(app.edit.as_ref().is_some_and(|e| e.creating));
+        }
+        app.commit_edit_field(FieldNavDirection::Next);
+        assert!(app.dirty);
+        assert!(app.edit.is_none());
+        assert_eq!(app.file.days[&DATE].len(), 1);
+    }
+
+    #[test]
+    fn stay_during_creation_keeps_creating_true() {
+        let mut app = test_app();
+        app.view = TableView::DrillIn(DATE);
+        app.add_entry_and_start_edit(DATE);
+        app.commit_edit_field(FieldNavDirection::Stay);
+        assert!(!app.dirty);
+        assert!(app.edit.as_ref().is_some_and(|e| e.creating));
+    }
+
+    #[test]
+    fn prev_during_creation_keeps_creating_true() {
+        let mut app = test_app();
+        app.view = TableView::DrillIn(DATE);
+        app.add_entry_and_start_edit(DATE);
+        app.commit_edit_field(FieldNavDirection::Next);
+        app.commit_edit_field(FieldNavDirection::Prev);
+        assert!(!app.dirty);
+        assert!(app.edit.as_ref().is_some_and(|e| e.creating));
+        assert!(matches!(app.edit.as_ref().unwrap().field, EditField::Start));
     }
 }

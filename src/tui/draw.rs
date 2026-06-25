@@ -11,9 +11,39 @@ use crate::edit::TimeSegment;
 use crate::model::{format_hm, Note};
 
 use super::{
-    App, AppMessageKind, DisplayRow, EditWidget, Panel, TableView,
+    App, AppMessageKind, DisplayRow, EditField, EditState, EditWidget, Panel, TableView,
     flatten_message_log, MESSAGES_PANEL_HEIGHT,
 };
+
+fn edit_overlay_title(edit: &EditState) -> String {
+    if edit.creating {
+        " Creating Entry ".to_string()
+    } else {
+        format!(" Edit: {} ", edit.field.label())
+    }
+}
+
+fn edit_overlay_subtitle(edit: &EditState, suffix: &str) -> String {
+    if edit.creating {
+        format!(" Creating Entry{suffix} ")
+    } else {
+        format!(" Edit: {field}{suffix} ", field = edit.field.label())
+    }
+}
+
+fn edit_summary_hints(edit: &EditState) -> String {
+    let base = edit.widget.edit_hints();
+    if !edit.creating {
+        return base.to_string();
+    }
+    let mut hints = base
+        .replace("Esc:Cancel", "Esc:Discard & cancel")
+        .replace("Esc:Back", "Esc:Discard & cancel");
+    if matches!(edit.field, EditField::Tags) && !edit.widget.in_submode() {
+        hints = hints.replace("Tab:Next", "Tab:Finish & save");
+    }
+    hints
+}
 
 fn message_kind_color(kind: AppMessageKind) -> Color {
     match kind {
@@ -302,7 +332,7 @@ fn draw_edit_overlay(f: &mut Frame, app: &App, area: Rect) {
     let overlay_area =
         Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).split(area)[1];
     let block = Block::default()
-        .title(format!(" Edit: {} ", edit.field.label()))
+        .title(edit_overlay_title(edit))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Yellow));
 
@@ -380,7 +410,7 @@ fn draw_edit_overlay(f: &mut Frame, app: &App, area: Rect) {
                 let paragraph = Paragraph::new(input.value())
                     .style(Style::default().fg(Color::White))
                     .scroll((0, scroll as u16))
-                    .block(block.title(format!(" Edit: {} (new) ", edit.field.label())));
+                    .block(block.title(edit_overlay_subtitle(edit, " (new)")));
                 f.render_widget(paragraph, overlay_area);
                 let x = input.visual_cursor().max(scroll) - scroll + 1;
                 f.set_cursor_position((overlay_area.x + x as u16, overlay_area.y + 1));
@@ -420,7 +450,11 @@ fn draw_edit_overlay(f: &mut Frame, app: &App, area: Rect) {
                 let paragraph = Paragraph::new(input.value())
                     .style(Style::default().fg(Color::White))
                     .scroll((0, scroll as u16))
-                    .block(block.title(" Edit: Tags (add) "));
+                    .block(block.title(if edit.creating {
+                        " Creating Entry (add) ".to_string()
+                    } else {
+                        " Edit: Tags (add) ".to_string()
+                    }));
                 f.render_widget(paragraph, overlay_area);
                 let x = input.visual_cursor().max(scroll) - scroll + 1;
                 f.set_cursor_position((overlay_area.x + x as u16, overlay_area.y + 1));
@@ -435,7 +469,11 @@ fn draw_edit_overlay(f: &mut Frame, app: &App, area: Rect) {
                     })
                     .collect();
                 let list = List::new(list_items)
-                    .block(block.title(" Edit: Tags "))
+                    .block(block.title(if edit.creating {
+                        " Creating Entry: Tags ".to_string()
+                    } else {
+                        " Edit: Tags ".to_string()
+                    }))
                     .highlight_style(
                         Style::default()
                             .bg(Color::DarkGray)
@@ -480,8 +518,9 @@ fn draw_notes(f: &mut Frame, app: &App, area: Rect) {
 fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
     let (total, billable, non_billable) = app.summary();
 
-    let hints = if let Some(edit) = &app.edit {
-        edit.widget.edit_hints()
+    let edit_hints = app.edit.as_ref().map(edit_summary_hints);
+    let hints = if let Some(h) = &edit_hints {
+        h.as_str()
     } else {
         match &app.view {
             TableView::Collapsed => {

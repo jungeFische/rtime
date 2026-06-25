@@ -196,7 +196,7 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                 KeyCode::Char('n') => {
                     if app.focus == Panel::Entries
                         && let TableView::DrillIn(date) = app.view {
-                            app.add_entry(date);
+                            app.add_entry_and_start_edit(date);
                         }
                 }
 

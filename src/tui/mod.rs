@@ -13,7 +13,7 @@ pub(crate) mod input;
 pub(crate) mod state;
 
 pub(crate) use state::{
-    App, AppMessageKind, DateFilter, DisplayRow,
+    App, AppMessageKind, DateFilter, DisplayRow, EditField, EditState,
     EditWidget, FieldNavDirection,
     Panel, TableView, flatten_message_log, MESSAGES_PANEL_HEIGHT, MESSAGES_VIEWPORT_LINES,
 };
