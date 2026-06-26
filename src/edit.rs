@@ -195,7 +195,7 @@ mod tests {
             project: "Alpha".into(),
             account: "ACC-1".into(),
             start: "09:00".into(),
-            end_time: "17:00".into(),
+            end_time: Some("17:00".into()),
             break_mins: 30,
             billable: true,
             description: "Work".into(),

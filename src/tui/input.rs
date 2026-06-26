@@ -18,8 +18,8 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
     loop {
         terminal.draw(|f| draw::draw(f, &mut app))?;
 
-        if event::poll(Duration::from_millis(POLL_MS))?
-            && let Event::Key(key) = event::read()? {
+        if event::poll(Duration::from_millis(POLL_MS))? {
+            if let Event::Key(key) = event::read()? {
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
@@ -242,14 +242,31 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                     app.toggle_watch();
                 }
 
+                KeyCode::Char('L') => {
+                    if app.focus == Panel::Entries {
+                        let sel = app.collapsed_table_state.selected();
+                        if let Some(DisplayRow::Entry(ri)) =
+                            sel.and_then(|s| app.display_rows.get(s))
+                        {
+                            let row = &app.filtered_rows[*ri];
+                            app.toggle_live_tracking(row.date, row.entry_index);
+                        }
+                    }
+                }
+
                 _ => {}
             }
             }
+        } else {
+            app.tick_live();
+        }
 
         if app.watch.enabled()
             && let WatchEvent::Changed = app.watch.poll(&app.path) {
                 app.try_auto_reload();
             }
+
+        app.maybe_auto_save();
     }
 }
 

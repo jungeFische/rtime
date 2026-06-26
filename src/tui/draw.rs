@@ -204,9 +204,14 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     Style::default().fg(Color::White)
                 };
+                let time_range = if app.is_live_entry(row.date, row.entry_index) {
+                    format!("  {} – live", row.start)
+                } else {
+                    format!("  {} – {}", row.start, row.end_time)
+                };
                 Row::new(vec![
                     Cell::from(""),
-                    Cell::from(format!("  {} – {}", row.start, row.end_time)),
+                    Cell::from(time_range),
                     Cell::from(format_hm(row.net_minutes)),
                     Cell::from(bill).style(bill_style),
                     Cell::from(row.project.clone()),
@@ -519,7 +524,7 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
         );
         notes_hints.as_str()
     } else {
-        "q:Quit  Tab:Focus  ↑↓:Nav  Enter/Space:Expand  e:Expand All  c:Collapse All  E:ExtEdit  n:New  x:Delete  s:Save  a/w/d:Date  W:Watch"
+        "q:Quit  Tab:Focus  ↑↓:Nav  Enter/Space:Expand  e:Expand All  c:Collapse All  E:ExtEdit  n:New  x:Delete  s:Save  a/w/d:Date  L:Live  W:Watch"
     };
 
     let mut spans = vec![
@@ -527,6 +532,9 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
     ];
     if app.watch.enabled() {
         spans.push(Span::styled("W● ", Style::default().fg(Color::Cyan)));
+    }
+    if app.live_entry.is_some() {
+        spans.push(Span::styled("L● ", Style::default().fg(Color::Yellow)));
     }
     spans.extend([
         Span::raw(" Total: "),

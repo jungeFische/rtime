@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, NaiveDate, NaiveTime, Timelike};
 use ratatui::{
@@ -161,7 +162,7 @@ impl EditField {
                 if matches!(self, Self::Start) {
                     entry.start = value.to_string();
                 } else {
-                    entry.end_time = value.to_string();
+                    entry.end_time = Some(value.to_string());
                 }
             }
             Self::Break => {
@@ -242,10 +243,11 @@ impl EditWidget {
                 unreachable!("Date widget is constructed directly in edit_state_for_field")
             }
             EditField::Start | EditField::End => {
+                let end_fallback = Local::now().format("%H:%M").to_string();
                 let raw = if matches!(field, EditField::Start) {
-                    &entry.start
+                    entry.start.as_str()
                 } else {
-                    &entry.end_time
+                    entry.end_time.as_deref().unwrap_or(&end_fallback)
                 };
                 let (time, warn) = parse_time_field(raw);
                 (
@@ -822,6 +824,8 @@ pub(crate) struct App {
     pub(crate) messages_viewport_lines: u16,
     pub(crate) validation_summary: Option<String>,
     pub(crate) watch: FileWatch,
+    pub(crate) live_entry: Option<(NaiveDate, usize)>,
+    pub(crate) last_auto_save: Instant,
 }
 
 impl App {
@@ -850,14 +854,27 @@ impl App {
                 if !self.matches_entry(entry) {
                     continue;
                 }
+                let is_live = self.live_entry == Some((*date, entry_index));
+                let (end_time, net_minutes) = if is_live {
+                    let now = Local::now().time();
+                    let end_str = format!("{:02}:{:02}", now.hour(), now.minute());
+                    let mins = entry.net_minutes_until(now).unwrap_or(0);
+                    (end_str, mins)
+                } else {
+                    let end_str = entry
+                        .end_time
+                        .clone()
+                        .unwrap_or_else(|| "live".to_string());
+                    (end_str, entry.net_minutes().unwrap_or(0))
+                };
                 self.filtered_rows.push(FlatRow {
                     date: *date,
                     entry_index,
                     project: entry.project.clone(),
                     account: entry.account.clone(),
                     start: entry.start.clone(),
-                    end_time: entry.end_time.clone(),
-                    net_minutes: entry.net_minutes().unwrap_or(0),
+                    end_time,
+                    net_minutes,
                     billable: entry.billable,
                     description: entry.description.clone(),
                 });
@@ -1216,6 +1233,15 @@ impl App {
         if entry_index >= entries.len() {
             return;
         }
+        if let Some((live_date, live_idx)) = self.live_entry {
+            if live_date == date {
+                if live_idx == entry_index {
+                    self.live_entry = None;
+                } else if live_idx > entry_index {
+                    self.live_entry = Some((date, live_idx - 1));
+                }
+            }
+        }
         entries.remove(entry_index);
         if entries.is_empty() {
             self.file.days.remove(&date);
@@ -1521,6 +1547,11 @@ impl App {
 
         match apply_result {
             Some(Ok(())) => {
+                if edit.field == EditField::End
+                    && self.live_entry == Some((edit.date, edit.entry_index))
+                {
+                    self.live_entry = None;
+                }
                 if !edit.creating {
                     self.dirty = true;
                     self.quit_pending = false;
@@ -1582,7 +1613,15 @@ impl App {
     }
 
     pub(crate) fn save(&mut self) -> io::Result<()> {
+        let live_snapshot = self.live_entry;
+        if let Some((date, idx)) = live_snapshot {
+            self.write_live_end_time(date, idx);
+        }
         save_timesheet(&self.path, &self.file)?;
+        if let Some((date, idx)) = live_snapshot {
+            self.restore_live_end_none(date, idx);
+            self.live_entry = live_snapshot;
+        }
         self.dirty = false;
         self.quit_pending = false;
         self.watch.note_write(&self.path);
@@ -1598,7 +1637,7 @@ impl App {
             project: defaults.project,
             account: defaults.account,
             start,
-            end_time,
+            end_time: Some(end_time),
             break_mins: 0,
             billable: defaults.billable,
             description: defaults.description,
@@ -1753,6 +1792,7 @@ impl App {
         self.all_descriptions = all_descriptions;
 
         self.edit = None;
+        self.live_entry = None;
         self.dirty = false;
         self.quit_pending = false;
         self.restore_reload_context(ctx);
@@ -1790,6 +1830,93 @@ impl App {
             AppMessageKind::Info,
             if enabled { "Watch on" } else { "Watch off" },
         );
+    }
+
+    pub(crate) fn is_live_entry(&self, date: NaiveDate, entry_index: usize) -> bool {
+        self.live_entry == Some((date, entry_index))
+    }
+
+    pub(crate) fn toggle_live_tracking(&mut self, date: NaiveDate, entry_index: usize) {
+        if self.live_entry == Some((date, entry_index)) {
+            self.stop_live_tracking();
+            return;
+        }
+        if self.live_entry.is_some() {
+            self.stop_live_tracking();
+        }
+        self.start_live_tracking(date, entry_index);
+    }
+
+    fn start_live_tracking(&mut self, date: NaiveDate, entry_index: usize) {
+        let Some(entries) = self.file.days.get_mut(&date) else {
+            return;
+        };
+        let Some(entry) = entries.get_mut(entry_index) else {
+            return;
+        };
+        entry.end_time = None;
+        self.live_entry = Some((date, entry_index));
+        self.dirty = true;
+        self.quit_pending = false;
+        self.last_auto_save = Instant::now();
+        self.recompute();
+        self.push_app_message(AppMessageKind::Info, "Live tracking on");
+    }
+
+    fn stop_live_tracking(&mut self) {
+        let Some((date, entry_index)) = self.live_entry.take() else {
+            return;
+        };
+        self.write_live_end_time(date, entry_index);
+        self.dirty = true;
+        self.quit_pending = false;
+        self.recompute();
+        self.push_app_message(AppMessageKind::Info, "Live tracking off");
+    }
+
+    fn write_live_end_time(&mut self, date: NaiveDate, entry_index: usize) {
+        let now_str = Local::now().format("%H:%M").to_string();
+        if let Some(entries) = self.file.days.get_mut(&date) {
+            if let Some(entry) = entries.get_mut(entry_index) {
+                entry.end_time = Some(now_str);
+            }
+        }
+    }
+
+    fn restore_live_end_none(&mut self, date: NaiveDate, entry_index: usize) {
+        if let Some(entries) = self.file.days.get_mut(&date) {
+            if let Some(entry) = entries.get_mut(entry_index) {
+                entry.end_time = None;
+            }
+        }
+    }
+
+    pub(crate) fn tick_live(&mut self) {
+        if self.edit.is_some() {
+            return;
+        }
+        if self.live_entry.is_none() {
+            return;
+        }
+        self.recompute();
+    }
+
+    pub(crate) fn maybe_auto_save(&mut self) {
+        if self.live_entry.is_none() {
+            return;
+        }
+        if self.last_auto_save.elapsed() < Duration::from_secs(60) {
+            return;
+        }
+        let Some((date, idx)) = self.live_entry else {
+            return;
+        };
+        self.write_live_end_time(date, idx);
+        if save_timesheet(&self.path, &self.file).is_ok() {
+            self.watch.note_write(&self.path);
+            self.restore_live_end_none(date, idx);
+        }
+        self.last_auto_save = Instant::now();
     }
 
     fn restore_selection(
@@ -1987,6 +2114,9 @@ mod creation_flow_tests {
             all_projects: Vec::new(),
             all_accounts: Vec::new(),
             all_descriptions: Vec::new(),
+            notes_cursor: 0,
+            notes_editing: false,
+            notes_edit_buffer: String::new(),
             dirty: false,
             edit: None,
             quit_pending: false,
@@ -1997,6 +2127,8 @@ mod creation_flow_tests {
             messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
             validation_summary: None,
             watch: FileWatch::new(&PathBuf::from("test.yaml"), false),
+            live_entry: None,
+            last_auto_save: Instant::now(),
         }
     }
 
@@ -2082,7 +2214,7 @@ mod creation_flow_tests {
                 project: "Alpha".into(),
                 account: "ACC-1".into(),
                 start: "10:00".into(),
-                end_time: "18:00".into(),
+                end_time: Some("18:00".into()),
                 break_mins: 45,
                 billable: false,
                 description: "Prior work".into(),
@@ -2111,7 +2243,7 @@ mod creation_flow_tests {
 
         let entry = &app.file.days[&DATE][0];
         assert_eq!(entry.start, expected_start);
-        assert_eq!(entry.end_time, expected_end);
+        assert_eq!(entry.end_time, Some(expected_end));
         assert_eq!(
             entry.start,
             format!(
@@ -2291,6 +2423,9 @@ mod accordion_tests {
             all_projects,
             all_accounts,
             all_descriptions,
+            notes_cursor: 0,
+            notes_editing: false,
+            notes_edit_buffer: String::new(),
             dirty: false,
             edit: None,
             quit_pending: false,
@@ -2301,6 +2436,8 @@ mod accordion_tests {
             messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
             validation_summary: None,
             watch: FileWatch::new(&PathBuf::from("test.yaml"), false),
+            live_entry: None,
+            last_auto_save: Instant::now(),
         };
         app.recompute();
         app.collapsed_table_state.select(Some(0));
@@ -2312,7 +2449,7 @@ mod accordion_tests {
             project: "P".into(),
             account: "A".into(),
             start: "09:00".into(),
-            end_time: "12:00".into(),
+            end_time: Some("12:00".into()),
             break_mins: 0,
             billable: true,
             description: "Work".into(),
@@ -2364,5 +2501,49 @@ mod accordion_tests {
 
         assert!(!app.file.days.contains_key(&DATE));
         assert!(!app.expanded_days.contains(&DATE));
+    }
+
+    #[test]
+    fn toggle_live_tracking_sets_and_clears_end_time() {
+        let mut app = test_app_with_day(DATE, vec![sample_entry()]);
+        app.toggle_live_tracking(DATE, 0);
+        assert_eq!(app.live_entry, Some((DATE, 0)));
+        assert_eq!(app.file.days[&DATE][0].end_time, None);
+        assert!(app.dirty);
+
+        app.toggle_live_tracking(DATE, 0);
+        assert!(app.live_entry.is_none());
+        assert!(app.file.days[&DATE][0].end_time.is_some());
+    }
+
+    #[test]
+    fn tick_live_skips_during_edit() {
+        let mut app = test_app_with_day(DATE, vec![sample_entry()]);
+        app.toggle_live_tracking(DATE, 0);
+        app.start_edit_by_index(DATE, 0);
+        let net_before = app.filtered_rows[0].net_minutes;
+        std::thread::sleep(Duration::from_millis(1100));
+        app.tick_live();
+        assert_eq!(app.filtered_rows[0].net_minutes, net_before);
+    }
+
+    #[test]
+    fn delete_entry_adjusts_live_index() {
+        let mut app = test_app_with_day(
+            DATE,
+            vec![sample_entry(), TimeEntry {
+                project: "Q".into(),
+                account: "A".into(),
+                start: "13:00".into(),
+                end_time: Some("17:00".into()),
+                break_mins: 0,
+                billable: true,
+                description: String::new(),
+                tags: Vec::new(),
+            }],
+        );
+        app.toggle_live_tracking(DATE, 1);
+        app.delete_entry_by_index(DATE, 0);
+        assert_eq!(app.live_entry, Some((DATE, 0)));
     }
 }

@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::io;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use ratatui::widgets::TableState;
 
@@ -58,6 +59,8 @@ impl App {
             messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
             validation_summary: None,
             watch,
+            live_entry: None,
+            last_auto_save: Instant::now(),
         };
         app.recompute();
         if !app.display_rows.is_empty() {

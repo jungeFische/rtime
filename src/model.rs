@@ -12,7 +12,8 @@ pub struct TimeEntry {
     pub account: String,
     pub start: String,
     #[serde(rename = "end")]
-    pub end_time: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<String>,
     #[serde(default, rename = "break")]
     pub break_mins: u32,
     #[serde(default = "default_true")]
@@ -52,24 +53,33 @@ impl TimeEntry {
             .map_err(|_| format!("Invalid start time '{}', use HH:MM", self.start))
     }
 
-    pub fn try_parse_end(&self) -> Result<NaiveTime, String> {
-        NaiveTime::parse_from_str(&self.end_time, "%H:%M")
-            .map_err(|_| format!("Invalid end time '{}', use HH:MM", self.end_time))
+    pub fn try_parse_end(&self) -> Result<Option<NaiveTime>, String> {
+        match &self.end_time {
+            None => Ok(None),
+            Some(end) => NaiveTime::parse_from_str(end, "%H:%M")
+                .map(Some)
+                .map_err(|_| format!("Invalid end time '{end}', use HH:MM")),
+        }
     }
 
-    pub fn net_minutes(&self) -> Result<i64, String> {
-        let start = self.try_parse_start()?;
-        let end = self.try_parse_end()?;
+    /// Net minutes when `end` is known. Returns `None` if start is invalid or arithmetic overflows.
+    pub fn net_minutes_until(&self, end: NaiveTime) -> Option<i64> {
+        let start = self.try_parse_start().ok()?;
         let duration_mins = (end - start).num_minutes();
-        duration_mins
-            .checked_sub(self.break_mins as i64)
-            .ok_or_else(|| {
-                format!(
-                    "Arithmetic overflow computing net minutes for entry '{}–{}'",
-                    self.start, self.end_time
-                )
-            })
+        duration_mins.checked_sub(self.break_mins as i64)
     }
+
+    /// Net minutes for a completed entry (`end_time` set). In-progress entries return `None`.
+    pub fn net_minutes(&self) -> Option<i64> {
+        let end = self.try_parse_end().ok()??;
+        self.net_minutes_until(end)
+    }
+}
+
+fn format_end_display(end_time: &Option<String>) -> String {
+    end_time
+        .clone()
+        .unwrap_or_else(|| "live".to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +113,7 @@ fn validate_day(date: NaiveDate, entries: &[TimeEntry]) -> Vec<EntryValidation> 
         let Ok(start) = entry.try_parse_start() else {
             continue;
         };
-        let Ok(end) = entry.try_parse_end() else {
+        let Ok(Some(end)) = entry.try_parse_end() else {
             continue;
         };
         if end <= start {
@@ -160,10 +170,10 @@ pub fn format_overlap_detail(
         date.format("%a %d.%m.%Y"),
         index,
         entry.start,
-        entry.end_time,
+        format_end_display(&entry.end_time),
         other_index,
         other.start,
-        other.end_time,
+        format_end_display(&other.end_time),
     )
 }
 
@@ -241,7 +251,7 @@ mod tests {
             project: "P".into(),
             account: "A".into(),
             start: start.into(),
-            end_time: end.into(),
+            end_time: Some(end.into()),
             break_mins: 0,
             billable: true,
             description: String::new(),
@@ -369,6 +379,57 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("24.06.2026"));
         assert!(warnings[0].contains("09:00"));
+    }
+
+    #[test]
+    fn net_minutes_none_when_end_missing() {
+        let entry = TimeEntry {
+            project: "P".into(),
+            account: "A".into(),
+            start: "09:00".into(),
+            end_time: None,
+            break_mins: 0,
+            billable: true,
+            description: String::new(),
+            tags: Vec::new(),
+        };
+        assert_eq!(entry.net_minutes(), None);
+    }
+
+    #[test]
+    fn validate_day_skips_in_progress_entry() {
+        let date = NaiveDate::from_ymd_opt(2026, 6, 24).unwrap();
+        let mut in_progress = entry("09:00", "12:00");
+        in_progress.end_time = None;
+        let entries = vec![in_progress, entry("13:00", "17:00")];
+        assert!(validate_day(date, &entries).is_empty());
+    }
+
+    #[test]
+    fn round_trip_serialization_without_end() {
+        let date = NaiveDate::from_ymd_opt(2026, 6, 24).unwrap();
+        let mut days = BTreeMap::new();
+        days.insert(
+            date,
+            vec![TimeEntry {
+                project: "P".into(),
+                account: "A".into(),
+                start: "09:00".into(),
+                end_time: None,
+                break_mins: 0,
+                billable: true,
+                description: String::new(),
+                tags: Vec::new(),
+            }],
+        );
+        let file = TimesheetFile {
+            days,
+            notes: Vec::new(),
+        };
+        let yaml = serde_saphyr::to_string(&file).unwrap();
+        assert!(!yaml.contains("end:"));
+        let round: TimesheetFile = serde_saphyr::from_str(&yaml).unwrap();
+        assert_eq!(round.days[&date][0].end_time, None);
     }
 
     #[test]

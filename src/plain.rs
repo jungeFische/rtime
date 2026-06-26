@@ -41,13 +41,7 @@ pub fn evaluate(file: &TimesheetFile) {
         let mut day_billable: i64 = 0;
 
         for entry in entries {
-            let mins = match entry.net_minutes() {
-                Ok(m) => m,
-                Err(e) => {
-                    eprintln!("warning: {e}");
-                    0
-                }
-            };
+            let mins = entry.net_minutes().unwrap_or(0);
             day_total += mins;
             if entry.billable {
                 day_billable += mins;
@@ -63,7 +57,10 @@ pub fn evaluate(file: &TimesheetFile) {
             println!(
                 "  {start} – {end}  {net:>8}  {bill} {project} ({account}){tags}",
                 start = entry.start,
-                end = entry.end_time,
+                end = entry
+                    .end_time
+                    .as_deref()
+                    .unwrap_or("live"),
                 net = format_hm(mins),
                 bill = billable_marker,
                 project = entry.project,
