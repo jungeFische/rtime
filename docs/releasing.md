@@ -20,13 +20,22 @@ flowchart LR
   upload --> gitlabRelease["release-cli: GitLab Release page"]
 ```
 
-The helper script [`scripts/release.sh`](../scripts/release.sh) automates the local steps: version bump, changelog validation, commit, and annotated tag creation.
+The helper scripts automate local release prep:
+
+- [`scripts/changelog.sh`](../scripts/changelog.sh) — draft a changelog section from git history ([git-cliff](https://git-cliff.org/))
+- [`scripts/release.sh`](../scripts/release.sh) — version bump, changelog validation, commit, and annotated tag creation
 
 ## Prerequisites
 
 - **Maintainer** role on the GitLab project (required to push tags and publish packages)
 - Write access to the `main` branch
 - Local **Rust 1.85+** with `cargo test` working
+- **git-cliff** for changelog generation (one-time install):
+
+  ```bash
+  cargo install git-cliff --locked
+  ```
+
 - GitLab CI/CD enabled with shared Linux runners (default on GitLab.com and most self-hosted instances)
 
 ## Versioning policy
@@ -45,6 +54,19 @@ rtime follows [Semantic Versioning](https://semver.org/):
 
 Releases are cut from **`main`** only, after merge requests are merged and CI is green.
 
+## Commit messages
+
+Changelog generation reads conventional commit prefixes. Use these when merging work to `main`:
+
+| Prefix | Changelog section | Example |
+|--------|-------------------|---------|
+| `feat:` / `feat(scope):` | Added | `feat(tui): accordion navigation` |
+| `fix:` / `fix(scope):` | Fixed | `fix(tui): show empty project in drill-in` |
+| `perf:` | Changed | `perf: reduce YAML reload time` |
+| `docs:`, `refactor:`, `chore:`, `ci:`, `test:` | Skipped | Internal or non-user-facing work |
+
+Messages that do not match a prefix (for example `fixed column width`) are omitted from the generated changelog. Edit the draft before committing if you want to include or reword entries.
+
 ## Step-by-step release
 
 ### 1. Prepare on main
@@ -57,15 +79,30 @@ cargo test --locked
 
 Review open merge requests and ensure `main` reflects what you intend to ship.
 
-### 2. Update the changelog
+### 2. Generate and review the changelog
 
-Edit [`CHANGELOG.md`](../CHANGELOG.md) following [Keep a Changelog](https://keepachangelog.com/):
+Generate a draft section for the target version:
 
-1. Move items from `[Unreleased]` into a new section: `## [X.Y.Z] - YYYY-MM-DD`
-2. Group changes under `Added`, `Changed`, `Fixed`, `Removed` as appropriate
-3. Leave an empty `[Unreleased]` section at the top for the next cycle
+```bash
+./scripts/changelog.sh 0.2.0
+```
 
-Commit the changelog update before running the release script, or include it in the release commit by staging it first.
+Preview without modifying [`CHANGELOG.md`](../CHANGELOG.md):
+
+```bash
+./scripts/changelog.sh 0.2.0 --dry-run
+```
+
+The script collects commits since the latest git tag (or all history if no tag exists yet), maps `feat`/`fix`/`perf` prefixes to Keep a Changelog sections via [`cliff.toml`](../cliff.toml), and inserts `## [0.2.0] - YYYY-MM-DD` below `[Unreleased]`.
+
+Review the generated entry: reword bullets, add context, or drop entries that should not ship. Then commit the changelog **before** running the release script:
+
+```bash
+git add CHANGELOG.md
+git commit -m "docs: changelog for 0.2.0"
+```
+
+`release.sh` requires a clean working tree, so the changelog cannot be part of the `release: v0.2.0` commit.
 
 ### 3. Run the release script
 
@@ -188,8 +225,11 @@ Prefer fixing on `main` and releasing `X.Y.(Z+1)`. Branch from a release tag onl
 | Cross-compile job fails | Check job log; pipeline uses `cargo-zigbuild` with `zig` |
 | Package upload fails (403) | Maintainer role required to publish packages |
 | Release job fails | Ensure `release-cli` image is reachable from your GitLab instance |
-| `release.sh`: changelog missing | Add `## [X.Y.Z] - date` to `CHANGELOG.md` before running |
-| `release.sh`: dirty tree | Commit or stash unrelated changes first |
+| `release.sh`: changelog missing | Run `./scripts/changelog.sh X.Y.Z` first, or add `## [X.Y.Z] - date` manually |
+| `release.sh`: dirty tree | Commit or stash unrelated changes first (including the changelog commit) |
+| `changelog.sh`: git-cliff not found | Install with `cargo install git-cliff --locked` |
+| `changelog.sh`: empty section | No matching conventional commits since the last tag |
+| `changelog.sh`: section exists | `CHANGELOG.md` already contains `## [X.Y.Z]` |
 | Install returns 404 | Confirm CI completed for that tag |
 
 ## Files involved
@@ -198,7 +238,9 @@ Prefer fixing on `main` and releasing `X.Y.(Z+1)`. Branch from a release tag onl
 |------|------|
 | [`Cargo.toml`](../Cargo.toml) | Version source of truth; baked into `rtime --version` and TUI title bar |
 | [`CHANGELOG.md`](../CHANGELOG.md) | Human-readable release notes |
+| [`cliff.toml`](../cliff.toml) | git-cliff configuration (commit parsers, Keep a Changelog template) |
 | [`.gitlab-ci.yml`](../.gitlab-ci.yml) | Test, build, upload, and release pipeline |
+| [`scripts/changelog.sh`](../scripts/changelog.sh) | Generate changelog section from git history |
 | [`scripts/release.sh`](../scripts/release.sh) | Local release helper (bump, validate, commit, tag) |
 | [`scripts/install.sh`](../scripts/install.sh) | Consumer install script (uses `--version` smoke test) |
 | [`src/main.rs`](../src/main.rs) | CLI version via clap |
