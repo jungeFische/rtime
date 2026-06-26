@@ -4,26 +4,17 @@ rtime is distributed as pre-built binaries through your GitLab project. Pick the
 
 ## Quick install (recommended)
 
-Install the latest release binary with the install script. Replace `your-group/rtime` with your GitLab project path.
+Install the latest release binary with the install script:
 
 ```bash
-curl -fsSL "https://gitlab.com/your-group/rtime/-/raw/main/scripts/install.sh" \
-  | RTIME_GITLAB_PROJECT=your-group/rtime bash
-```
-
-For a self-hosted GitLab instance:
-
-```bash
-curl -fsSL "https://gitlab.example.com/your-group/rtime/-/raw/main/scripts/install.sh" \
-  | RTIME_GITLAB_HOST=gitlab.example.com \
-    RTIME_GITLAB_PROJECT=your-group/rtime \
-    bash
+curl -fsSL "https://gitlab.puzzle.ch/pitcde/theos-spielwiese/rtime/-/raw/main/scripts/install.sh" \
+  | RTIME_GITLAB_PROJECT=pitcde/theos-spielwiese/rtime bash
 ```
 
 Install a specific version:
 
 ```bash
-RTIME_GITLAB_PROJECT=your-group/rtime \
+RTIME_GITLAB_PROJECT=pitcde/theos-spielwiese/rtime \
 RTIME_VERSION=v0.1.0 \
 bash scripts/install.sh
 ```
@@ -43,8 +34,8 @@ Add that line to your shell profile (`~/.bashrc`, `~/.zshrc`, etc.) if needed.
 If the project is private, create a GitLab [personal access token](https://docs.gitlab.com/ee/user/profile/personal_access_tokens.html) with `read_api` scope and pass it to the installer:
 
 ```bash
-curl -fsSL "https://gitlab.com/your-group/rtime/-/raw/main/scripts/install.sh" \
-  | RTIME_GITLAB_PROJECT=your-group/rtime \
+curl -fsSL "https://gitlab.puzzle.ch/pitcde/theos-spielwiese/rtime/-/raw/main/scripts/install.sh" \
+  | RTIME_GITLAB_PROJECT=pitcde/theos-spielwiese/rtime \
     RTIME_GITLAB_TOKEN=glpat-xxxxxxxxxxxx \
     bash
 ```
@@ -56,7 +47,7 @@ Avoid committing tokens to shell history in shared environments. Prefer exportin
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `RTIME_GITLAB_PROJECT` | yes | — | Project path (`group/rtime`) or numeric project ID |
-| `RTIME_GITLAB_HOST` | no | `gitlab.com` | GitLab hostname |
+| `RTIME_GITLAB_HOST` | no | `gitlab.puzzle.ch` | GitLab hostname |
 | `RTIME_VERSION` | no | latest release | Git tag to install (e.g. `v0.1.0`) |
 | `RTIME_INSTALL_DIR` | no | `~/.local/bin` | Destination directory |
 | `RTIME_GITLAB_TOKEN` | no | — | Token for private project access |
@@ -98,7 +89,7 @@ Example:
 ```bash
 curl --header "PRIVATE-TOKEN: $RTIME_GITLAB_TOKEN" \
   --output rtime \
-  "https://gitlab.com/api/v4/projects/your-group%2Frtime/packages/generic/rtime/v0.1.0/rtime-linux-x86_64"
+  "https://gitlab.puzzle.ch/api/v4/projects/pitcde%2Ftheos-spielwiese%2Frtime/packages/generic/rtime/v0.1.0/rtime-linux-x86_64"
 chmod +x rtime
 mv rtime ~/.local/bin/
 ```
@@ -110,13 +101,13 @@ mv rtime ~/.local/bin/
 If you already have Rust installed (1.85 or newer):
 
 ```bash
-cargo install --git https://gitlab.com/your-group/rtime.git --tag v0.1.0
+cargo install --git https://gitlab.puzzle.ch/pitcde/theos-spielwiese/rtime.git --tag v0.1.0
 ```
 
 For SSH:
 
 ```bash
-cargo install --git git@gitlab.com:your-group/rtime.git --tag v0.1.0
+cargo install --git git@gitlab.puzzle.ch:pitcde/theos-spielwiese/rtime.git --tag v0.1.0
 ```
 
 The binary is placed in `~/.cargo/bin`. Ensure that directory is on your `PATH`.
@@ -124,7 +115,7 @@ The binary is placed in `~/.cargo/bin`. Ensure that directory is on your `PATH`.
 To track the latest `main` branch (less stable):
 
 ```bash
-cargo install --git git@gitlab.com:your-group/rtime.git
+cargo install --git git@gitlab.puzzle.ch:pitcde/theos-spielwiese/rtime.git
 ```
 
 ---
@@ -134,7 +125,7 @@ cargo install --git git@gitlab.com:your-group/rtime.git
 Clone the repository and build locally:
 
 ```bash
-git clone git@gitlab.com:your-group/rtime.git
+git clone git@gitlab.puzzle.ch:pitcde/theos-spielwiese/rtime.git
 cd rtime
 cargo build --release
 ```

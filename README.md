@@ -15,16 +15,16 @@ rtime --watch examples/timesheet.yaml
 Team members can install pre-built binaries from GitLab:
 
 ```bash
-curl -fsSL "https://gitlab.com/your-group/rtime/-/raw/main/scripts/install.sh" \
-  | RTIME_GITLAB_PROJECT=your-group/rtime bash
+curl -fsSL "https://gitlab.puzzle.ch/pitcde/theos-spielwiese/rtime/-/raw/main/scripts/install.sh" \
+  | RTIME_GITLAB_PROJECT=pitcde/theos-spielwiese/rtime bash
 ```
 
-Replace `your-group/rtime` with your GitLab project path. For private projects, see [docs/installation.md](docs/installation.md).
+For private projects, see [docs/installation.md](docs/installation.md).
 
 Developers with Rust installed can also run:
 
 ```bash
-cargo install --git git@gitlab.com:your-group/rtime.git --tag v0.1.0
+cargo install --git git@gitlab.puzzle.ch:pitcde/theos-spielwiese/rtime.git --tag v0.1.0
 ```
 
 ## Documentation

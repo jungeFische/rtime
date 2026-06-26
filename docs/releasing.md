@@ -121,7 +121,7 @@ Open **CI/CD → Pipelines** in GitLab. For a tagged pipeline, all jobs must suc
 Install the new version:
 
 ```bash
-RTIME_GITLAB_PROJECT=your-group/rtime RTIME_VERSION=v0.2.0 bash scripts/install.sh
+RTIME_GITLAB_PROJECT=pitcde/theos-spielwiese/rtime RTIME_VERSION=v0.2.0 bash scripts/install.sh
 ```
 
 Confirm:

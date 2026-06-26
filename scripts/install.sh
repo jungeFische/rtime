@@ -2,15 +2,15 @@
 # Install rtime from the GitLab Generic Package Registry.
 #
 # Usage:
-#   RTIME_GITLAB_PROJECT=your-group/rtime bash scripts/install.sh
+#   bash scripts/install.sh
 #
-# One-liner (replace host/project as needed):
-#   curl -fsSL "https://gitlab.example.com/your-group/rtime/-/raw/main/scripts/install.sh" \
-#     | RTIME_GITLAB_PROJECT=your-group/rtime bash
+# One-liner:
+#   curl -fsSL "https://gitlab.puzzle.ch/pitcde/theos-spielwiese/rtime/-/raw/main/scripts/install.sh" \
+#     | bash
 set -euo pipefail
 
-RTIME_GITLAB_HOST="${RTIME_GITLAB_HOST:-gitlab.com}"
-RTIME_GITLAB_PROJECT="${RTIME_GITLAB_PROJECT:-}"
+RTIME_GITLAB_HOST="${RTIME_GITLAB_HOST:-gitlab.puzzle.ch}"
+RTIME_GITLAB_PROJECT="${RTIME_GITLAB_PROJECT:-pitcde/theos-spielwiese/rtime}"
 RTIME_VERSION="${RTIME_VERSION:-}"
 RTIME_INSTALL_DIR="${RTIME_INSTALL_DIR:-${HOME}/.local/bin}"
 RTIME_GITLAB_TOKEN="${RTIME_GITLAB_TOKEN:-}"
@@ -19,19 +19,17 @@ usage() {
   cat <<'EOF'
 Install rtime from a GitLab project's Generic Package Registry.
 
-Required environment variables:
-  RTIME_GITLAB_PROJECT   GitLab project path (e.g. "your-group/rtime")
-                         or numeric project ID.
-
 Optional environment variables:
-  RTIME_GITLAB_HOST      GitLab hostname (default: gitlab.com)
+  RTIME_GITLAB_PROJECT   GitLab project path (default: pitcde/theos-spielwiese/rtime)
+                         or numeric project ID.
+  RTIME_GITLAB_HOST      GitLab hostname (default: gitlab.puzzle.ch)
   RTIME_VERSION          Release tag to install (default: latest release)
   RTIME_INSTALL_DIR      Install directory (default: ~/.local/bin)
   RTIME_GITLAB_TOKEN     Personal/group access token for private projects
 
 Examples:
-  RTIME_GITLAB_PROJECT=your-group/rtime bash scripts/install.sh
-  RTIME_GITLAB_PROJECT=your-group/rtime RTIME_VERSION=v0.1.0 bash scripts/install.sh
+  bash scripts/install.sh
+  RTIME_VERSION=v0.1.0 bash scripts/install.sh
 EOF
 }
 
@@ -129,11 +127,6 @@ main() {
     usage
     exit 0
   fi
-
-  [[ -n "${RTIME_GITLAB_PROJECT}" ]] || {
-    usage
-    die "RTIME_GITLAB_PROJECT is required"
-  }
 
   need_cmd curl
   need_cmd uname

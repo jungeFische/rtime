@@ -10,8 +10,8 @@ Quick options:
 
 ```bash
 # Pre-built binary (recommended for team members)
-curl -fsSL "https://gitlab.com/your-group/rtime/-/raw/main/scripts/install.sh" \
-  | RTIME_GITLAB_PROJECT=your-group/rtime bash
+curl -fsSL "https://gitlab.puzzle.ch/pitcde/theos-spielwiese/rtime/-/raw/main/scripts/install.sh" \
+  | RTIME_GITLAB_PROJECT=pitcde/theos-spielwiese/rtime bash
 
 # From source (developers)
 cargo build --release
