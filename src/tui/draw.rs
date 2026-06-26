@@ -159,6 +159,7 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
         Cell::from("Date"),
         Cell::from("Entries"),
         Cell::from("Total"),
+        Cell::from("Break"),
         Cell::from("Billable"),
         Cell::from("Non-bill."),
         Cell::from("Projects"),
@@ -184,6 +185,7 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
                     Cell::from(s.date.format("%a %d.%m").to_string()),
                     Cell::from(format!("{}", s.entry_count)),
                     Cell::from(format_hm(s.total_minutes)),
+                    Cell::from(format_hm(s.break_minutes)),
                     Cell::from(format_hm(s.billable_minutes))
                         .style(Style::default().fg(Color::Green)),
                     Cell::from(format_hm(non_bill)).style(Style::default().fg(Color::Red)),
@@ -213,6 +215,7 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
                     Cell::from(""),
                     Cell::from(time_range),
                     Cell::from(format_hm(row.net_minutes)),
+                    Cell::from(format_hm(row.break_mins as i64)),
                     Cell::from(bill).style(bill_style),
                     Cell::from(row.project.clone()),
                     Cell::from(row.account.clone()),
@@ -226,6 +229,7 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
     let widths = [
         Constraint::Length(1),
         Constraint::Length(16),
+        Constraint::Length(9),
         Constraint::Length(9),
         Constraint::Length(9),
         Constraint::Length(9),

@@ -52,6 +52,7 @@ pub(crate) struct FlatRow {
     pub(crate) start: String,
     pub(crate) end_time: String,
     pub(crate) net_minutes: i64,
+    pub(crate) break_mins: u32,
     pub(crate) billable: bool,
     pub(crate) description: String,
 }
@@ -60,6 +61,7 @@ pub(crate) struct DaySummary {
     pub(crate) date: NaiveDate,
     pub(crate) entry_count: usize,
     pub(crate) total_minutes: i64,
+    pub(crate) break_minutes: i64,
     pub(crate) billable_minutes: i64,
     pub(crate) projects: String,
 }
@@ -875,6 +877,7 @@ impl App {
                     start: entry.start.clone(),
                     end_time,
                     net_minutes,
+                    break_mins: entry.break_mins,
                     billable: entry.billable,
                     description: entry.description.clone(),
                 });
@@ -1076,23 +1079,25 @@ impl App {
     }
 
     fn rebuild_day_summaries(&mut self) {
-        let mut by_date: BTreeMap<NaiveDate, (usize, i64, i64, BTreeSet<String>)> =
+        let mut by_date: BTreeMap<NaiveDate, (usize, i64, i64, i64, BTreeSet<String>)> =
             BTreeMap::new();
         for row in &self.filtered_rows {
             let e = by_date.entry(row.date).or_default();
             e.0 += 1;
             e.1 += row.net_minutes;
+            e.2 += row.break_mins as i64;
             if row.billable {
-                e.2 += row.net_minutes;
+                e.3 += row.net_minutes;
             }
-            e.3.insert(row.project.clone());
+            e.4.insert(row.project.clone());
         }
         self.day_summaries = by_date
             .into_iter()
-            .map(|(date, (count, total, bill, projs))| DaySummary {
+            .map(|(date, (count, total, break_mins, bill, projs))| DaySummary {
                 date,
                 entry_count: count,
                 total_minutes: total,
+                break_minutes: break_mins,
                 billable_minutes: bill,
                 projects: projs.into_iter().collect::<Vec<_>>().join(", "),
             })
