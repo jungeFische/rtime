@@ -29,6 +29,19 @@ test:
     - if: $CI_COMMIT_BRANCH
     - if: $CI_COMMIT_TAG
 
+test:tag-version:
+  stage: test
+  script:
+    - |
+      CARGO_VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
+      TAG_VERSION="${CI_COMMIT_TAG#v}"
+      test "$CARGO_VERSION" = "$TAG_VERSION" || {
+        echo "Tag $CI_COMMIT_TAG does not match Cargo.toml version $CARGO_VERSION"
+        exit 1
+      }
+  rules:
+    - if: $CI_COMMIT_TAG
+
 .upload_package: &upload_package
   - |
     curl --fail --show-error --silent \

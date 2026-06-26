@@ -145,48 +145,7 @@ The binary is at `target/release/rtime`. Copy or symlink it to a directory on yo
 
 ## Creating a release (maintainers)
 
-Releases are created automatically when you push a git tag. CI runs tests, builds binaries for all supported platforms, uploads them to the Generic Package Registry, and creates a GitLab Release page.
-
-### First-time setup
-
-1. Push this repository to GitLab.
-2. Ensure GitLab CI/CD is enabled for the project.
-3. Confirm shared Linux runners are available (default on GitLab.com and most self-hosted instances).
-
-### Publish a new version
-
-1. Update the version in `Cargo.toml` if needed.
-2. Commit the change.
-3. Create and push a tag:
-
-```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-4. Watch the pipeline on the **CI/CD → Pipelines** page.
-5. When it completes, binaries appear under **Deploy → Package Registry** and on the **Releases** page.
-
-### CI pipeline overview
-
-| Stage | When | What it does |
-|-------|------|--------------|
-| `test` | branches, MRs, tags | `cargo test --locked` |
-| `build` | tags only | cross-compiles binaries and uploads to Package Registry |
-| `release` | tags only | creates a GitLab Release with download links |
-
-Tagged builds produce these assets:
-
-- `rtime-linux-x86_64`
-- `rtime-linux-aarch64`
-- `rtime-darwin-aarch64`
-- `rtime-darwin-x86_64`
-
-### Troubleshooting CI
-
-- **Cross-compile jobs fail:** the pipeline uses `cargo-zigbuild` with the `zig` compiler. Check the job log for the specific target error.
-- **Package upload fails:** verify the tag pipeline has permission to publish packages (default for project members with maintainer role).
-- **Release job fails:** ensure the `release-cli` image is reachable from your GitLab instance.
+See the [release guide](releasing.md) for versioning policy, the `scripts/release.sh` helper, CI pipeline details, and troubleshooting.
 
 ---
 

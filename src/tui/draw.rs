@@ -15,6 +15,8 @@ use super::{
     flatten_message_log, MESSAGES_PANEL_HEIGHT,
 };
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 fn edit_overlay_title(edit: &EditState) -> String {
     if edit.creating {
         " Creating Entry ".to_string()
@@ -55,12 +57,29 @@ fn message_kind_color(kind: AppMessageKind) -> Color {
 
 pub(crate) fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    let outer = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
-    let main = Layout::horizontal([Constraint::Length(22), Constraint::Min(1)]).split(outer[0]);
+    let outer = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .split(area);
+    let main = Layout::horizontal([Constraint::Length(22), Constraint::Min(1)]).split(outer[1]);
 
+    draw_title_bar(f, outer[0]);
     draw_filters(f, app, main[0]);
     draw_right(f, app, main[1]);
-    draw_summary(f, app, outer[1]);
+    draw_summary(f, app, outer[2]);
+}
+
+fn draw_title_bar(f: &mut Frame, area: Rect) {
+    let text = Line::from(vec![
+        Span::styled(" rtime ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(VERSION, Style::default().fg(Color::DarkGray)),
+    ]);
+    f.render_widget(
+        Paragraph::new(text).style(Style::default().bg(Color::Black)),
+        area,
+    );
 }
 
 fn draw_filters(f: &mut Frame, app: &App, area: Rect) {
