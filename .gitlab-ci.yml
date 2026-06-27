@@ -6,6 +6,7 @@ stages:
 variables:
   CARGO_TERM_COLOR: always
   CARGO_HOME: ${CI_PROJECT_DIR}/.cargo
+  CROSS_IMAGE: ghcr.io/rust-cross/cargo-zigbuild:0.23
 
 default:
   image: rust:1.88-bookworm
@@ -67,11 +68,20 @@ build:linux-x86_64:
     - cp target/release/rtime "${ASSET_NAME}"
     - *upload_package
 
-build:linux-aarch64:
-  extends: .build
+.cross_before:
   before_script:
-    - apt-get update -qq && apt-get install -y -qq zig
-    - cargo install cargo-zigbuild --locked
+    - export PATH="${CARGO_HOME}/bin:${PATH}"
+    - zig version
+    - cargo-zigbuild --version
+
+.cross_build:
+  extends: .build
+  image: ${CROSS_IMAGE}
+
+build:linux-aarch64:
+  extends: .cross_build
+  before_script:
+    - !reference [.cross_before, before_script]
     - rustup target add aarch64-unknown-linux-gnu
   variables:
     ASSET_NAME: rtime-linux-aarch64
@@ -81,10 +91,9 @@ build:linux-aarch64:
     - *upload_package
 
 build:darwin-aarch64:
-  extends: .build
+  extends: .cross_build
   before_script:
-    - apt-get update -qq && apt-get install -y -qq zig
-    - cargo install cargo-zigbuild --locked
+    - !reference [.cross_before, before_script]
     - rustup target add aarch64-apple-darwin
   variables:
     ASSET_NAME: rtime-darwin-aarch64
@@ -94,10 +103,9 @@ build:darwin-aarch64:
     - *upload_package
 
 build:darwin-x86_64:
-  extends: .build
+  extends: .cross_build
   before_script:
-    - apt-get update -qq && apt-get install -y -qq zig
-    - cargo install cargo-zigbuild --locked
+    - !reference [.cross_before, before_script]
     - rustup target add x86_64-apple-darwin
   variables:
     ASSET_NAME: rtime-darwin-x86_64
