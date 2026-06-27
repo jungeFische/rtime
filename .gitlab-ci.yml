@@ -6,7 +6,6 @@ stages:
 variables:
   CARGO_TERM_COLOR: always
   CARGO_HOME: ${CI_PROJECT_DIR}/.cargo
-  RUSTUP_HOME: ${CI_PROJECT_DIR}/.rustup
 
 default:
   image: rust:1.85-bookworm
