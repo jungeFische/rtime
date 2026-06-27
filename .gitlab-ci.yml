@@ -8,7 +8,7 @@ variables:
   CARGO_HOME: ${CI_PROJECT_DIR}/.cargo
 
 default:
-  image: rust:1.85-bookworm
+  image: rust:1.88-bookworm
 
 .cache:
   cache:
