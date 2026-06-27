@@ -14,7 +14,7 @@ use clap::Parser;
 use model::TimesheetFile;
 
 #[derive(Parser)]
-#[command(name = "rtime", about = "Evaluate YAML-based time tracking files")]
+#[command(name = "rtime", version, about = "Evaluate YAML-based time tracking files")]
 struct Cli {
     /// Path to the timesheet YAML file
     file: PathBuf,

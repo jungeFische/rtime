@@ -10,8 +10,8 @@ Quick options:
 
 ```bash
 # Pre-built binary (recommended for team members)
-curl -fsSL "https://gitlab.com/your-group/rtime/-/raw/main/scripts/install.sh" \
-  | RTIME_GITLAB_PROJECT=your-group/rtime bash
+curl -fsSL "https://gitlab.puzzle.ch/pitcde/theos-spielwiese/rtime/-/raw/main/scripts/install.sh" \
+  | RTIME_GITLAB_PROJECT=pitcde/theos-spielwiese/rtime bash
 
 # From source (developers)
 cargo build --release
@@ -171,6 +171,7 @@ rtime examples/timesheet.yaml
 Launches a full-screen terminal interface built around a single **accordion table** — day summary rows that expand inline to show individual entries.
 
 ```
+ rtime 0.1.0
 ┌──────────────────┬──────────────────────────────────────────┐
 │ Filters          │ Days                                     │
 │                  │    Date       Entries  Total  Bill  ...  │
@@ -204,6 +205,7 @@ Multiple days can be expanded at once. `▼` marks expanded days, `▶` marks co
 
 | Panel          | Description                                                         |
 |----------------|---------------------------------------------------------------------|
+| **Title**      | Top bar showing app name and version (`rtime 0.1.0`)                |
 | **Filters**    | Left sidebar with date range, tags, projects, and billable filters  |
 | **Days/Entries** | Accordion table — day summaries with inline expandable entry rows |
 | **Notes**      | Read-only list of notes/todos (shown below entries if present)      |
