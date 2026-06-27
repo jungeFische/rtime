@@ -105,6 +105,11 @@ mod tests {
         path
     }
 
+    /// Linux CI filesystems may use 1s mtime resolution.
+    fn wait_for_mtime_tick() {
+        thread::sleep(Duration::from_secs(1));
+    }
+
     #[test]
     fn disabled_watcher_never_reports_changed() {
         let path = temp_yaml("rtime_watch_disabled.yaml");
@@ -135,6 +140,7 @@ mod tests {
     fn debounce_emits_single_changed_after_stable_mtime() {
         let path = temp_yaml("rtime_watch_debounce.yaml");
         fs::write(&path, "notes: []\n").unwrap();
+        wait_for_mtime_tick();
 
         let mut watch = FileWatch::new(&path, true);
         fs::write(&path, "notes: [\"v1\"]\n").unwrap();
@@ -154,6 +160,7 @@ mod tests {
     fn detects_external_change_after_debounce() {
         let path = temp_yaml("rtime_watch_external.yaml");
         fs::write(&path, "notes: []\n").unwrap();
+        wait_for_mtime_tick();
 
         let mut watch = FileWatch::new(&path, true);
         fs::write(&path, "notes: [\"external\"]\n").unwrap();
@@ -169,6 +176,7 @@ mod tests {
     fn changed_is_not_acknowledged_until_note_write() {
         let path = temp_yaml("rtime_watch_ack.yaml");
         fs::write(&path, "notes: []\n").unwrap();
+        wait_for_mtime_tick();
 
         let mut watch = FileWatch::new(&path, true);
         fs::write(&path, "notes: [\"pending\"]\n").unwrap();
