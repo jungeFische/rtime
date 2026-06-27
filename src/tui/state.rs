@@ -14,8 +14,7 @@ use tui_input::Input;
 
 use crate::edit::{
     self, apply_pending_tag_add, build_list_items, clamp_break_minutes, collect_entry_metadata,
-    default_entry_times_at, last_entry_defaults, ordered_selected_tags, parse_time_field,
-    TimeSegment,
+    default_new_entry, ordered_selected_tags, parse_time_field, TimeSegment,
 };
 use crate::editor;
 use crate::model::{
@@ -1142,7 +1141,7 @@ impl App {
         self.clamp_selections();
     }
 
-    fn select_collapsed_entry(&mut self, date: NaiveDate, entry_index: usize) {
+    pub(crate) fn select_collapsed_entry(&mut self, date: NaiveDate, entry_index: usize) {
         self.expanded_days.insert(date);
         self.rebuild_display_rows();
         for (sel, display_row) in self.display_rows.iter().enumerate() {
@@ -1635,19 +1634,9 @@ impl App {
     }
 
     pub(crate) fn add_entry_and_start_edit(&mut self, date: NaiveDate) {
-        let defaults = last_entry_defaults(&self.file);
-        let (start, end_time) = default_entry_times_at(Local::now().time());
+        let entry = default_new_entry(&self.file, Local::now().time());
         let entries = self.file.days.entry(date).or_default();
-        entries.push(TimeEntry {
-            project: defaults.project,
-            account: defaults.account,
-            start,
-            end_time: Some(end_time),
-            break_mins: 0,
-            billable: defaults.billable,
-            description: defaults.description,
-            tags: defaults.tags,
-        });
+        entries.push(entry);
         self.refresh_metadata();
         self.recompute();
 

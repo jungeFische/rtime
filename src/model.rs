@@ -229,6 +229,10 @@ pub fn validation_status_summary(issues: &[EntryValidation]) -> String {
     }
 }
 
+pub fn has_time_entries(file: &TimesheetFile) -> bool {
+    file.days.values().any(|entries| !entries.is_empty())
+}
+
 pub fn format_hm(total_minutes: i64) -> String {
     let h = total_minutes / 60;
     let m = total_minutes % 60;
@@ -443,5 +447,39 @@ mod tests {
             serde_saphyr::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(file.days.len(), round.days.len());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn has_time_entries_false_when_days_empty() {
+        let file = TimesheetFile {
+            notes: vec![],
+            days: BTreeMap::new(),
+        };
+        assert!(!has_time_entries(&file));
+    }
+
+    #[test]
+    fn has_time_entries_false_when_day_lists_empty() {
+        let mut days = BTreeMap::new();
+        days.insert(NaiveDate::from_ymd_opt(2026, 6, 24).unwrap(), vec![]);
+        let file = TimesheetFile {
+            notes: vec![],
+            days,
+        };
+        assert!(!has_time_entries(&file));
+    }
+
+    #[test]
+    fn has_time_entries_true_when_any_entry_exists() {
+        let mut days = BTreeMap::new();
+        days.insert(
+            NaiveDate::from_ymd_opt(2026, 6, 24).unwrap(),
+            vec![entry("09:00", "17:00")],
+        );
+        let file = TimesheetFile {
+            notes: vec![],
+            days,
+        };
+        assert!(has_time_entries(&file));
     }
 }

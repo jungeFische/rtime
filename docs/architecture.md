@@ -77,6 +77,10 @@ Serde tries variants top-to-bottom, so `Text` is listed first (plain strings are
 
 Shared helper that converts a minute count to `"Xh YYmin"` format. Used by both `plain.rs` and the TUI draw layer.
 
+### `has_time_entries(file) -> bool`
+
+Returns `true` when any day in `file.days` has at least one entry. Empty day keys (`2026-06-24: []`) count as having no entries.
+
 ---
 
 ## `edit.rs` -- Edit Helpers
@@ -86,6 +90,9 @@ Shared utilities used by the TUI edit/creation overlay. Kept separate from `tui/
 | Export | Purpose |
 |--------|---------|
 | `last_entry_defaults(file)` | Returns `EntryDefaults` (project, account, billable, tags) from the chronologically last entry, or empty defaults with `billable: true` |
+| `default_new_entry(file, now)` | Builds a `TimeEntry` with creation-flow defaults (field values from `last_entry_defaults`, times from `default_entry_times_at`) |
+| `default_entry_times_at(now)` | Start/end strings: `now` rounded to nearest 15 minutes, end + 8 hours |
+| `seed_today_if_empty(file, today, now)` | Inserts one `default_new_entry` for `today` when `has_time_entries(file)` is false; returns whether seeding occurred |
 | `collect_entry_metadata(file)` | Scans all entries for unique tags, projects, accounts, descriptions |
 | `build_list_items(known, current)` | Builds sorted picker list with blank + custom value |
 | `parse_time_field(raw)` | Parses `HH:MM` with fallback warning |
@@ -100,8 +107,9 @@ Uses `clap` derive to parse a single positional `file` argument and an optional 
 1. Parse CLI args
 2. Read YAML file to string
 3. Deserialize into `TimesheetFile`
-4. If `--plain`: call `plain::evaluate(&file)`
-5. Otherwise: call `tui::run(file, path, watch)` (takes ownership since TUI holds mutable state; path is passed for editor/reload support; `watch` enables file watcher at startup)
+4. Call `edit::seed_today_if_empty(&mut file, today, now)` — when the file has no time entries, inserts one default entry for today (same helpers as the `n` creation flow)
+5. If `--plain`: call `plain::evaluate(&file)` (in-memory seed visible for that run only)
+6. Otherwise: call `tui::run(file, path, watch, seeded)` (takes ownership since TUI holds mutable state; path is passed for editor/reload support; `watch` enables file watcher at startup; `seeded` marks the session dirty and selects today's entry)
 
 ---
 
@@ -119,10 +127,10 @@ The TUI is split across four modules following the standard ratatui pattern: **A
 
 ```rust
 // tui/mod.rs
-pub fn run(file: TimesheetFile, path: PathBuf, watch: bool) -> io::Result<()>
+pub fn run(file: TimesheetFile, path: PathBuf, watch: bool, seeded: bool) -> io::Result<()>
 ```
 
-Takes ownership of `TimesheetFile` and the file path. The path is stored in `App` so the TUI can re-read the file after editing. The `watch` flag initializes `FileWatch` enabled at startup. Initializes the terminal via `ratatui::init()`, runs the event loop in `input::run_loop`, then restores the terminal via `ratatui::restore()` (even on error, since it's called unconditionally after the loop returns).
+Takes ownership of `TimesheetFile` and the file path. The path is stored in `App` so the TUI can re-read the file after editing. The `watch` flag initializes `FileWatch` enabled at startup. When `seeded` is true (startup inserted today's default entry), `App::new` sets `dirty = true`, expands today, and selects the new row. Initializes the terminal via `ratatui::init()`, runs the event loop in `input::run_loop`, then restores the terminal via `ratatui::restore()` (even on error, since it's called unconditionally after the loop returns).
 
 ### App State
 
@@ -167,7 +175,7 @@ struct App {
 }
 ```
 
-`App::new(file, path, watch_enabled)` scans all entries to discover tags and projects, enables all filters, stores the file path for later reloading, initializes `FileWatch`, and calls `recompute()` to populate the initial data. All days start collapsed in the accordion table.
+`App::new(file, path, watch_enabled, seeded)` scans all entries to discover tags and projects, enables all filters, stores the file path for later reloading, initializes `FileWatch`, and calls `recompute()` to populate the initial data. All days start collapsed unless `seeded` is true (today expanded and selected, `dirty` set). 
 
 ### Accordion Entries Table
 
@@ -469,9 +477,11 @@ struct EditState {
 
 Pressing `n` calls `App::add_entry_and_start_edit(date)`:
 
-1. Seeds a draft `TimeEntry` via `edit::last_entry_defaults()` — project, account, billable, and tags from the chronologically last entry in the file (or empty defaults with `billable: true` on a blank sheet). Start/end always default to `09:00`–`17:00`.
+1. Inserts a draft `TimeEntry` via `edit::default_new_entry()` — project, account, billable, and tags from the chronologically last entry in the file (or empty defaults with `billable: true` on a blank sheet). Start/end from `default_entry_times_at(now)` (rounded current time + 8 hours).
 2. Inserts the draft into `file.days` without setting `dirty`.
 3. Opens `EditState { creating: true, field: Date, … }`.
+
+**Startup seeding:** when `seed_today_if_empty` runs in `main.rs`, it uses the same `default_new_entry` helper but does not open the edit overlay. The TUI receives `seeded = true`, sets `dirty` immediately, and selects today's row.
 
 Field order during creation: **Date → Start → … → Tags**. `EditField::prev_in_creation_flow()` makes `Shift+Tab` from Start go back to Date instead of wrapping to Tags.
 

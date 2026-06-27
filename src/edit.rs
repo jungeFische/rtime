@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
-use chrono::{Duration, NaiveTime, Timelike};
+use chrono::{Duration, NaiveDate, NaiveTime, Timelike};
 
-use crate::model::TimesheetFile;
+use crate::model::{TimeEntry, TimesheetFile, has_time_entries};
 
 /// Seed values carried into a freshly-created TimeEntry.
 #[derive(Debug, Default)]
@@ -57,6 +57,36 @@ pub fn default_entry_times_at(now: NaiveTime) -> (String, String) {
     let start = round_to_nearest_quarter_hour(now);
     let end = start + Duration::minutes(DEFAULT_ENTRY_DURATION_MINS);
     (format_hh_mm(start), format_hh_mm(end))
+}
+
+/// Builds a new `TimeEntry` with the same defaults as the TUI creation flow (`n`).
+pub fn default_new_entry(file: &TimesheetFile, now: NaiveTime) -> TimeEntry {
+    let defaults = last_entry_defaults(file);
+    let (start, end_time) = default_entry_times_at(now);
+    TimeEntry {
+        project: defaults.project,
+        account: defaults.account,
+        start,
+        end_time: Some(end_time),
+        break_mins: 0,
+        billable: defaults.billable,
+        description: defaults.description,
+        tags: defaults.tags,
+    }
+}
+
+/// When `file` has no time entries, inserts one default entry for `today`.
+pub fn seed_today_if_empty(
+    file: &mut TimesheetFile,
+    today: NaiveDate,
+    now: NaiveTime,
+) -> bool {
+    if has_time_entries(file) {
+        return false;
+    }
+    let entry = default_new_entry(file, now);
+    file.days.entry(today).or_default().push(entry);
+    true
 }
 
 pub fn clamp_break_minutes(minutes: u32) -> u32 {
@@ -393,5 +423,50 @@ mod tests {
         assert!(!d.billable);
         assert_eq!(d.description, "Work");
         assert_eq!(d.tags, vec!["x", "y"]);
+    }
+
+    #[test]
+    fn default_new_entry_uses_empty_sheet_fallback() {
+        let file = TimesheetFile {
+            notes: vec![],
+            days: BTreeMap::new(),
+        };
+        let now = NaiveTime::from_hms_opt(10, 8, 0).unwrap();
+        let entry = default_new_entry(&file, now);
+        assert!(entry.project.is_empty());
+        assert!(entry.account.is_empty());
+        assert!(entry.billable);
+        assert!(entry.tags.is_empty());
+        assert_eq!(entry.start, "10:15");
+        assert_eq!(entry.end_time, Some("18:15".into()));
+    }
+
+    #[test]
+    fn seed_today_if_empty_inserts_entry_on_today() {
+        let mut file = TimesheetFile {
+            notes: vec![],
+            days: BTreeMap::new(),
+        };
+        let today = NaiveDate::from_ymd_opt(2026, 6, 28).unwrap();
+        let now = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
+        assert!(seed_today_if_empty(&mut file, today, now));
+        assert_eq!(file.days[&today].len(), 1);
+        assert_eq!(file.days[&today][0].start, "09:00");
+    }
+
+    #[test]
+    fn seed_today_if_empty_noop_when_entries_exist() {
+        let mut days = BTreeMap::new();
+        days.insert(
+            NaiveDate::from_ymd_opt(2026, 6, 27).unwrap(),
+            vec![sample_entry()],
+        );
+        let mut file = TimesheetFile {
+            notes: vec![],
+            days,
+        };
+        let today = NaiveDate::from_ymd_opt(2026, 6, 28).unwrap();
+        assert!(!seed_today_if_empty(&mut file, today, NaiveTime::from_hms_opt(9, 0, 0).unwrap()));
+        assert!(!file.days.contains_key(&today));
     }
 }

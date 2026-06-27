@@ -9,8 +9,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process;
 
+use chrono::Local;
 use clap::Parser;
 
+use edit::seed_today_if_empty;
 use model::TimesheetFile;
 
 #[derive(Parser)]
@@ -36,19 +38,18 @@ fn main() {
         process::exit(1);
     });
 
-    let file: TimesheetFile = serde_saphyr::from_str(&contents).unwrap_or_else(|e| {
+    let mut file: TimesheetFile = serde_saphyr::from_str(&contents).unwrap_or_else(|e| {
         eprintln!("Error parsing YAML file: {}", e);
         process::exit(1);
     });
 
-    if file.days.is_empty() && file.notes.is_empty() {
-        println!("No entries found.");
-        return;
-    }
+    let today = Local::now().date_naive();
+    let now = Local::now().time();
+    let seeded = seed_today_if_empty(&mut file, today, now);
 
     if cli.plain {
         plain::evaluate(&file);
-    } else if let Err(e) = tui::run(file, cli.file, cli.watch) {
+    } else if let Err(e) = tui::run(file, cli.file, cli.watch, seeded) {
         eprintln!("TUI error: {}", e);
         process::exit(1);
     }

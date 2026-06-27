@@ -34,6 +34,15 @@ rtime --plain examples/timesheet.yaml
 rtime --help
 ```
 
+### Empty timesheets
+
+If the file has **no time entries** — an empty `{}`, notes only, or day keys with empty lists — rtime automatically seeds **today** with one default entry when it starts. The defaults match the `n` creation flow:
+
+- Project and account blank on a fresh sheet; `billable: true`
+- Start/end from the current time rounded to the nearest 15 minutes, plus an 8-hour span
+
+The seed is **in memory only**. In the TUI the dirty indicator (`*`) appears until you save with `s`. With `--plain`, the seeded entry is included in that run's output; nothing is written to disk.
+
 ---
 
 ## YAML File Format
@@ -277,7 +286,7 @@ The flow walks through nine fields in order: **Date → Start → End → Break 
 | Field | Default |
 |-------|---------|
 | Date | Today, or the selected day if a day row is highlighted |
-| Start / End | `09:00` – `17:00` |
+| Start / End | Current time rounded to the nearest 15 minutes, plus 8 hours |
 | Break | `0` |
 | Project, account, billable, tags | Copied from the chronologically last entry in the file |
 | Description | Empty |

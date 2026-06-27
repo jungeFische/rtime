@@ -3,6 +3,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use chrono::Local;
 use ratatui::widgets::TableState;
 
 use crate::edit::collect_entry_metadata;
@@ -20,7 +21,12 @@ pub(crate) use state::{
 };
 
 impl App {
-    pub(crate) fn new(file: TimesheetFile, path: PathBuf, watch_enabled: bool) -> Self {
+    pub(crate) fn new(
+        file: TimesheetFile,
+        path: PathBuf,
+        watch_enabled: bool,
+        seeded: bool,
+    ) -> Self {
         let (all_tags, all_projects, all_accounts, all_descriptions) =
             collect_entry_metadata(&file);
         let watch = FileWatch::new(&path, watch_enabled);
@@ -49,7 +55,7 @@ impl App {
             notes_cursor: 0,
             notes_editing: false,
             notes_edit_buffer: String::new(),
-            dirty: false,
+            dirty: seeded,
             edit: None,
             quit_pending: false,
             message_log: Vec::new(),
@@ -63,7 +69,10 @@ impl App {
             last_auto_save: Instant::now(),
         };
         app.recompute();
-        if !app.display_rows.is_empty() {
+        if seeded {
+            let today = Local::now().date_naive();
+            app.select_collapsed_entry(today, 0);
+        } else if !app.display_rows.is_empty() {
             app.collapsed_table_state.select(Some(0));
         }
         app
@@ -74,9 +83,32 @@ impl App {
 // Entry point & event loop
 // ---------------------------------------------------------------------------
 
-pub fn run(file: TimesheetFile, path: PathBuf, watch: bool) -> io::Result<()> {
+pub fn run(file: TimesheetFile, path: PathBuf, watch: bool, seeded: bool) -> io::Result<()> {
     let mut terminal = ratatui::init();
-    let result = input::run_loop(&mut terminal, App::new(file, path, watch));
+    let result = input::run_loop(&mut terminal, App::new(file, path, watch, seeded));
     ratatui::restore();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::TimesheetFile;
+
+    use super::*;
+
+    #[test]
+    fn app_new_with_seeded_sets_dirty_and_shows_today() {
+        let today = Local::now().date_naive();
+        let mut file = TimesheetFile {
+            notes: vec![],
+            days: Default::default(),
+        };
+        let now = Local::now().time();
+        crate::edit::seed_today_if_empty(&mut file, today, now);
+
+        let app = App::new(file, PathBuf::from("test.yaml"), false, true);
+        assert!(app.dirty);
+        assert!(app.expanded_days.contains(&today));
+        assert!(!app.display_rows.is_empty());
+    }
 }
