@@ -18,19 +18,21 @@ use super::{
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn edit_overlay_title(edit: &EditState) -> String {
-    if edit.creating {
-        " Creating Entry ".to_string()
+    let prefix = if edit.creating {
+        "Creating Entry"
     } else {
-        format!(" Edit: {} ", edit.field.label())
-    }
+        "Edit"
+    };
+    format!(" {prefix}: {} ", edit.field.label())
 }
 
 fn edit_overlay_subtitle(edit: &EditState, suffix: &str) -> String {
-    if edit.creating {
-        format!(" Creating Entry{suffix} ")
+    let prefix = if edit.creating {
+        "Creating Entry"
     } else {
-        format!(" Edit: {field}{suffix} ", field = edit.field.label())
-    }
+        "Edit"
+    };
+    format!(" {prefix}: {field}{suffix} ", field = edit.field.label())
 }
 
 fn edit_summary_hints(edit: &EditState) -> String {
@@ -411,11 +413,7 @@ fn draw_edit_overlay(f: &mut Frame, app: &App, area: Rect) {
                 let paragraph = Paragraph::new(input.value())
                     .style(Style::default().fg(Color::White))
                     .scroll((0, scroll as u16))
-                    .block(block.title(if edit.creating {
-                        " Creating Entry (add) ".to_string()
-                    } else {
-                        " Edit: Tags (add) ".to_string()
-                    }));
+                    .block(block.title(edit_overlay_subtitle(edit, " (add)")));
                 f.render_widget(paragraph, overlay_area);
                 let x = input.visual_cursor().max(scroll) - scroll + 1;
                 f.set_cursor_position((overlay_area.x + x as u16, overlay_area.y + 1));
@@ -430,11 +428,7 @@ fn draw_edit_overlay(f: &mut Frame, app: &App, area: Rect) {
                     })
                     .collect();
                 let list = List::new(list_items)
-                    .block(block.title(if edit.creating {
-                        " Creating Entry: Tags ".to_string()
-                    } else {
-                        " Edit: Tags ".to_string()
-                    }))
+                    .block(block.title(edit_overlay_title(edit)))
                     .highlight_style(
                         Style::default()
                             .bg(Color::DarkGray)
