@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-06-29
+
+### ⚙️ Miscellaneous
+- Seed empty timesheets with today's default entry on startup.
+- Align Days table columns for day summaries and entry rows.
+- Show the active field in create-entry overlay titles.
+- Split the summary bar into two lines so hints are not clipped.
+
 ## [0.1.0] - 2026-06-27
 
 ### Added
