@@ -87,10 +87,13 @@ fi
 sed -i.bak "s/^version = \".*\"/version = \"${VERSION}\"/" Cargo.toml
 rm -f Cargo.toml.bak
 
+echo "Updating Cargo.lock..."
+cargo check --offline
+
 echo "Running tests..."
 cargo test --locked
 
-git add Cargo.toml CHANGELOG.md
+git add Cargo.toml Cargo.lock CHANGELOG.md
 git commit -m "release: ${TAG}"
 
 git tag -a "$TAG" -m "rtime ${TAG}"
