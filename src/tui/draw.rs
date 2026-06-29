@@ -176,12 +176,12 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
     let header = Row::new(vec![
         Cell::from(""),
         Cell::from("Date"),
-        Cell::from("Entries"),
-        Cell::from("Total"),
+        Cell::from("Duration"),
         Cell::from("Break"),
-        Cell::from("Billable"),
-        Cell::from("Non-bill."),
-        Cell::from("Projects"),
+        Cell::from("Bill."),
+        Cell::from("Project"),
+        Cell::from("Account"),
+        Cell::from("Description"),
     ])
     .style(
         Style::default()
@@ -198,17 +198,21 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
                 let s = &app.day_summaries[*si];
                 let expanded = app.expanded_days.contains(&s.date);
                 let marker = if expanded { "▼" } else { "▶" };
-                let non_bill = s.total_minutes - s.billable_minutes;
+                let date_label = format!(
+                    "{}  ({})",
+                    s.date.format("%a %d.%m"),
+                    s.entry_count
+                );
                 Row::new(vec![
                     Cell::from(marker),
-                    Cell::from(s.date.format("%a %d.%m").to_string()),
-                    Cell::from(format!("{}", s.entry_count)),
+                    Cell::from(date_label),
                     Cell::from(format_hm(s.total_minutes)),
                     Cell::from(format_hm(s.break_minutes)),
                     Cell::from(format_hm(s.billable_minutes))
                         .style(Style::default().fg(Color::Green)),
-                    Cell::from(format_hm(non_bill)).style(Style::default().fg(Color::Red)),
                     Cell::from(s.projects.clone()),
+                    Cell::from(""),
+                    Cell::from(""),
                 ])
                 .style(Style::default().add_modifier(Modifier::BOLD))
             }
@@ -247,12 +251,12 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
 
     let widths = [
         Constraint::Length(1),
-        Constraint::Length(16),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Length(9),
+        Constraint::Length(18),
+        Constraint::Length(10),
+        Constraint::Length(10),
+        Constraint::Length(10),
+        Constraint::Length(14),
+        Constraint::Length(10),
         Constraint::Min(10),
     ];
 
