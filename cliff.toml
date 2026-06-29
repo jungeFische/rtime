@@ -28,7 +28,7 @@ trim = true
 
 [git]
 conventional_commits = true
-filter_unconventional = true
+filter_unconventional = false
 commit_parsers = [
   { message = "^release:", skip = true },
   { message = "^chore", skip = true },
@@ -41,6 +41,7 @@ commit_parsers = [
   { message = "^feat", group = "Added" },
   { message = "^fix", group = "Fixed" },
   { body = ".*BREAKING[ -]CHANGE", group = "Changed" },
+  { message = ".*", group = "⚙️ Miscellaneous" },
 ]
 filter_commits = false
 tag_pattern = "v[0-9].*"
