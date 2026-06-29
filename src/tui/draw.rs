@@ -62,7 +62,7 @@ pub(crate) fn draw(f: &mut Frame, app: &mut App) {
     let outer = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(1),
+        Constraint::Length(2),
     ])
     .split(area);
     let main = Layout::horizontal([Constraint::Length(22), Constraint::Min(1)]).split(outer[1]);
@@ -548,16 +548,16 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
         "q:Quit  Tab:Focus  ↑↓:Nav  Enter/Space:Expand  e:Expand All  c:Collapse All  E:ExtEdit  n:New  x:Delete  s:Save  a/w/d:Date  L:Live  W:Watch"
     };
 
-    let mut spans = vec![
+    let mut status_spans = vec![
         Span::raw(if app.dirty { " *" } else { "  " }),
     ];
     if app.watch.enabled() {
-        spans.push(Span::styled("W● ", Style::default().fg(Color::Cyan)));
+        status_spans.push(Span::styled("W● ", Style::default().fg(Color::Cyan)));
     }
     if app.live_entry.is_some() {
-        spans.push(Span::styled("L● ", Style::default().fg(Color::Yellow)));
+        status_spans.push(Span::styled("L● ", Style::default().fg(Color::Yellow)));
     }
-    spans.extend([
+    status_spans.extend([
         Span::raw(" Total: "),
         Span::styled(
             format_hm(total),
@@ -574,20 +574,22 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
             format!("{} entries", app.filtered_rows.len()),
             Style::default().fg(Color::Gray),
         ),
-        Span::raw("  │  "),
-        Span::styled(hints, Style::default().fg(Color::Gray)),
     ]);
 
     if let Some(summary) = &app.validation_summary {
-        spans.push(Span::raw("  │  "));
-        spans.push(Span::styled(
+        status_spans.push(Span::raw("  │  "));
+        status_spans.push(Span::styled(
             format!("⚠ {summary}"),
             Style::default().fg(Color::Yellow),
         ));
     }
 
-    let text = Line::from(spans);
-    let bar = Paragraph::new(text).style(Style::default().bg(Color::Black));
+    let line1 = Line::from(status_spans);
+    let line2 = Line::from(vec![
+        Span::raw("  "),
+        Span::styled(hints, Style::default().fg(Color::Gray)),
+    ]);
+    let bar = Paragraph::new(vec![line1, line2]).style(Style::default().bg(Color::Black));
     f.render_widget(bar, area);
 }
 
