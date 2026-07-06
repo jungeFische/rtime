@@ -41,6 +41,15 @@ Developers with Rust installed can also run:
 cargo install --git git@gitlab.puzzle.ch:pitcde/theos-spielwiese/rtime.git --tag v0.1.0
 ```
 
+## Reporting issues
+
+Use the issue templates when opening a GitLab issue:
+
+- [Report a bug](https://gitlab.puzzle.ch/pitcde/theos-spielwiese/rtime/-/issues/new?issue%5Bdescription_template%5D=Bug_Report)
+- [Request a feature](https://gitlab.puzzle.ch/pitcde/theos-spielwiese/rtime/-/issues/new?issue%5Bdescription_template%5D=Feature_Request)
+
+Agile planning templates (Epic, User Story, Task) are available in the **Choose a template** dropdown when creating an issue.
+
 ## Documentation
 
 - [Installation guide](docs/installation.md) — team install
