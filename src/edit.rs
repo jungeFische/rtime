@@ -34,8 +34,8 @@ pub fn last_entry_defaults(file: &TimesheetFile) -> EntryDefaults {
         })
 }
 
-/// Default span between start and end for a new entry (formerly 09:00–17:00).
-pub const DEFAULT_ENTRY_DURATION_MINS: i64 = 8 * 60;
+/// Default span between start and end for a new entry.
+pub const DEFAULT_ENTRY_DURATION_MINS: i64 = 15;
 
 /// Upper bound for break minutes (one full day).
 pub const MAX_BREAK_MINUTES: u32 = 24 * 60;
@@ -390,7 +390,7 @@ mod tests {
         let now = NaiveTime::from_hms_opt(10, 8, 0).unwrap();
         let (start, end) = default_entry_times_at(now);
         assert_eq!(start, "10:15");
-        assert_eq!(end, "18:15");
+        assert_eq!(end, "10:30");
     }
 
     #[test]
@@ -464,7 +464,7 @@ mod tests {
         assert!(entry.billable);
         assert!(entry.tags.is_empty());
         assert_eq!(entry.start, "10:15");
-        assert_eq!(entry.end_time, Some("18:15".into()));
+        assert_eq!(entry.end_time, Some("10:30".into()));
     }
 
     #[test]

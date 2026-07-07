@@ -39,7 +39,7 @@ rtime --help
 If the file has **no time entries** — an empty `{}`, notes only, or day keys with empty lists — rtime automatically seeds **today** with one default entry when it starts. The defaults match the `n` creation flow:
 
 - Project and account blank on a fresh sheet; `billable: true`
-- Start/end from the current time rounded to the nearest 15 minutes, plus an 8-hour span
+- Start/end from the current time rounded to the nearest 15 minutes, plus 15 minutes
 
 The seed is written to disk automatically when the TUI starts (write-through save). With `--plain`, the seeded entry is included in that run's output only.
 
@@ -279,7 +279,7 @@ Press `n` to create a new entry or `Enter` on an entry row to edit. Both open th
 **New entry (`n`):**
 
 - Clones project, account, billable, description, and tags from the selected entry, or the last entry of that day, or the last entry in the file.
-- Start time is set to now (rounded to 15 minutes); end defaults to start + 8 hours.
+- Start time is set to now (rounded to 15 minutes); end defaults to start + 15 minutes.
 - Form opens with focus on **Project** so you can type the new project immediately.
 - Open fields with `Enter`; save with `Ctrl+S`.
 
