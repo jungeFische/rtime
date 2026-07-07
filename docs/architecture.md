@@ -29,9 +29,10 @@ main.rs
           ├── edit.rs   (EditWidget helpers, last_entry_defaults, collect_entry_metadata)
           ├── editor.rs (spawn_editor, entry_line_in_file)
           ├── model.rs  (TimesheetFile, TimeEntry, Note, format_hm)
-          ├── state.rs  (App, EditState, filters, recompute)
+          ├── edit/     (EditSession, FieldWidget, form render)
+          ├── state.rs  (App, filters, recompute)
           ├── input.rs  (run_loop, handle_edit_key)
-          ├── draw.rs   (draw, draw_edit_overlay)
+          ├── draw.rs   (draw, draw_edit_form)
           └── watcher.rs (FileWatch, WatchEvent)
 ```
 
@@ -109,7 +110,7 @@ Uses `clap` derive to parse a single positional `file` argument and an optional 
 3. Deserialize into `TimesheetFile`
 4. Call `edit::seed_today_if_empty(&mut file, today, now)` — when the file has no time entries, inserts one default entry for today (same helpers as the `n` creation flow)
 5. If `--plain`: call `plain::evaluate(&file)` (in-memory seed visible for that run only)
-6. Otherwise: call `tui::run(file, path, watch, seeded)` (takes ownership since TUI holds mutable state; path is passed for editor/reload support; `watch` enables file watcher at startup; `seeded` marks the session dirty and selects today's entry)
+6. Otherwise: call `tui::run(file, path, watch, seeded)` (takes ownership since TUI holds mutable state; path is passed for editor/reload support; `watch` enables file watcher at startup; `seeded` persists today's default entry and selects it)
 
 ---
 
@@ -130,7 +131,7 @@ The TUI is split across four modules following the standard ratatui pattern: **A
 pub fn run(file: TimesheetFile, path: PathBuf, watch: bool, seeded: bool) -> io::Result<()>
 ```
 
-Takes ownership of `TimesheetFile` and the file path. The path is stored in `App` so the TUI can re-read the file after editing. The `watch` flag initializes `FileWatch` enabled at startup. When `seeded` is true (startup inserted today's default entry), `App::new` sets `dirty = true`, expands today, and selects the new row. Initializes the terminal via `ratatui::init()`, runs the event loop in `input::run_loop`, then restores the terminal via `ratatui::restore()` (even on error, since it's called unconditionally after the loop returns).
+Takes ownership of `TimesheetFile` and the file path. The path is stored in `App` so the TUI can re-read the file after editing. The `watch` flag initializes `FileWatch` enabled at startup. When `seeded` is true (startup inserted today's default entry), `App::new` expands today, selects the new row, and calls `persist()`. Initializes the terminal via `ratatui::init()`, runs the event loop in `input::run_loop`, then restores the terminal via `ratatui::restore()` (even on error, since it's called unconditionally after the loop returns).
 
 ### App State
 
@@ -164,9 +165,9 @@ struct App {
     all_descriptions: Vec<String>,
 
     // Editing
-    dirty: bool,
-    edit: Option<EditState>,
-    quit_pending: bool,
+    edit: Option<EditSession>,
+    undo_slot: Option<(NaiveDate, usize, TimeEntry)>,
+    persist_failed: bool,
     message_log: Vec<AppMessage>,          // session log for messages panel
     message_scroll_offset: usize,          // scroll position in messages panel
     message_scroll_pending: bool,          // reset scroll to top on next draw
@@ -363,7 +364,7 @@ There is no async runtime and no background threads. When watch mode is off, the
 
 `FileWatch` tracks the file's modification time and debounces rapid writes (~300ms) before emitting `WatchEvent::Changed`. `note_write()` is called after `save()` and successful `reload()` to suppress self-triggered reloads.
 
-`App::try_auto_reload()` guards against reload while inline editing or when `dirty` is set (shows a messages-panel warning instead).
+`App::try_auto_reload()` skips reload while `app.edit.is_some()`.
 
 ### Focus System
 
@@ -418,88 +419,19 @@ The `E` key binding uses `src/editor.rs` to resolve and launch the external edit
 4. Restores expanded days and selection where still valid
 5. Calls `recompute()` to rebuild derived rows and summaries
 
-### Inline Field Editing
+### Entry form editing
 
-The accordion table supports in-place editing of individual `TimeEntry` fields without leaving the TUI. Pressing `n` opens the same overlay machinery in **creation mode** (see below).
+Press `n` or `Enter` on an entry row to open `EditSession` — a full-form panel below the days table (`src/tui/edit/`). All nine fields are visible; `↑`/`↓`/Tab moves focus.
 
-**Data flow (edit existing entry):**
+- **Create (`n`):** clones defaults from selected/last entry, inserts draft into `file.days`, opens form on Project.
+- **Edit (`Enter`):** snapshots entry into `draft`; file unchanged until `Ctrl+S` or Enter on Tags.
+- **Save:** `EditSession::save()` applies draft, `App::persist()` writes YAML (write-through).
+- **Discard:** `Esc` removes creation draft or drops edit snapshot; double-Esc when modified.
+- **Quick actions:** `p` switch project (end live + new live entry), `u` undo delete.
 
-```
-Enter on expanded entry row
-        │
-        v
-start_edit_by_index() — builds EditWidget for first field
-        │
-        v
-Edit overlay drawn at bottom of entries panel (height varies by widget)
-        │
-        v
-User edits → Enter/Tab commits → EditField::apply() / apply_tags() → TimeEntry updated in memory
-        │
-        v
-dirty = true, recompute()
-        │
-        v
-s key → save_timesheet() → serde_saphyr::to_string() → fs::write()
-```
+`App::edit: Option<EditSession>` blocks file-watcher reload during editing. `persist()` skips write when an unacknowledged external disk change is pending.
 
-**Key types:**
-
-```rust
-enum EditField {
-    Date,  // creation flow only
-    Start, End, Break, Billable, Project, Account, Description, Tags,
-}
-
-enum EditWidget {
-    DateInput { input: Input },  // creation flow only (tui-input)
-    Time { time: NaiveTime, segment: TimeSegment, digit_buf: String },
-    BreakMinutes { minutes: u32, digit_buf: String },
-    BillableToggle { billable: bool },
-    ListSelect { items, cursor, custom: Option<Input>, list_state },  // project, account, description
-    TagSelect { items, selected, tag_order, cursor, add_input: Option<Input>, list_state },
-}
-
-struct EditState {
-    date: NaiveDate,
-    entry_index: usize,   // index into file.days[date]
-    field: EditField,
-    widget: EditWidget,
-    creating: bool,       // true = draft entry, not yet dirty
-}
-```
-
-`EditWidget::for_field()` (in `state.rs`) picks the widget from the field type and current entry. List pickers use `App.all_projects`, `App.all_accounts`, `App.all_descriptions`, and tag checkboxes use `App.all_tags` (all derived from file data via `edit::collect_entry_metadata()`). Tags commit via `EditField::apply_tags()` without comma-splitting.
-
-`FlatRow` carries `entry_index` so accordion entry rows map back to the correct `TimeEntry` in `file.days`, even when filters hide other entries.
-
-### Entry Creation Flow
-
-Pressing `n` calls `App::add_entry_and_start_edit(date)`:
-
-1. Inserts a draft `TimeEntry` via `edit::default_new_entry()` — project, account, billable, and tags from the chronologically last entry in the file (or empty defaults with `billable: true` on a blank sheet). Start/end from `default_entry_times_at(now)` (rounded current time + 8 hours).
-2. Inserts the draft into `file.days` without setting `dirty`.
-3. Opens `EditState { creating: true, field: Date, … }`.
-
-**Startup seeding:** when `seed_today_if_empty` runs in `main.rs`, it uses the same `default_new_entry` helper but does not open the edit overlay. The TUI receives `seeded = true`, sets `dirty` immediately, and selects today's row.
-
-Field order during creation: **Date → Start → … → Tags**. `EditField::prev_in_creation_flow()` makes `Shift+Tab` from Start go back to Date instead of wrapping to Tags.
-
-**Date field** (`EditField::Date`): handled as a special branch in `commit_edit_field()` because the date lives in the `BTreeMap` key, not in `TimeEntry`. On confirm:
-- Parses `YYYY-MM-DD`; invalid input stays in edit mode with an error message.
-- If the date changed, `move_draft_entry()` relocates the draft (creates the target day via `Entry::or_default()` if needed).
-- Calls `select_collapsed_entry(new_date, entry_index)` to expand the day and select the draft row, then advances to the Start field.
-- Warns if the new date is hidden by the active date filter.
-
-**Finalisation:** `Tab` from Tags with `creating: true` sets `dirty = true` and closes edit mode. `Esc` during creation calls `cancel_edit()`, which removes the draft entry and deletes the day key if it became empty.
-
-Save, external editor, and auto-reload are blocked while `app.edit.is_some()` (including during creation).
-
-See [full-creation-flow.md](full-creation-flow.md) for the original design rationale.
-
-**Persistence:** `model::save_timesheet()` serializes `TimesheetFile` via `serde_saphyr::to_string()`. All model types derive both `Serialize` and `Deserialize`.
-
-**Dirty tracking:** `App::dirty` is set on any in-memory edit. The summary bar shows `*` when dirty. Quitting with `q` while dirty sets `quit_pending` and requires a second `q` to discard.
+See [usage.md](usage.md) for keybindings.
 
 ---
 

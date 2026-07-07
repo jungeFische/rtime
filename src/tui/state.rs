@@ -3,19 +3,13 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, Local, NaiveDate, NaiveTime, Timelike};
+use chrono::{Datelike, Local, NaiveDate, Timelike};
 use ratatui::{
     DefaultTerminal,
-    crossterm::event::{self, Event, KeyCode, KeyModifiers},
-    widgets::{ListState, TableState},
+    widgets::TableState,
 };
-use tui_input::backend::crossterm::EventHandler;
-use tui_input::Input;
 
-use crate::edit::{
-    self, apply_pending_tag_add, build_list_items, clamp_break_minutes, collect_entry_metadata,
-    default_new_entry, ordered_selected_tags, parse_time_field, TimeSegment,
-};
+use crate::edit::{clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date};
 use crate::editor;
 use crate::model::{
     collect_overlap_warnings, EntryValidation, TimeEntry, TimesheetFile,
@@ -54,6 +48,7 @@ pub(crate) struct FlatRow {
     pub(crate) break_mins: u32,
     pub(crate) billable: bool,
     pub(crate) description: String,
+    pub(crate) tags: Vec<String>,
 }
 
 pub(crate) struct DaySummary {
@@ -86,587 +81,7 @@ pub(crate) enum FilterKind {
     BillableNo,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EditField {
-    Date,
-    Start,
-    End,
-    Break,
-    Billable,
-    Project,
-    Account,
-    Description,
-    Tags,
-}
-
-impl EditField {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Date => "Date",
-            Self::Start => "Start",
-            Self::End => "End",
-            Self::Break => "Break (min)",
-            Self::Billable => "Billable",
-            Self::Project => "Project",
-            Self::Account => "Account",
-            Self::Description => "Description",
-            Self::Tags => "Tags",
-        }
-    }
-
-    fn next(self) -> Self {
-        match self {
-            Self::Date => Self::Start,
-            Self::Start => Self::End,
-            Self::End => Self::Break,
-            Self::Break => Self::Billable,
-            Self::Billable => Self::Project,
-            Self::Project => Self::Account,
-            Self::Account => Self::Description,
-            Self::Description => Self::Tags,
-            Self::Tags => Self::Start,
-        }
-    }
-
-    fn prev(self) -> Self {
-        match self {
-            Self::Date => Self::Date,
-            Self::Start => Self::Tags,
-            Self::End => Self::Start,
-            Self::Break => Self::End,
-            Self::Billable => Self::Break,
-            Self::Project => Self::Billable,
-            Self::Account => Self::Project,
-            Self::Description => Self::Account,
-            Self::Tags => Self::Description,
-        }
-    }
-
-    /// Backward navigation within the creation flow: `Start` goes back to `Date`
-    /// instead of wrapping to `Tags`.
-    fn prev_in_creation_flow(self) -> Self {
-        match self {
-            Self::Start => Self::Date,
-            other => other.prev(),
-        }
-    }
-
-    fn apply(self, entry: &mut TimeEntry, value: &str) -> Result<(), String> {
-        let value = value.trim();
-        match self {
-            Self::Date => {
-                return Err("date changes are handled separately".to_string());
-            }
-            Self::Start | Self::End => {
-                chrono::NaiveTime::parse_from_str(value, "%H:%M")
-                    .map_err(|_| format!("Invalid time '{value}', use HH:MM"))?;
-                if matches!(self, Self::Start) {
-                    entry.start = value.to_string();
-                } else {
-                    entry.end_time = Some(value.to_string());
-                }
-            }
-            Self::Break => {
-                entry.break_mins = clamp_break_minutes(
-                    value
-                        .parse()
-                        .map_err(|_| format!("Invalid break minutes '{value}'"))?,
-                );
-            }
-            Self::Billable => match value.to_ascii_lowercase().as_str() {
-                "true" | "yes" | "1" => entry.billable = true,
-                "false" | "no" | "0" => entry.billable = false,
-                _ => return Err(format!("Invalid billable value '{value}'")),
-            },
-            Self::Project => entry.project = value.to_string(),
-            Self::Account => entry.account = value.to_string(),
-            Self::Description => entry.description = value.to_string(),
-            Self::Tags => {
-                return Err("tags must be edited with the tag picker".to_string());
-            }
-        }
-        Ok(())
-    }
-
-    fn apply_tags(entry: &mut TimeEntry, tags: Vec<String>) {
-        entry.tags = tags;
-    }
-}
-
-pub(crate) enum EditWidget {
-    DateInput {
-        input: Input,
-    },
-    Time {
-        time: NaiveTime,
-        segment: TimeSegment,
-        digit_buf: String,
-    },
-    BreakMinutes {
-        minutes: u32,
-        digit_buf: String,
-    },
-    BillableToggle {
-        billable: bool,
-    },
-    ListSelect {
-        items: Vec<String>,
-        cursor: usize,
-        custom: Option<Input>,
-        list_state: ListState,
-    },
-    TagSelect {
-        items: Vec<String>,
-        selected: BTreeSet<String>,
-        tag_order: Vec<String>,
-        cursor: usize,
-        add_input: Option<Input>,
-        list_state: ListState,
-    },
-}
-
-enum CommitPayload {
-    Text(String),
-    Tags(Vec<String>),
-}
-
-impl EditWidget {
-    fn for_field(
-        field: EditField,
-        entry: &TimeEntry,
-        all_projects: &[String],
-        all_tags: &[String],
-        all_accounts: &[String],
-        all_descriptions: &[String],
-    ) -> (Self, Option<String>) {
-        match field {
-            EditField::Date => {
-                unreachable!("Date widget is constructed directly in edit_state_for_field")
-            }
-            EditField::Start | EditField::End => {
-                let end_fallback = Local::now().format("%H:%M").to_string();
-                let raw = if matches!(field, EditField::Start) {
-                    entry.start.as_str()
-                } else {
-                    entry.end_time.as_deref().unwrap_or(&end_fallback)
-                };
-                let (time, warn) = parse_time_field(raw);
-                (
-                    Self::Time {
-                        time,
-                        segment: TimeSegment::Hour,
-                        digit_buf: String::new(),
-                    },
-                    warn,
-                )
-            }
-            EditField::Break => (
-                Self::BreakMinutes {
-                    minutes: entry.break_mins,
-                    digit_buf: String::new(),
-                },
-                None,
-            ),
-            EditField::Billable => (
-                Self::BillableToggle {
-                    billable: entry.billable,
-                },
-                None,
-            ),
-            EditField::Project => (Self::list_select(all_projects, &entry.project), None),
-            EditField::Account => (Self::list_select(all_accounts, &entry.account), None),
-            EditField::Description => {
-                (Self::list_select(all_descriptions, &entry.description), None)
-            }
-            EditField::Tags => {
-                let mut items: Vec<String> = all_tags.to_vec();
-                for tag in &entry.tags {
-                    if !items.iter().any(|t| t == tag) {
-                        items.push(tag.clone());
-                    }
-                }
-                let selected: BTreeSet<String> = entry.tags.iter().cloned().collect();
-                (
-                    Self::TagSelect {
-                        items,
-                        selected,
-                        tag_order: entry.tags.clone(),
-                        cursor: 0,
-                        add_input: None,
-                        list_state: ListState::default().with_selected(Some(0)),
-                    },
-                    None,
-                )
-            }
-        }
-    }
-
-    fn list_select(known: &[String], current: &str) -> Self {
-        let (items, cursor) = build_list_items(known, current);
-        let mut list_state = ListState::default();
-        list_state.select(Some(cursor));
-        Self::ListSelect {
-            items,
-            cursor,
-            custom: None,
-            list_state,
-        }
-    }
-
-    pub(crate) fn overlay_height(&self) -> u16 {
-        match self {
-            Self::DateInput { .. } | Self::Time { .. } | Self::BreakMinutes { .. } | Self::BillableToggle { .. } => 3,
-            Self::ListSelect { items, custom, .. } => {
-                if custom.is_some() {
-                    3
-                } else {
-                    (items.len() as u16 + 2).clamp(3, 8)
-                }
-            }
-            Self::TagSelect { items, add_input, .. } => {
-                if add_input.is_some() {
-                    3
-                } else {
-                    (items.len() as u16 + 2).clamp(3, 8)
-                }
-            }
-        }
-    }
-
-    fn commit_payload(&self) -> CommitPayload {
-        match self {
-            Self::DateInput { input } => CommitPayload::Text(input.value().to_string()),
-            Self::Time { time, .. } => CommitPayload::Text(time.format("%H:%M").to_string()),
-            Self::BreakMinutes { minutes, .. } => CommitPayload::Text(minutes.to_string()),
-            Self::BillableToggle { billable } => {
-                CommitPayload::Text(billable.to_string())
-            }
-            Self::ListSelect {
-                items, cursor, custom, ..
-            } => {
-                if let Some(input) = custom {
-                    CommitPayload::Text(input.value().to_string())
-                } else if items.is_empty() {
-                    CommitPayload::Text(String::new())
-                } else {
-                    CommitPayload::Text(items[*cursor].clone())
-                }
-            }
-            Self::TagSelect {
-                items,
-                selected,
-                tag_order,
-                ..
-            } => CommitPayload::Tags(ordered_selected_tags(tag_order, items, selected)),
-        }
-    }
-
-    pub(crate) fn edit_hints(&self) -> &'static str {
-        match self {
-            Self::DateInput { .. } => {
-                "Type YYYY-MM-DD  Tab:Confirm  Esc:Discard & cancel"
-            }
-            Self::Time { .. } => {
-                "←→:Segment  ↑↓:Adjust  0-9:Type  Esc:Cancel  Enter:Save  Tab:Next"
-            }
-            Self::BreakMinutes { .. } => {
-                "↑↓:Adjust  0-9:Type  Esc:Cancel  Enter:Save  Tab:Next"
-            }
-            Self::BillableToggle { .. } => {
-                "Space/Arrows:Toggle  Esc:Cancel  Enter:Save  Tab:Next"
-            }
-            Self::ListSelect { custom, .. } => {
-                if custom.is_some() {
-                    "Esc:Back  Enter:Save  Tab:Next"
-                } else {
-                    "↑↓:Select  a:New  Enter:Save  Tab:Next  Esc:Cancel"
-                }
-            }
-            Self::TagSelect { add_input, .. } => {
-                if add_input.is_some() {
-                    "Esc:Back  Enter/Tab:Add tag"
-                } else {
-                    "↑↓:Nav  Space:Toggle  a:Add  Enter:Save  Tab:Next  Esc:Cancel"
-                }
-            }
-        }
-    }
-
-    pub(crate) fn in_submode(&self) -> bool {
-        matches!(
-            self,
-            Self::ListSelect {
-                custom: Some(_),
-                ..
-            } | Self::TagSelect {
-                add_input: Some(_),
-                ..
-            }
-        )
-    }
-
-    pub(crate) fn cancel_submode(&mut self) {
-        match self {
-            Self::ListSelect { custom, .. } => *custom = None,
-            Self::TagSelect { add_input, .. } => *add_input = None,
-            _ => {}
-        }
-    }
-
-    pub(crate) fn flush_submode_input(&mut self) {
-        let Self::TagSelect {
-            items,
-            selected,
-            tag_order,
-            cursor,
-            add_input,
-            list_state,
-            ..
-        } = self
-        else {
-            return;
-        };
-        let Some(input) = add_input.take() else {
-            return;
-        };
-        if let Some(idx) = apply_pending_tag_add(items, selected, tag_order, input.value()) {
-            *cursor = idx;
-            list_state.select(Some(idx));
-        }
-    }
-
-    pub(crate) fn handle_key(&mut self, key: &event::KeyEvent, event: &Event) {
-        match self {
-            Self::DateInput { input } => {
-                input.handle_event(event);
-            }
-            Self::Time {
-                time,
-                segment,
-                digit_buf,
-            } => handle_time_key(key, time, segment, digit_buf),
-            Self::BreakMinutes { minutes, digit_buf } => {
-                handle_break_key(key, minutes, digit_buf)
-            }
-            Self::BillableToggle { billable } => handle_billable_key(key, billable),
-            Self::ListSelect {
-                items,
-                cursor,
-                custom,
-                list_state,
-            } => handle_list_select_key(key, event, items, cursor, custom, list_state),
-            Self::TagSelect {
-                items,
-                selected,
-                tag_order,
-                cursor,
-                add_input,
-                list_state,
-                ..
-            } => handle_tag_key(
-                key,
-                event,
-                items,
-                TagSelection {
-                    selected,
-                    tag_order,
-                },
-                cursor,
-                add_input,
-                list_state,
-            ),
-        }
-    }
-}
-
-fn handle_time_key(
-    key: &event::KeyEvent,
-    time: &mut NaiveTime,
-    segment: &mut TimeSegment,
-    digit_buf: &mut String,
-) {
-    match key.code {
-        KeyCode::Left => {
-            *segment = TimeSegment::Hour;
-            digit_buf.clear();
-        }
-        KeyCode::Right => {
-            *segment = TimeSegment::Minute;
-            digit_buf.clear();
-        }
-        KeyCode::Up | KeyCode::Down => {
-            let delta = if key.code == KeyCode::Up { 1 } else { -1 };
-            *time = edit::adjust_time(*time, *segment, delta, key.modifiers.contains(KeyModifiers::SHIFT));
-            digit_buf.clear();
-        }
-        KeyCode::Char(c) if c.is_ascii_digit() => {
-            digit_buf.push(c);
-            if digit_buf.len() > 2 {
-                digit_buf.remove(0);
-            }
-            if let Ok(mut val) = digit_buf.parse::<u32>() {
-                match segment {
-                    TimeSegment::Hour => {
-                        val = val.min(23);
-                        if let Some(t) = time.with_hour(val) {
-                            *time = t;
-                        }
-                    }
-                    TimeSegment::Minute => {
-                        val = val.min(59);
-                        if let Some(t) = time.with_minute(val) {
-                            *time = t;
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn handle_break_key(
-    key: &event::KeyEvent,
-    minutes: &mut u32,
-    digit_buf: &mut String,
-) {
-    match key.code {
-        KeyCode::Up | KeyCode::Down => {
-            let step = if key.modifiers.contains(KeyModifiers::SHIFT) {
-                1
-            } else {
-                5
-            };
-            if key.code == KeyCode::Up {
-                *minutes = clamp_break_minutes(minutes.saturating_add(step));
-            } else {
-                *minutes = minutes.saturating_sub(step);
-            }
-            digit_buf.clear();
-        }
-        KeyCode::Char(c) if c.is_ascii_digit() => {
-            digit_buf.push(c);
-            if digit_buf.len() > 3 {
-                digit_buf.remove(0);
-            }
-            if let Ok(val) = digit_buf.parse::<u32>() {
-                *minutes = clamp_break_minutes(val);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn handle_billable_key(key: &event::KeyEvent, billable: &mut bool) {
-    match key.code {
-        KeyCode::Char(' ') | KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => {
-            *billable = !*billable;
-        }
-        _ => {}
-    }
-}
-
-fn handle_list_select_key(
-    key: &event::KeyEvent,
-    event: &Event,
-    items: &mut [String],
-    cursor: &mut usize,
-    custom: &mut Option<Input>,
-    list_state: &mut ListState,
-) {
-    if let Some(input) = custom {
-        input.handle_event(event);
-        return;
-    }
-
-    match key.code {
-        KeyCode::Up if *cursor > 0 => {
-            *cursor -= 1;
-            list_state.select(Some(*cursor));
-        }
-        KeyCode::Down if *cursor + 1 < items.len() => {
-            *cursor += 1;
-            list_state.select(Some(*cursor));
-        }
-        KeyCode::Char('a') => {
-            let current = items.get(*cursor).cloned().unwrap_or_default();
-            *custom = Some(current.into());
-        }
-        _ => {}
-    }
-}
-
-struct TagSelection<'a> {
-    selected: &'a mut BTreeSet<String>,
-    tag_order: &'a mut Vec<String>,
-}
-
-fn handle_tag_key(
-    key: &event::KeyEvent,
-    event: &Event,
-    items: &mut Vec<String>,
-    tags: TagSelection<'_>,
-    cursor: &mut usize,
-    add_input: &mut Option<Input>,
-    list_state: &mut ListState,
-) {
-    let TagSelection { selected, tag_order } = tags;
-    if let Some(input) = add_input {
-        if key.code == KeyCode::Enter {
-            if let Some(idx) = apply_pending_tag_add(items, selected, tag_order, input.value()) {
-                *cursor = idx;
-                list_state.select(Some(idx));
-            }
-            *add_input = None;
-            return;
-        }
-        input.handle_event(event);
-        return;
-    }
-
-    match key.code {
-        KeyCode::Up if *cursor > 0 => {
-            *cursor -= 1;
-            list_state.select(Some(*cursor));
-        }
-        KeyCode::Down if *cursor + 1 < items.len() => {
-            *cursor += 1;
-            list_state.select(Some(*cursor));
-        }
-        KeyCode::Char(' ') => {
-            if let Some(tag) = items.get(*cursor).cloned()
-                && !tag.is_empty() {
-                    if selected.contains(&tag) {
-                        selected.remove(&tag);
-                    } else {
-                        selected.insert(tag);
-                    }
-                }
-        }
-        KeyCode::Char('a') => {
-            *add_input = Some(String::new().into());
-        }
-        _ => {}
-    }
-}
-
-fn apply_edit_payload(field: EditField, entry: &mut TimeEntry, payload: CommitPayload) -> Result<(), String> {
-    match payload {
-        CommitPayload::Text(value) => field.apply(entry, &value),
-        CommitPayload::Tags(tags) => {
-            EditField::apply_tags(entry, tags);
-            Ok(())
-        }
-    }
-}
-
-pub(crate) struct EditState {
-    pub(crate) date: NaiveDate,
-    pub(crate) entry_index: usize,
-    pub(crate) field: EditField,
-    pub(crate) widget: EditWidget,
-    pub(crate) creating: bool,
-}
+use super::edit::{EditField, EditSession};
 
 struct ReloadContext {
     date_filter: DateFilter,
@@ -687,12 +102,6 @@ pub(crate) enum AppMessageKind {
     Warning,
     Error,
     Validation,
-}
-
-pub(crate) enum FieldNavDirection {
-    Stay,
-    Next,
-    Prev,
 }
 
 pub(crate) struct AppMessage {
@@ -815,9 +224,9 @@ pub(crate) struct App {
     pub(crate) notes_editing: bool,
     pub(crate) notes_edit_buffer: String,
     // Editing
-    pub(crate) dirty: bool,
-    pub(crate) edit: Option<EditState>,
-    pub(crate) quit_pending: bool,
+    pub(crate) edit: Option<EditSession>,
+    pub(crate) undo_slot: Option<(NaiveDate, usize, TimeEntry)>,
+    pub(crate) persist_failed: bool,
     pub(crate) message_log: Vec<AppMessage>,
     pub(crate) message_scroll_offset: usize,
     pub(crate) message_scroll_pending: bool,
@@ -879,6 +288,7 @@ impl App {
                     break_mins: entry.break_mins,
                     billable: entry.billable,
                     description: entry.description.clone(),
+                    tags: entry.tags.clone(),
                 });
             }
         }
@@ -951,8 +361,7 @@ impl App {
         self.notes_editing = true;
     }
 
-    /// Commit the current `notes_edit_buffer` back into the notes list and
-    /// mark the file dirty.
+    /// Commit the current `notes_edit_buffer` back into the notes list and persist.
     pub(crate) fn commit_notes_edit(&mut self) {
         use crate::model::Note;
         let buf = self.notes_edit_buffer.clone();
@@ -963,12 +372,11 @@ impl App {
             }
         } else {
             self.file.notes.push(Note::Text(buf));
-            // keep cursor pointing at the newly created note
             self.notes_cursor = self.file.notes.len().saturating_sub(1);
         }
-        self.dirty = true;
         self.notes_editing = false;
         self.notes_edit_buffer.clear();
+        self.persist_and_report();
     }
 
     /// Discard any in-progress notes edit without mutating the notes list.
@@ -1201,20 +609,21 @@ impl App {
     }
 
     pub(crate) fn start_edit_by_index(&mut self, date: NaiveDate, entry_index: usize) {
-        let field = EditField::Start;
         let Some(entry) = self
             .file
             .days
             .get(&date)
             .and_then(|entries| entries.get(entry_index))
+            .cloned()
         else {
             return;
         };
-        let (edit, warn) = self.edit_state_for_field(date, entry_index, field, entry);
+        let (session, warn) =
+            EditSession::new_edit(self, date, entry_index, &entry, EditField::Start);
         if let Some(msg) = warn {
             self.push_app_message(AppMessageKind::Warning, msg);
         }
-        self.edit = Some(edit);
+        self.edit = Some(session);
     }
 
     pub(crate) fn delete_selected_collapsed_entry(&mut self) {
@@ -1225,38 +634,64 @@ impl App {
             return;
         };
         let row = &self.filtered_rows[*ri];
-        let date = row.date;
-        let entry_index = row.entry_index;
-        self.delete_entry_by_index(date, entry_index);
+        self.delete_entry_by_index(row.date, row.entry_index);
     }
 
     pub(crate) fn delete_entry_by_index(&mut self, date: NaiveDate, entry_index: usize) {
-        let Some(entries) = self.file.days.get_mut(&date) else {
+        let Some(entries) = self.file.days.get(&date) else {
             return;
         };
         if entry_index >= entries.len() {
             return;
         }
-        if let Some((live_date, live_idx)) = self.live_entry {
-            if live_date == date {
-                if live_idx == entry_index {
-                    self.live_entry = None;
-                } else if live_idx > entry_index {
-                    self.live_entry = Some((date, live_idx - 1));
-                }
+        let removed = entries[entry_index].clone();
+        self.undo_slot = Some((date, entry_index, removed));
+
+        if let Some((live_date, live_idx)) = self.live_entry
+            && live_date == date
+        {
+            if live_idx == entry_index {
+                self.live_entry = None;
+            } else if live_idx > entry_index {
+                self.live_entry = Some((date, live_idx - 1));
             }
         }
-        entries.remove(entry_index);
-        if entries.is_empty() {
-            self.file.days.remove(&date);
-            self.expanded_days.remove(&date);
-            self.edit = None;
+        if let Some(entries) = self.file.days.get_mut(&date) {
+            entries.remove(entry_index);
+            if entries.is_empty() {
+                self.file.days.remove(&date);
+                self.expanded_days.remove(&date);
+            }
         }
-        self.dirty = true;
-        self.quit_pending = false;
+        self.edit = None;
         self.refresh_metadata();
         self.recompute();
         self.clamp_selections();
+        self.persist_and_report();
+    }
+
+    pub(crate) fn undo_delete(&mut self) {
+        let Some((date, index, entry)) = self.undo_slot.take() else {
+            return;
+        };
+        let entries = self.file.days.entry(date).or_default();
+        let insert_at = index.min(entries.len());
+        entries.insert(insert_at, entry);
+        // Deleting shifted any later live entry down; restoring shifts it back.
+        if let Some((live_date, live_idx)) = self.live_entry
+            && live_date == date
+            && live_idx >= insert_at
+        {
+            self.live_entry = Some((date, live_idx + 1));
+        }
+        self.expanded_days.insert(date);
+        self.refresh_metadata();
+        self.recompute();
+        self.select_collapsed_entry(date, insert_at);
+        self.persist_and_report();
+        if !self.persist_failed {
+            self.push_app_message(AppMessageKind::Info, "Restored deleted entry");
+        }
     }
 
     pub(crate) fn summary(&self) -> (i64, i64, i64) {
@@ -1395,7 +830,7 @@ impl App {
         self.recompute();
     }
 
-    fn refresh_metadata(&mut self) {
+    pub(crate) fn refresh_metadata(&mut self) {
         let (all_tags, all_projects, all_accounts, all_descriptions) =
             collect_entry_metadata(&self.file);
         let old_tags: BTreeSet<String> = self.all_tags.iter().cloned().collect();
@@ -1422,201 +857,61 @@ impl App {
     }
 
     pub(crate) fn cancel_edit(&mut self) {
-        if let Some(edit) = self.edit.take()
-            && edit.creating
-        {
-            if let Some(entries) = self.file.days.get_mut(&edit.date) {
-                if edit.entry_index < entries.len() {
-                    entries.remove(edit.entry_index);
-                }
-                if entries.is_empty() {
-                    self.file.days.remove(&edit.date);
-                    self.expanded_days.remove(&edit.date);
-                }
+        if let Some(mut session) = self.edit.take() {
+            if session.modified && !session.discard_pending {
+                session.discard_pending = true;
+                self.edit = Some(session);
+                return;
             }
-            self.refresh_metadata();
-            self.recompute();
+            session.discard(self);
         }
         self.maybe_retry_auto_reload();
     }
 
-    fn edit_state_for_field(
-        &self,
-        date: NaiveDate,
-        entry_index: usize,
-        field: EditField,
-        entry: &TimeEntry,
-    ) -> (EditState, Option<String>) {
-        if field == EditField::Date {
-            let input: Input = date.format("%Y-%m-%d").to_string().into();
-            return (
-                EditState {
-                    date,
-                    entry_index,
-                    field,
-                    widget: EditWidget::DateInput { input },
-                    creating: false,
-                },
-                None,
-            );
-        }
-        let (widget, warn) = EditWidget::for_field(
-            field,
-            entry,
-            &self.all_projects,
-            &self.all_tags,
-            &self.all_accounts,
-            &self.all_descriptions,
-        );
-        (
-            EditState {
-                date,
-                entry_index,
-                field,
-                widget,
-                creating: false,
-            },
-            warn,
-        )
-    }
-
-    pub(crate) fn commit_edit_field(&mut self, dir: FieldNavDirection) {
-        let Some(edit) = self.edit.take() else {
+    pub(crate) fn save_edit(&mut self) {
+        let Some(mut session) = self.edit.take() else {
             return;
         };
-
-        // The Date field is only present during creation and needs special handling
-        // because the date lives in the BTreeMap key, not in TimeEntry.
-        if edit.field == EditField::Date {
-            let date_str = match edit.widget.commit_payload() {
-                CommitPayload::Text(s) => s,
-                CommitPayload::Tags(_) => unreachable!(),
-            };
-            match NaiveDate::parse_from_str(&date_str, "%Y-%m-%d") {
-                Err(_) => {
-                    self.push_app_message(
-                        AppMessageKind::Error,
-                        format!("Invalid date '{date_str}', use YYYY-MM-DD"),
-                    );
-                    self.edit = Some(edit);
-                }
-                Ok(new_date) => {
-                    let entry_index = if new_date != edit.date {
-                        self.move_draft_entry(edit.date, edit.entry_index, new_date)
-                    } else {
-                        self.refresh_metadata();
-                        self.recompute();
-                        edit.entry_index
-                    };
-                    self.select_collapsed_entry(new_date, entry_index);
-                    if !self.date_matches_filter(new_date) {
-                        self.push_app_message(
-                            AppMessageKind::Warning,
-                            "Entry hidden by current date filter — press 'a' to show all",
-                        );
-                    }
-                    let Some(entry) = self
-                        .file
-                        .days
-                        .get(&new_date)
-                        .and_then(|v| v.get(entry_index))
-                    else {
-                        return;
-                    };
-                    let (next_state, warn) = self.edit_state_for_field(
-                        new_date,
-                        entry_index,
-                        EditField::Start,
-                        entry,
-                    );
-                    if let Some(msg) = warn {
-                        self.push_app_message(AppMessageKind::Warning, msg);
-                    }
-                    self.edit = Some(EditState {
-                        creating: true,
-                        ..next_state
-                    });
-                }
+        match session.save(self) {
+            Ok(()) => {
+                self.push_app_message(AppMessageKind::Info, "Entry saved");
+                self.persist_failed = false;
             }
-            return;
-        }
-
-        let payload = edit.widget.commit_payload();
-        let apply_result = self
-            .file
-            .days
-            .get_mut(&edit.date)
-            .and_then(|entries| entries.get_mut(edit.entry_index))
-            .map(|entry| apply_edit_payload(edit.field, entry, payload));
-
-        match apply_result {
-            Some(Ok(())) => {
-                if edit.field == EditField::End
-                    && self.live_entry == Some((edit.date, edit.entry_index))
-                {
-                    self.live_entry = None;
-                }
-                if !edit.creating {
-                    self.dirty = true;
-                    self.quit_pending = false;
-                }
-                self.refresh_metadata();
-                self.recompute();
-
-                let finalising = edit.creating
-                    && matches!(edit.field, EditField::Tags)
-                    && matches!(dir, FieldNavDirection::Next);
-
-                if finalising {
-                    self.dirty = true;
-                    self.quit_pending = false;
-                } else {
-                    let next_field = match dir {
-                        FieldNavDirection::Next => Some(edit.field.next()),
-                        FieldNavDirection::Prev if edit.creating => {
-                            Some(edit.field.prev_in_creation_flow())
-                        }
-                        FieldNavDirection::Prev => Some(edit.field.prev()),
-                        FieldNavDirection::Stay if edit.creating => Some(edit.field),
-                        FieldNavDirection::Stay => None,
-                    };
-                    if let Some(field) = next_field
-                        && let Some(entry) = self
-                            .file
-                            .days
-                            .get(&edit.date)
-                            .and_then(|entries| entries.get(edit.entry_index))
-                    {
-                        let (next, warn) = self.edit_state_for_field(
-                            edit.date,
-                            edit.entry_index,
-                            field,
-                            entry,
-                        );
-                        if let Some(msg) = warn {
-                            self.push_app_message(AppMessageKind::Warning, msg);
-                        }
-                        self.edit = Some(EditState {
-                            creating: edit.creating,
-                            ..next
-                        });
-                    }
-                }
-            }
-            Some(Err(err)) => {
+            Err(err) => {
                 self.push_app_message(AppMessageKind::Error, err);
-                self.edit = Some(edit);
-            }
-            None => {
-                self.push_app_message(AppMessageKind::Error, "Entry not found");
+                self.edit = Some(session);
             }
         }
-        if self.edit.is_none() {
-            self.maybe_retry_auto_reload();
+    }
+
+    /// Write-through save. If an external change is pending (reload is
+    /// deferred while the form is open), the in-app mutation wins: skipping
+    /// the write here would let the deferred reload silently drop the user's
+    /// change, so we overwrite and warn instead.
+    pub(crate) fn persist(&mut self) -> io::Result<()> {
+        if self.watch.has_unacknowledged_change() {
+            self.push_app_message(
+                AppMessageKind::Warning,
+                "Disk changed externally — overwritten by in-app change",
+            );
+        }
+        self.save_to_disk()
+    }
+
+    /// Persist and surface failures in the message log; sets `persist_failed`
+    /// so the summary bar shows `!` and quitting is blocked until a manual save.
+    pub(crate) fn persist_and_report(&mut self) {
+        if let Err(e) = self.persist() {
+            self.push_app_message(AppMessageKind::Error, format!("Save failed: {e}"));
+            self.persist_failed = true;
         }
     }
 
     pub(crate) fn save(&mut self) -> io::Result<()> {
+        self.save_to_disk()
+    }
+
+    fn save_to_disk(&mut self) -> io::Result<()> {
         let live_snapshot = self.live_entry;
         if let Some((date, idx)) = live_snapshot {
             self.write_live_end_time(date, idx);
@@ -1626,58 +921,145 @@ impl App {
             self.restore_live_end_none(date, idx);
             self.live_entry = live_snapshot;
         }
-        self.dirty = false;
-        self.quit_pending = false;
         self.watch.note_write(&self.path);
+        self.persist_failed = false;
         self.recompute();
         Ok(())
     }
 
+    fn clone_source_for_new_entry(&self, date: NaiveDate) -> TimeEntry {
+        if let Some(sel) = self.collapsed_table_state.selected()
+            && let Some(DisplayRow::Entry(ri)) = self.display_rows.get(sel)
+        {
+            let row = &self.filtered_rows[*ri];
+            if let Some(entry) = self
+                .file
+                .days
+                .get(&row.date)
+                .and_then(|e| e.get(row.entry_index))
+            {
+                return entry.clone();
+            }
+        }
+        last_entry_on_date(&self.file, date)
+            .or_else(|| {
+                self.file
+                    .days
+                    .values()
+                    .next_back()
+                    .and_then(|v| v.last())
+                    .cloned()
+            })
+            .unwrap_or_else(|| default_new_entry(&self.file, Local::now().time()))
+    }
+
     pub(crate) fn add_entry_and_start_edit(&mut self, date: NaiveDate) {
-        let entry = default_new_entry(&self.file, Local::now().time());
+        let now = Local::now().time();
+        let source = self.clone_source_for_new_entry(date);
+        let entry = clone_entry_for_new(&source, now, false);
         let entries = self.file.days.entry(date).or_default();
-        entries.push(entry);
+        entries.push(entry.clone());
         self.refresh_metadata();
         self.recompute();
 
         let entry_index = self.file.days[&date].len() - 1;
         self.select_collapsed_entry(date, entry_index);
 
-        let Some(entry) = self
-            .file
-            .days
-            .get(&date)
-            .and_then(|v| v.get(entry_index))
-        else {
-            return;
-        };
-        let (base_state, warn) =
-            self.edit_state_for_field(date, entry_index, EditField::Date, entry);
+        let (session, warn) =
+            EditSession::new_create(self, date, entry_index, entry, EditField::Project);
         if let Some(msg) = warn {
             self.push_app_message(AppMessageKind::Warning, msg);
         }
-        self.edit = Some(EditState {
-            creating: true,
-            ..base_state
-        });
+        self.edit = Some(session);
     }
 
-    /// Move the draft entry at `(from, idx)` to the `to` date during creation.
-    /// Uses the idiomatic `Entry::or_default()` upsert to create the target day
-    /// if it does not yet exist. Returns the new `entry_index` in the target day.
-    fn move_draft_entry(&mut self, from: NaiveDate, idx: usize, to: NaiveDate) -> usize {
+    pub(crate) fn switch_project(&mut self) {
+        let now = Local::now().time();
+        let (date, source) = if let Some((live_date, live_idx)) = self.live_entry {
+            self.write_live_end_time(live_date, live_idx);
+            self.live_entry = None;
+            let source = self
+                .file
+                .days
+                .get(&live_date)
+                .and_then(|e| e.get(live_idx))
+                .cloned()
+                .unwrap_or_else(|| default_new_entry(&self.file, now));
+            self.persist_and_report();
+            // The new live entry starts now, so it belongs to today even if
+            // the previous live entry was started on an earlier day.
+            (Local::now().date_naive(), source)
+        } else {
+            let date = self
+                .selected_day()
+                .unwrap_or_else(|| Local::now().date_naive());
+            (date, self.clone_source_for_new_entry(date))
+        };
+
+        let mut entry = clone_entry_for_new(&source, now, true);
+        entry.project.clear();
+        let entries = self.file.days.entry(date).or_default();
+        entries.push(entry.clone());
+        let entry_index = entries.len() - 1;
+        self.live_entry = Some((date, entry_index));
+        self.refresh_metadata();
+        self.recompute();
+        self.select_collapsed_entry(date, entry_index);
+        let (session, warn) =
+            EditSession::new_create(self, date, entry_index, entry, EditField::Project);
+        if let Some(msg) = warn {
+            self.push_app_message(AppMessageKind::Warning, msg);
+        }
+        self.edit = Some(session);
+    }
+
+    pub(crate) fn remove_entry_at(&mut self, date: NaiveDate, entry_index: usize) {
+        if let Some(entries) = self.file.days.get_mut(&date) {
+            if entry_index < entries.len() {
+                entries.remove(entry_index);
+            }
+            if entries.is_empty() {
+                self.file.days.remove(&date);
+                self.expanded_days.remove(&date);
+            }
+        }
+        if let Some((live_date, live_idx)) = self.live_entry
+            && live_date == date
+        {
+            if live_idx == entry_index {
+                self.live_entry = None;
+            } else if live_idx > entry_index {
+                self.live_entry = Some((date, live_idx - 1));
+            }
+        }
+    }
+
+    pub(crate) fn insert_entry(&mut self, date: NaiveDate, entry: TimeEntry) -> usize {
+        let entries = self.file.days.entry(date).or_default();
+        entries.push(entry);
+        entries.len() - 1
+    }
+
+    pub(crate) fn move_entry(&mut self, from: NaiveDate, idx: usize, to: NaiveDate) -> usize {
         let entry = self
             .file
             .days
             .get_mut(&from)
-            .filter(|v| idx < v.len())
-            .map(|v| v.remove(idx));
-        if let Some(removed) = self.file.days.get(&from)
-            .map(|v| v.is_empty())
-            .filter(|&empty| empty)
+            .and_then(|v| {
+                if idx < v.len() {
+                    Some(v.remove(idx))
+                } else {
+                    None
+                }
+            });
+        if self
+            .file
+            .days
+            .get(&from)
+            .is_some_and(|v| v.is_empty())
         {
-            let _ = removed;
             self.file.days.remove(&from);
+            self.expanded_days.remove(&from);
         }
         if let Some(entry) = entry {
             self.file.days.entry(to).or_default().push(entry);
@@ -1687,8 +1069,12 @@ impl App {
         self.file.days.get(&to).map(|v| v.len() - 1).unwrap_or(0)
     }
 
+    pub(crate) fn clear_live_entry(&mut self) {
+        self.live_entry = None;
+    }
+
     /// Returns `true` when `date` is visible under the current `date_filter`.
-    fn date_matches_filter(&self, date: NaiveDate) -> bool {
+    pub(crate) fn date_matches_filter(&self, date: NaiveDate) -> bool {
         let today = Local::now().date_naive();
         match self.date_filter {
             DateFilter::All => true,
@@ -1787,8 +1173,8 @@ impl App {
 
         self.edit = None;
         self.live_entry = None;
-        self.dirty = false;
-        self.quit_pending = false;
+        self.undo_slot = None;
+        self.persist_failed = false;
         self.restore_reload_context(ctx);
         self.watch.note_write(&self.path);
         Ok(())
@@ -1798,21 +1184,14 @@ impl App {
         if self.edit.is_some() {
             return;
         }
-        if self.dirty {
-            self.push_app_message(
-                AppMessageKind::Warning,
-                "Disk changed — save (s) or discard (q) before reload",
-            );
-            return;
-        }
         match self.reload() {
             Ok(()) => self.push_app_message(AppMessageKind::Info, "Reloaded from disk"),
             Err(e) => self.push_app_message(AppMessageKind::Error, format!("Reload failed: {e}")),
         }
     }
 
-    fn maybe_retry_auto_reload(&mut self) {
-        if self.watch.has_unacknowledged_change() && self.edit.is_none() && !self.dirty {
+    pub(crate) fn maybe_retry_auto_reload(&mut self) {
+        if self.watch.has_unacknowledged_change() && self.edit.is_none() {
             self.try_auto_reload();
         }
     }
@@ -1850,11 +1229,10 @@ impl App {
         };
         entry.end_time = None;
         self.live_entry = Some((date, entry_index));
-        self.dirty = true;
-        self.quit_pending = false;
         self.last_auto_save = Instant::now();
         self.recompute();
         self.push_app_message(AppMessageKind::Info, "Live tracking on");
+        self.persist_and_report();
     }
 
     fn stop_live_tracking(&mut self) {
@@ -1862,26 +1240,25 @@ impl App {
             return;
         };
         self.write_live_end_time(date, entry_index);
-        self.dirty = true;
-        self.quit_pending = false;
         self.recompute();
         self.push_app_message(AppMessageKind::Info, "Live tracking off");
+        self.persist_and_report();
     }
 
     fn write_live_end_time(&mut self, date: NaiveDate, entry_index: usize) {
         let now_str = Local::now().format("%H:%M").to_string();
-        if let Some(entries) = self.file.days.get_mut(&date) {
-            if let Some(entry) = entries.get_mut(entry_index) {
-                entry.end_time = Some(now_str);
-            }
+        if let Some(entries) = self.file.days.get_mut(&date)
+            && let Some(entry) = entries.get_mut(entry_index)
+        {
+            entry.end_time = Some(now_str);
         }
     }
 
     fn restore_live_end_none(&mut self, date: NaiveDate, entry_index: usize) {
-        if let Some(entries) = self.file.days.get_mut(&date) {
-            if let Some(entry) = entries.get_mut(entry_index) {
-                entry.end_time = None;
-            }
+        if let Some(entries) = self.file.days.get_mut(&date)
+            && let Some(entry) = entries.get_mut(entry_index)
+        {
+            entry.end_time = None;
         }
     }
 
@@ -1896,6 +1273,11 @@ impl App {
     }
 
     pub(crate) fn maybe_auto_save(&mut self) {
+        // Don't flush while the form is open: a creation draft (e.g. from `p`)
+        // sits in the file with placeholder values until the user saves.
+        if self.edit.is_some() {
+            return;
+        }
         if self.live_entry.is_none() {
             return;
         }
@@ -2074,12 +1456,12 @@ mod bar_tests {
 
 #[cfg(test)]
 mod creation_flow_tests {
-    use std::path::PathBuf;
 
     use chrono::NaiveDate;
 
     use crate::edit::last_entry_defaults;
     use crate::model::{TimeEntry, TimesheetFile};
+    use crate::tui::edit::widgets::FieldWidget;
 
     use super::*;
 
@@ -2089,7 +1471,7 @@ mod creation_flow_tests {
                 notes: vec![],
                 days: Default::default(),
             },
-            path: PathBuf::from("test.yaml"),
+            path: std::env::temp_dir().join("rtime_tui_test.yaml"),
             date_filter: DateFilter::All,
             active_tags: BTreeSet::new(),
             active_projects: BTreeSet::new(),
@@ -2111,16 +1493,16 @@ mod creation_flow_tests {
             notes_cursor: 0,
             notes_editing: false,
             notes_edit_buffer: String::new(),
-            dirty: false,
             edit: None,
-            quit_pending: false,
+            undo_slot: None,
+            persist_failed: false,
             message_log: Vec::new(),
             message_scroll_offset: 0,
             message_scroll_pending: false,
             messages_panel_width: 80,
             messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
             validation_summary: None,
-            watch: FileWatch::new(&PathBuf::from("test.yaml"), false),
+            watch: FileWatch::new(&std::env::temp_dir().join("rtime_tui_test.yaml"), false),
             live_entry: None,
             last_auto_save: Instant::now(),
         }
@@ -2132,11 +1514,14 @@ mod creation_flow_tests {
     };
 
     #[test]
-    fn add_entry_and_start_edit_leaves_dirty_false() {
+    fn add_entry_opens_form_on_project() {
         let mut app = test_app();
         app.add_entry_and_start_edit(DATE);
-        assert!(!app.dirty);
-        assert!(app.edit.as_ref().is_some_and(|e| e.creating));
+        assert!(app.edit.as_ref().is_some_and(|e| e.is_creating()));
+        assert!(matches!(
+            app.edit.as_ref().unwrap().focus,
+            EditField::Project
+        ));
         assert_eq!(app.file.days[&DATE].len(), 1);
     }
 
@@ -2145,57 +1530,17 @@ mod creation_flow_tests {
         let mut app = test_app();
         app.add_entry_and_start_edit(DATE);
         app.cancel_edit();
-        assert!(!app.dirty);
         assert!(app.edit.is_none());
         assert!(!app.file.days.contains_key(&DATE));
     }
 
     #[test]
-    fn tab_through_fields_finalises_entry() {
+    fn save_creation_closes_form() {
         let mut app = test_app();
         app.add_entry_and_start_edit(DATE);
-
-        // 8 Tab presses advance through Date→Start→End→Break→Billable→Project→Account→Description→Tags
-        // without finalising (dirty stays false, creating stays true).
-        for _ in 0..8 {
-            app.commit_edit_field(FieldNavDirection::Next);
-            assert!(
-                !app.dirty,
-                "dirty should stay false until final Tab from Tags"
-            );
-            assert!(app.edit.as_ref().is_some_and(|e| e.creating));
-        }
-        // 9th Tab: on Tags field → finalises the creation.
-        app.commit_edit_field(FieldNavDirection::Next);
-        assert!(app.dirty);
+        app.save_edit();
         assert!(app.edit.is_none());
         assert_eq!(app.file.days[&DATE].len(), 1);
-    }
-
-    #[test]
-    fn stay_during_creation_on_date_field_advances_to_start() {
-        let mut app = test_app();
-        app.add_entry_and_start_edit(DATE);
-        assert!(matches!(app.edit.as_ref().unwrap().field, EditField::Date));
-        // Enter on Date field confirms the date and opens Start.
-        app.commit_edit_field(FieldNavDirection::Stay);
-        assert!(!app.dirty);
-        assert!(app.edit.as_ref().is_some_and(|e| e.creating));
-        assert!(matches!(app.edit.as_ref().unwrap().field, EditField::Start));
-    }
-
-    #[test]
-    fn prev_during_creation_from_start_returns_to_date() {
-        let mut app = test_app();
-        app.add_entry_and_start_edit(DATE);
-        // Tab: Date → Start
-        app.commit_edit_field(FieldNavDirection::Next);
-        assert!(matches!(app.edit.as_ref().unwrap().field, EditField::Start));
-        // Shift+Tab: Start → Date (via prev_in_creation_flow)
-        app.commit_edit_field(FieldNavDirection::Prev);
-        assert!(!app.dirty);
-        assert!(app.edit.as_ref().is_some_and(|e| e.creating));
-        assert!(matches!(app.edit.as_ref().unwrap().field, EditField::Date));
     }
 
     #[test]
@@ -2227,25 +1572,20 @@ mod creation_flow_tests {
     }
 
     #[test]
-    fn add_entry_seeds_times_from_rounded_now() {
-        use crate::edit::{default_entry_times_at, round_to_nearest_quarter_hour};
+    fn add_entry_seeds_start_from_rounded_now() {
+        use crate::edit::round_to_nearest_quarter_hour;
 
         let now = chrono::Local::now().time();
-        let (expected_start, expected_end) = default_entry_times_at(now);
+        let expected_start = format!(
+            "{:02}:{:02}",
+            round_to_nearest_quarter_hour(now).hour(),
+            round_to_nearest_quarter_hour(now).minute()
+        );
         let mut app = test_app();
         app.add_entry_and_start_edit(DATE);
 
         let entry = &app.file.days[&DATE][0];
         assert_eq!(entry.start, expected_start);
-        assert_eq!(entry.end_time, Some(expected_end));
-        assert_eq!(
-            entry.start,
-            format!(
-                "{:02}:{:02}",
-                round_to_nearest_quarter_hour(now).hour(),
-                round_to_nearest_quarter_hour(now).minute()
-            )
-        );
     }
 
     #[test]
@@ -2258,147 +1598,126 @@ mod creation_flow_tests {
         assert!(entry.account.is_empty());
         assert!(entry.billable);
         assert!(entry.tags.is_empty());
-        assert_eq!(last_entry_defaults(&app.file).billable, true);
+        assert!(last_entry_defaults(&app.file).billable);
     }
 
-    // -----------------------------------------------------------------------
-    // Implicit Day Creation tests
-    // -----------------------------------------------------------------------
-
     #[test]
-    fn n_from_collapsed_opens_date_field_in_creation_mode() {
+    fn n_opens_project_focus_in_creation_mode() {
         let mut app = test_app();
-        // Ensure we start in Collapsed view.
         let today = chrono::Local::now().date_naive();
         app.add_entry_and_start_edit(today);
         let edit = app.edit.as_ref().expect("edit should be open");
-        assert!(edit.creating);
-        assert!(matches!(edit.field, EditField::Date));
-        // Draft entry is inserted at today.
+        assert!(edit.is_creating());
+        assert!(matches!(edit.focus, EditField::Project));
         assert_eq!(app.file.days[&today].len(), 1);
     }
 
     #[test]
-    fn confirming_different_date_moves_draft_entry() {
+    fn date_move_during_creation_updates_day_key() {
         let mut app = test_app();
         let other_date = NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
-        // Start creation for DATE; draft is at DATE.
         app.add_entry_and_start_edit(DATE);
         assert!(app.file.days.contains_key(&DATE));
 
-        // Overwrite the DateInput value with a different date string.
-        if let Some(edit) = &mut app.edit {
-            if let EditWidget::DateInput { input } = &mut edit.widget {
-                *input = other_date.format("%Y-%m-%d").to_string().into();
-            }
+        let mut session = app.edit.take().expect("edit open");
+        session.focus = EditField::Date;
+        session.reload_widget(&app);
+        if let FieldWidget::DateInput { input } = &mut session.widget {
+            *input = other_date.format("%Y-%m-%d").to_string().into();
         }
-        // Tab confirms the date — draft should move to other_date.
-        app.commit_edit_field(FieldNavDirection::Next);
+        session.sync_widget_to_draft(&mut app).unwrap();
+        app.edit = Some(session);
 
-        assert!(!app.file.days.contains_key(&DATE), "old day should be removed");
-        assert!(app.file.days.contains_key(&other_date), "new day should be created");
+        assert!(!app.file.days.contains_key(&DATE));
+        assert!(app.file.days.contains_key(&other_date));
         assert_eq!(app.file.days[&other_date].len(), 1);
-        assert!(app.expanded_days.contains(&other_date));
-        // Creation continues at Start field.
-        assert!(app.edit.as_ref().is_some_and(|e| {
-            e.creating && matches!(e.field, EditField::Start) && e.date == other_date
-        }));
     }
 
     #[test]
-    fn cancel_on_date_field_removes_draft_and_returns_collapsed() {
+    fn cancel_removes_draft_entry() {
         let mut app = test_app();
         app.add_entry_and_start_edit(DATE);
-        assert!(app.file.days.contains_key(&DATE));
-        assert!(matches!(app.edit.as_ref().unwrap().field, EditField::Date));
-
         app.cancel_edit();
-
         assert!(app.edit.is_none());
         assert!(!app.file.days.contains_key(&DATE));
-        assert!(!app.dirty);
     }
 
     #[test]
-    fn full_creation_from_collapsed_ends_with_dirty_and_expanded_day() {
+    fn save_expands_day() {
         let mut app = test_app();
         app.add_entry_and_start_edit(DATE);
-
-        // 9 Tabs: Date + 7 entry fields lands on Tags; one more finalises.
-        for _ in 0..9 {
-            app.commit_edit_field(FieldNavDirection::Next);
-        }
-
-        assert!(app.dirty);
-        assert!(app.edit.is_none());
+        app.save_edit();
         assert!(app.expanded_days.contains(&DATE));
-        assert_eq!(app.file.days[&DATE].len(), 1);
     }
 
     #[test]
-    fn invalid_date_string_shows_error_and_keeps_date_field() {
+    fn invalid_date_string_shows_error() {
         let mut app = test_app();
         app.add_entry_and_start_edit(DATE);
 
-        // Replace DateInput value with garbage.
-        if let Some(edit) = &mut app.edit {
-            if let EditWidget::DateInput { input } = &mut edit.widget {
-                *input = "not-a-date".to_string().into();
-            }
+        let mut session = app.edit.take().expect("edit open");
+        session.focus = EditField::Date;
+        session.reload_widget(&app);
+        if let FieldWidget::DateInput { input } = &mut session.widget {
+            *input = "not-a-date".to_string().into();
         }
-        app.commit_edit_field(FieldNavDirection::Next);
-
-        // Should stay on Date field, not advance.
-        assert!(app.edit.as_ref().is_some_and(|e| {
-            e.creating && matches!(e.field, EditField::Date)
-        }));
-        assert!(!app.dirty);
-        // An error message should have been pushed.
-        assert!(app.message_log.iter().any(|m| m.kind == AppMessageKind::Error));
+        let err = session.sync_widget_to_draft(&mut app);
+        app.edit = Some(session);
+        assert!(err.is_err());
     }
 
     #[test]
-    fn date_outside_filter_pushes_warning_message() {
+    fn date_outside_filter_pushes_warning_on_save() {
         let mut app = test_app();
-        // Set filter to Today so any other date is hidden.
         app.date_filter = DateFilter::Today;
-        // Use a fixed historical date that is definitely not today.
         app.add_entry_and_start_edit(DATE);
-        // Tab to confirm the date (2026-06-24 is not "today").
-        app.commit_edit_field(FieldNavDirection::Next);
+        app.save_edit();
 
-        // A warning should be in the message log.
-        let has_filter_warning = app
-            .message_log
-            .iter()
-            .any(|m| m.kind == AppMessageKind::Warning && m.text.contains("date filter"));
+        let has_filter_warning = app.message_log.iter().any(|m| {
+            m.kind == AppMessageKind::Warning && m.text.contains("date filter")
+        });
         assert!(has_filter_warning, "expected a filter-mismatch warning");
     }
 }
 
 #[cfg(test)]
-mod accordion_tests {
-    use std::path::PathBuf;
+mod edit_session_tests {
 
     use chrono::NaiveDate;
 
-    use crate::edit::collect_entry_metadata;
     use crate::model::{TimeEntry, TimesheetFile};
 
     use super::*;
 
-    fn test_app_with_day(date: NaiveDate, entries: Vec<TimeEntry>) -> App {
+    const DATE: NaiveDate = match NaiveDate::from_ymd_opt(2026, 6, 24) {
+        Some(d) => d,
+        None => panic!("invalid test date"),
+    };
+
+    fn sample_entry() -> TimeEntry {
+        TimeEntry {
+            project: "P".into(),
+            account: "A".into(),
+            start: "09:00".into(),
+            end_time: Some("12:00".into()),
+            break_mins: 0,
+            billable: true,
+            description: "Work".into(),
+            tags: vec!["ops".into()],
+        }
+    }
+
+    fn app_with_entry() -> App {
         let mut file = TimesheetFile {
             notes: vec![],
             days: Default::default(),
         };
-        file.days.insert(date, entries);
+        file.days.insert(DATE, vec![sample_entry()]);
         let (all_tags, all_projects, all_accounts, all_descriptions) =
-            collect_entry_metadata(&file);
-
+            crate::edit::collect_entry_metadata(&file);
         let mut app = App {
             file,
-            path: PathBuf::from("test.yaml"),
+            path: std::env::temp_dir().join("rtime_tui_test.yaml"),
             date_filter: DateFilter::All,
             active_tags: all_tags.iter().cloned().collect(),
             active_projects: all_projects.iter().cloned().collect(),
@@ -2420,16 +1739,200 @@ mod accordion_tests {
             notes_cursor: 0,
             notes_editing: false,
             notes_edit_buffer: String::new(),
-            dirty: false,
             edit: None,
-            quit_pending: false,
+            undo_slot: None,
+            persist_failed: false,
             message_log: Vec::new(),
             message_scroll_offset: 0,
             message_scroll_pending: false,
             messages_panel_width: 80,
             messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
             validation_summary: None,
-            watch: FileWatch::new(&PathBuf::from("test.yaml"), false),
+            watch: FileWatch::new(&std::env::temp_dir().join("rtime_tui_test.yaml"), false),
+            live_entry: None,
+            last_auto_save: Instant::now(),
+        };
+        app.recompute();
+        app
+    }
+
+    #[test]
+    fn edit_discard_restores_original_entry() {
+        let mut app = app_with_entry();
+        app.start_edit_by_index(DATE, 0);
+        if let Some(edit) = &mut app.edit {
+            edit.draft.project = "Changed".into();
+            edit.modified = true;
+        }
+        app.cancel_edit();
+        app.cancel_edit();
+        assert_eq!(app.file.days[&DATE][0].project, "P");
+    }
+
+    #[test]
+    fn save_edit_applies_draft() {
+        let mut app = app_with_entry();
+        app.start_edit_by_index(DATE, 0);
+        if let Some(edit) = &mut app.edit {
+            edit.draft.project = "Updated".into();
+        }
+        app.save_edit();
+        assert_eq!(app.file.days[&DATE][0].project, "Updated");
+        assert!(app.edit.is_none());
+    }
+
+    #[test]
+    fn delete_then_undo_restores_entry() {
+        let mut app = app_with_entry();
+        app.delete_entry_by_index(DATE, 0);
+        assert!(!app.file.days.contains_key(&DATE));
+        app.undo_delete();
+        assert_eq!(app.file.days[&DATE].len(), 1);
+        assert_eq!(app.file.days[&DATE][0].project, "P");
+    }
+}
+
+#[cfg(test)]
+mod quick_action_tests {
+
+    use chrono::NaiveDate;
+
+    use crate::model::{TimeEntry, TimesheetFile};
+
+    use super::*;
+
+    const DATE: NaiveDate = match NaiveDate::from_ymd_opt(2026, 6, 24) {
+        Some(d) => d,
+        None => panic!("invalid test date"),
+    };
+
+    #[test]
+    fn switch_project_without_live_opens_live_draft() {
+        let mut file = TimesheetFile {
+            notes: vec![],
+            days: Default::default(),
+        };
+        file.days.insert(
+            DATE,
+            vec![TimeEntry {
+                project: "Alpha".into(),
+                account: "A".into(),
+                start: "09:00".into(),
+                end_time: Some("12:00".into()),
+                break_mins: 0,
+                billable: true,
+                description: String::new(),
+                tags: Vec::new(),
+            }],
+        );
+        let (all_tags, all_projects, all_accounts, all_descriptions) =
+            crate::edit::collect_entry_metadata(&file);
+        let mut app = App {
+            file,
+            path: std::env::temp_dir().join("rtime_tui_test.yaml"),
+            date_filter: DateFilter::All,
+            active_tags: all_tags.iter().cloned().collect(),
+            active_projects: all_projects.iter().cloned().collect(),
+            show_billable: true,
+            show_non_billable: true,
+            focus: Panel::Entries,
+            filter_cursor: 0,
+            collapsed_table_state: TableState::default(),
+            expanded_days: BTreeSet::new(),
+            filtered_rows: Vec::new(),
+            day_summaries: Vec::new(),
+            display_rows: Vec::new(),
+            validation_issues: Vec::new(),
+            invalid_entries: HashSet::new(),
+            all_tags,
+            all_projects,
+            all_accounts,
+            all_descriptions,
+            notes_cursor: 0,
+            notes_editing: false,
+            notes_edit_buffer: String::new(),
+            edit: None,
+            undo_slot: None,
+            persist_failed: false,
+            message_log: Vec::new(),
+            message_scroll_offset: 0,
+            message_scroll_pending: false,
+            messages_panel_width: 80,
+            messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
+            validation_summary: None,
+            watch: FileWatch::new(&std::env::temp_dir().join("rtime_tui_test.yaml"), false),
+            live_entry: None,
+            last_auto_save: Instant::now(),
+        };
+        app.recompute();
+        app.switch_project();
+        assert!(app.live_entry.is_some());
+        assert!(app.edit.is_some());
+        assert!(matches!(
+            app.edit.as_ref().unwrap().focus,
+            EditField::Project
+        ));
+        let (live_date, live_idx) = app.live_entry.unwrap();
+        assert_eq!(
+            app.file.days[&live_date][live_idx].project, "",
+            "switch_project should clear the cloned project"
+        );
+    }
+}
+
+#[cfg(test)]
+mod accordion_tests {
+
+    use chrono::NaiveDate;
+
+    use crate::edit::collect_entry_metadata;
+    use crate::model::{TimeEntry, TimesheetFile};
+
+    use super::*;
+
+    fn test_app_with_day(date: NaiveDate, entries: Vec<TimeEntry>) -> App {
+        let mut file = TimesheetFile {
+            notes: vec![],
+            days: Default::default(),
+        };
+        file.days.insert(date, entries);
+        let (all_tags, all_projects, all_accounts, all_descriptions) =
+            collect_entry_metadata(&file);
+
+        let mut app = App {
+            file,
+            path: std::env::temp_dir().join("rtime_tui_test.yaml"),
+            date_filter: DateFilter::All,
+            active_tags: all_tags.iter().cloned().collect(),
+            active_projects: all_projects.iter().cloned().collect(),
+            show_billable: true,
+            show_non_billable: true,
+            focus: Panel::Entries,
+            filter_cursor: 0,
+            collapsed_table_state: TableState::default(),
+            expanded_days: BTreeSet::new(),
+            filtered_rows: Vec::new(),
+            day_summaries: Vec::new(),
+            display_rows: Vec::new(),
+            validation_issues: Vec::new(),
+            invalid_entries: HashSet::new(),
+            all_tags,
+            all_projects,
+            all_accounts,
+            all_descriptions,
+            notes_cursor: 0,
+            notes_editing: false,
+            notes_edit_buffer: String::new(),
+            edit: None,
+            undo_slot: None,
+            persist_failed: false,
+            message_log: Vec::new(),
+            message_scroll_offset: 0,
+            message_scroll_pending: false,
+            messages_panel_width: 80,
+            messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
+            validation_summary: None,
+            watch: FileWatch::new(&std::env::temp_dir().join("rtime_tui_test.yaml"), false),
             live_entry: None,
             last_auto_save: Instant::now(),
         };
@@ -2503,7 +2006,6 @@ mod accordion_tests {
         app.toggle_live_tracking(DATE, 0);
         assert_eq!(app.live_entry, Some((DATE, 0)));
         assert_eq!(app.file.days[&DATE][0].end_time, None);
-        assert!(app.dirty);
 
         app.toggle_live_tracking(DATE, 0);
         assert!(app.live_entry.is_none());
@@ -2538,6 +2040,49 @@ mod accordion_tests {
         );
         app.toggle_live_tracking(DATE, 1);
         app.delete_entry_by_index(DATE, 0);
+        assert_eq!(app.live_entry, Some((DATE, 0)));
+    }
+
+    #[test]
+    fn undo_delete_restores_live_index() {
+        let mut app = test_app_with_day(
+            DATE,
+            vec![sample_entry(), TimeEntry {
+                project: "Q".into(),
+                account: "A".into(),
+                start: "13:00".into(),
+                end_time: Some("17:00".into()),
+                break_mins: 0,
+                billable: true,
+                description: String::new(),
+                tags: Vec::new(),
+            }],
+        );
+        app.toggle_live_tracking(DATE, 1);
+        app.delete_entry_by_index(DATE, 0);
+        assert_eq!(app.live_entry, Some((DATE, 0)));
+        app.undo_delete();
+        assert_eq!(app.live_entry, Some((DATE, 1)));
+        assert_eq!(app.file.days[&DATE][0].project, "P");
+    }
+
+    #[test]
+    fn remove_entry_at_adjusts_live_index() {
+        let mut app = test_app_with_day(
+            DATE,
+            vec![sample_entry(), TimeEntry {
+                project: "Q".into(),
+                account: "A".into(),
+                start: "13:00".into(),
+                end_time: Some("17:00".into()),
+                break_mins: 0,
+                billable: true,
+                description: String::new(),
+                tags: Vec::new(),
+            }],
+        );
+        app.toggle_live_tracking(DATE, 1);
+        app.remove_entry_at(DATE, 0);
         assert_eq!(app.live_entry, Some((DATE, 0)));
     }
 }

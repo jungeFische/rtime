@@ -34,8 +34,8 @@ pub fn last_entry_defaults(file: &TimesheetFile) -> EntryDefaults {
         })
 }
 
-/// Default span between start and end for a new entry (formerly 09:00–17:00).
-pub const DEFAULT_ENTRY_DURATION_MINS: i64 = 8 * 60;
+/// Default span between start and end for a new entry.
+pub const DEFAULT_ENTRY_DURATION_MINS: i64 = 15;
 
 /// Upper bound for break minutes (one full day).
 pub const MAX_BREAK_MINUTES: u32 = 24 * 60;
@@ -57,6 +57,32 @@ pub fn default_entry_times_at(now: NaiveTime) -> (String, String) {
     let start = round_to_nearest_quarter_hour(now);
     let end = start + Duration::minutes(DEFAULT_ENTRY_DURATION_MINS);
     (format_hh_mm(start), format_hh_mm(end))
+}
+
+/// Last entry on a specific day, if any.
+pub fn last_entry_on_date(file: &TimesheetFile, date: NaiveDate) -> Option<TimeEntry> {
+    file.days.get(&date).and_then(|entries| entries.last().cloned())
+}
+
+/// Clone an entry for quick creation: copies metadata fields and sets start to now.
+pub fn clone_entry_for_new(source: &TimeEntry, now: NaiveTime, live: bool) -> TimeEntry {
+    let start = format_hh_mm(round_to_nearest_quarter_hour(now));
+    let end_time = if live {
+        None
+    } else {
+        let end = round_to_nearest_quarter_hour(now) + Duration::minutes(DEFAULT_ENTRY_DURATION_MINS);
+        Some(format_hh_mm(end))
+    };
+    TimeEntry {
+        project: source.project.clone(),
+        account: source.account.clone(),
+        start,
+        end_time,
+        break_mins: 0,
+        billable: source.billable,
+        description: source.description.clone(),
+        tags: source.tags.clone(),
+    }
 }
 
 /// Builds a new `TimeEntry` with the same defaults as the TUI creation flow (`n`).
@@ -364,7 +390,7 @@ mod tests {
         let now = NaiveTime::from_hms_opt(10, 8, 0).unwrap();
         let (start, end) = default_entry_times_at(now);
         assert_eq!(start, "10:15");
-        assert_eq!(end, "18:15");
+        assert_eq!(end, "10:30");
     }
 
     #[test]
@@ -438,7 +464,7 @@ mod tests {
         assert!(entry.billable);
         assert!(entry.tags.is_empty());
         assert_eq!(entry.start, "10:15");
-        assert_eq!(entry.end_time, Some("18:15".into()));
+        assert_eq!(entry.end_time, Some("10:30".into()));
     }
 
     #[test]

@@ -1,4 +1,3 @@
-use chrono::Timelike;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -7,47 +6,14 @@ use ratatui::{
     widgets::{Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, Wrap},
 };
 
-use crate::edit::TimeSegment;
 use crate::model::{format_hm, Note};
+use crate::tui::edit::{form_hints, render::draw_edit_form};
 
 use super::{
-    App, AppMessageKind, DisplayRow, EditField, EditState, EditWidget, Panel,
-    flatten_message_log, MESSAGES_PANEL_HEIGHT,
+    App, AppMessageKind, DisplayRow, Panel, flatten_message_log, MESSAGES_PANEL_HEIGHT,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-fn edit_overlay_title(edit: &EditState) -> String {
-    let prefix = if edit.creating {
-        "Creating Entry"
-    } else {
-        "Edit"
-    };
-    format!(" {prefix}: {} ", edit.field.label())
-}
-
-fn edit_overlay_subtitle(edit: &EditState, suffix: &str) -> String {
-    let prefix = if edit.creating {
-        "Creating Entry"
-    } else {
-        "Edit"
-    };
-    format!(" {prefix}: {field}{suffix} ", field = edit.field.label())
-}
-
-fn edit_summary_hints(edit: &EditState) -> String {
-    let base = edit.widget.edit_hints();
-    if !edit.creating {
-        return base.to_string();
-    }
-    let mut hints = base
-        .replace("Esc:Cancel", "Esc:Discard & cancel")
-        .replace("Esc:Back", "Esc:Discard & cancel");
-    if matches!(edit.field, EditField::Tags) && !edit.widget.in_submode() {
-        hints = hints.replace("Tab:Next", "Tab:Finish & save");
-    }
-    hints
-}
 
 fn message_kind_color(kind: AppMessageKind) -> Color {
     match kind {
@@ -152,7 +118,7 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
 
     draw_collapsed_table(f, app, chunks[0]);
     if app.edit.is_some() {
-        draw_edit_overlay(f, app, chunks[0]);
+        draw_edit_form(f, app, chunks[0]);
     }
 
     let mut idx = 1;
@@ -163,6 +129,20 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
     if messages_height > 0 {
         draw_messages_panel(f, app, chunks[idx]);
     }
+}
+
+fn description_cell(description: &str, tags: &[String]) -> Line<'static> {
+    let mut spans = vec![Span::raw(description.to_string())];
+    if !tags.is_empty() {
+        if !description.is_empty() {
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(
+            format!("[{}]", tags.join(",")),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    Line::from(spans)
 }
 
 fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
@@ -236,6 +216,7 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     format!("  {} – {}", row.start, row.end_time)
                 };
+                let desc = description_cell(&row.description, &row.tags);
                 Row::new(vec![
                     Cell::from(""),
                     Cell::from(time_range),
@@ -244,7 +225,7 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
                     Cell::from(bill).style(bill_style),
                     Cell::from(row.project.clone()),
                     Cell::from(row.account.clone()),
-                    Cell::from(row.description.clone()),
+                    Cell::from(desc),
                 ])
                 .style(row_style)
             }
@@ -275,173 +256,6 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_stateful_widget(table, area, &mut app.collapsed_table_state);
 }
 
-fn draw_edit_overlay(f: &mut Frame, app: &App, area: Rect) {
-    let Some(edit) = &app.edit else {
-        return;
-    };
-
-    let height = edit.widget.overlay_height();
-    let overlay_area =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).split(area)[1];
-    let block = Block::default()
-        .title(edit_overlay_title(edit))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow));
-
-    match &edit.widget {
-        EditWidget::DateInput { input } => {
-            let width = overlay_area.width.saturating_sub(2) as usize;
-            let scroll = input.visual_scroll(width);
-            let paragraph = Paragraph::new(input.value())
-                .style(Style::default().fg(Color::White))
-                .scroll((0, scroll as u16))
-                .block(block);
-            f.render_widget(paragraph, overlay_area);
-            let x = input.visual_cursor().max(scroll) - scroll + 1;
-            f.set_cursor_position((overlay_area.x + x as u16, overlay_area.y + 1));
-        }
-        EditWidget::Time {
-            time,
-            segment,
-            ..
-        } => {
-            let h = format!("{:02}", time.hour());
-            let m = format!("{:02}", time.minute());
-            let highlight = Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD);
-            let normal = Style::default().fg(Color::White);
-            let line = match segment {
-                TimeSegment::Hour => Line::from(vec![
-                    Span::styled(format!("[{h}]"), highlight),
-                    Span::styled(":", normal),
-                    Span::styled(m, normal),
-                ]),
-                TimeSegment::Minute => Line::from(vec![
-                    Span::styled(h, normal),
-                    Span::styled(":", normal),
-                    Span::styled(format!("[{m}]"), highlight),
-                ]),
-            };
-            let paragraph = Paragraph::new(line).block(block);
-            f.render_widget(paragraph, overlay_area);
-        }
-        EditWidget::BreakMinutes { minutes, .. } => {
-            let highlight = Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD);
-            let line = Line::from(vec![
-                Span::raw("Break: "),
-                Span::styled(format!("[{minutes}]"), highlight),
-                Span::raw(" min"),
-            ]);
-            let paragraph = Paragraph::new(line).block(block);
-            f.render_widget(paragraph, overlay_area);
-        }
-        EditWidget::BillableToggle { billable } => {
-            let yes_style = if *billable {
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            let no_style = if *billable {
-                Style::default().fg(Color::DarkGray)
-            } else {
-                Style::default()
-                    .fg(Color::Red)
-                    .add_modifier(Modifier::BOLD)
-            };
-            let line = Line::from(vec![
-                Span::styled(if *billable { "[Yes]" } else { " Yes " }, yes_style),
-                Span::raw("  "),
-                Span::styled(if *billable { " No " } else { "[No]" }, no_style),
-            ]);
-            let paragraph = Paragraph::new(line).block(block);
-            f.render_widget(paragraph, overlay_area);
-        }
-        EditWidget::ListSelect {
-            items,
-            cursor,
-            custom,
-            list_state,
-        } => {
-            if let Some(input) = custom {
-                let width = overlay_area.width.saturating_sub(2) as usize;
-                let scroll = input.visual_scroll(width);
-                let paragraph = Paragraph::new(input.value())
-                    .style(Style::default().fg(Color::White))
-                    .scroll((0, scroll as u16))
-                    .block(block.title(edit_overlay_subtitle(edit, " (new)")));
-                f.render_widget(paragraph, overlay_area);
-                let x = input.visual_cursor().max(scroll) - scroll + 1;
-                f.set_cursor_position((overlay_area.x + x as u16, overlay_area.y + 1));
-            } else {
-                let list_items: Vec<ListItem> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, item)| {
-                        let prefix = if i == *cursor { "▶ " } else { "  " };
-                        let label = if item.is_empty() { "(none)" } else { item.as_str() };
-                        ListItem::new(format!("{prefix}{label}"))
-                    })
-                    .collect();
-                let list = List::new(list_items)
-                    .block(block)
-                    .highlight_style(
-                        Style::default()
-                            .bg(Color::DarkGray)
-                            .add_modifier(Modifier::BOLD),
-                    );
-                let mut state = *list_state;
-                state.select(Some(*cursor));
-                f.render_stateful_widget(list, overlay_area, &mut state);
-            }
-        }
-        EditWidget::TagSelect {
-            items,
-            selected,
-            cursor,
-            add_input,
-            list_state,
-            ..
-        } => {
-            if let Some(input) = add_input {
-                let width = overlay_area.width.saturating_sub(2) as usize;
-                let scroll = input.visual_scroll(width);
-                let paragraph = Paragraph::new(input.value())
-                    .style(Style::default().fg(Color::White))
-                    .scroll((0, scroll as u16))
-                    .block(block.title(edit_overlay_subtitle(edit, " (add)")));
-                f.render_widget(paragraph, overlay_area);
-                let x = input.visual_cursor().max(scroll) - scroll + 1;
-                f.set_cursor_position((overlay_area.x + x as u16, overlay_area.y + 1));
-            } else {
-                let list_items: Vec<ListItem> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, tag)| {
-                        let marker = if selected.contains(tag) { "☑" } else { "☐" };
-                        let prefix = if i == *cursor { "▶" } else { " " };
-                        ListItem::new(format!(" {prefix} {marker} {tag}"))
-                    })
-                    .collect();
-                let list = List::new(list_items)
-                    .block(block.title(edit_overlay_title(edit)))
-                    .highlight_style(
-                        Style::default()
-                            .bg(Color::DarkGray)
-                            .add_modifier(Modifier::BOLD),
-                    );
-                let mut state = *list_state;
-                state.select(Some(*cursor));
-                f.render_stateful_widget(list, overlay_area, &mut state);
-            }
-        }
-    }
-}
-
 fn draw_notes(f: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == Panel::Notes;
     let editing = app.notes_editing;
@@ -466,7 +280,6 @@ fn draw_notes(f: &mut Frame, app: &App, area: Rect) {
         .border_style(border_style);
 
     if app.file.notes.is_empty() {
-        // Empty state: show a hint paragraph so the panel has visible content.
         let hint = if focused || editing {
             "  press i to add a note"
         } else {
@@ -487,7 +300,6 @@ fn draw_notes(f: &mut Frame, app: &App, area: Rect) {
         .enumerate()
         .map(|(i, note)| {
             if editing && i == app.notes_cursor {
-                // Show the live edit buffer with a block cursor indicator.
                 let buf = format!("  {} █", app.notes_edit_buffer);
                 ListItem::new(buf).style(Style::default().fg(Color::Yellow))
             } else {
@@ -531,7 +343,7 @@ fn draw_notes(f: &mut Frame, app: &App, area: Rect) {
 fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
     let (total, billable, non_billable) = app.summary();
 
-    let edit_hints = app.edit.as_ref().map(edit_summary_hints);
+    let edit_hints = app.edit.as_ref().map(form_hints);
     let notes_hints;
     let hints = if let Some(h) = &edit_hints {
         h.as_str()
@@ -545,12 +357,15 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
         );
         notes_hints.as_str()
     } else {
-        "q:Quit  Tab:Focus  ↑↓:Nav  Enter/Space:Expand  e:Expand All  c:Collapse All  E:ExtEdit  n:New  x:Delete  s:Save  a/w/d:Date  L:Live  W:Watch"
+        "q:Quit  Tab:Focus  ↑↓:Nav  Enter:Edit  n:New  p:Switch  u:Undo  x:Delete  s:Save  E:ExtEdit  L:Live  W:Watch  a/w/d:Date"
     };
 
-    let mut status_spans = vec![
-        Span::raw(if app.dirty { " *" } else { "  " }),
-    ];
+    let mut status_spans = vec![];
+    if app.persist_failed {
+        status_spans.push(Span::styled(" ! ", Style::default().fg(Color::Red)));
+    } else {
+        status_spans.push(Span::raw("   "));
+    }
     if app.watch.enabled() {
         status_spans.push(Span::styled("W● ", Style::default().fg(Color::Cyan)));
     }
