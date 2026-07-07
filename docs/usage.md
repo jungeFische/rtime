@@ -41,7 +41,7 @@ If the file has **no time entries** — an empty `{}`, notes only, or day keys w
 - Project and account blank on a fresh sheet; `billable: true`
 - Start/end from the current time rounded to the nearest 15 minutes, plus an 8-hour span
 
-The seed is **in memory only**. In the TUI the dirty indicator (`*`) appears until you save with `s`. With `--plain`, the seeded entry is included in that run's output; nothing is written to disk.
+The seed is written to disk automatically when the TUI starts (write-through save). With `--plain`, the seeded entry is included in that run's output only.
 
 ---
 
@@ -270,73 +270,47 @@ Filters are auto-populated from the data — every unique tag and project found 
 
 ### Editing
 
-There are two ways to edit the timesheet from the TUI:
+Changes are saved to disk automatically when you save an entry, delete, toggle live tracking, or edit notes. The `s` key still flushes manually; `!` in the summary bar means the last save failed.
 
-#### Adding a new entry (creation flow)
+#### Entry form (create and edit)
 
-Press `n` with focus on the Entries panel. This opens a guided, field-by-field **creation flow** that reuses the same edit overlay as inline editing.
+Press `n` to create a new entry or `Enter` on an entry row to edit. Both open the **entry form** below the days table — all fields visible at once.
 
-- If a day row is selected, that day's date is pre-filled (editable).
-- Otherwise, today's date is pre-filled.
+**New entry (`n`):**
 
-The flow walks through nine fields in order: **Date → Start → End → Break → Billable → Project → Account → Description → Tags**.
+- Clones project, account, billable, description, and tags from the selected entry, or the last entry of that day, or the last entry in the file.
+- Start time is set to now (rounded to 15 minutes); end defaults to start + 8 hours.
+- Form opens with focus on **Project** so you can type the new project immediately.
+- `Ctrl+S` or `Enter` on the **Tags** field saves and writes to disk.
 
-**Default values** for a new entry:
+**Edit existing entry (`Enter` on a row):**
 
-| Field | Default |
-|-------|---------|
-| Date | Today, or the selected day if a day row is highlighted |
-| Start / End | Current time rounded to the nearest 15 minutes, plus 8 hours |
-| Break | `0` |
-| Project, account, billable, tags | Copied from the chronologically last entry in the file |
-| Description | Empty |
+- Opens the form with a snapshot of the entry; nothing is written until you save.
+- **Date** is editable — move an entry to another day by changing the date and saving.
 
-On an empty timesheet, project and account start blank and billable defaults to `true`.
+**Form keys:**
 
-**Draft semantics** — the entry is not committed until you finish the flow:
+| Key | Action |
+|-----|--------|
+| `↑` / `↓` / `Tab` / `Shift+Tab` | Move between fields |
+| Field-specific keys | Same as before (time stepper, list pickers, tag toggles) |
+| `Ctrl+S` | Save entry and write to disk |
+| `Enter` | On Tags: save; other fields: move to next field |
+| `Esc` | Discard (creation: remove draft; edit: restore original). Press `Esc` twice if modified. |
 
-- In-memory changes during creation do **not** set the dirty flag (`*`) until you complete the last step.
-- `Esc` **discards** the draft entry. If the draft was the only entry on a newly created day, that day is removed from the model.
-- `Tab` / `Shift+Tab` — commit the current field and move to the next / previous field. During creation, `Shift+Tab` from **Start** goes back to **Date** (instead of wrapping to Tags).
-- `Enter` — commit the current field and stay on it.
-- On the **Tags** field, `Tab` **finishes** the entry and marks the timesheet dirty.
+**Quick actions:**
 
-**Date field** — type a date in `YYYY-MM-DD` format, then press `Tab` or `Enter` to confirm. Confirming a date that is not yet in the YAML creates that day automatically, expands it in the accordion, and selects the new entry. If the chosen date is hidden by the active date filter (`This week` or `Today`), a warning appears in the messages panel — press `a` to show all dates.
+| Key | Action |
+|-----|--------|
+| `n` | New entry (form on Project) |
+| `p` | Switch project: end live entry, start new live entry, form on Project |
+| `x` | Delete selected entry (saved immediately) |
+| `u` | Undo last delete |
+| `L` | Toggle live tracking on selected entry |
 
-Save (`s`), external editor (`E`), and file-watcher reload are blocked while the creation overlay is open.
+Tags appear in the Description column as `[tag1,tag2]` and in the form's Tags field.
 
-#### Inline field editing
-
-1. Expand a day with `Enter` or `Space` (or use `e` to expand all days)
-2. Select an entry row and press `Enter` to edit its fields
-3. A field-specific overlay appears at the bottom of the entries panel
-4. Edit the value, then:
-   - `Enter` — save the field and exit edit mode
-   - `Tab` / `Shift+Tab` — save and move to the next / previous field
-   - `Esc` — cancel without saving (in project/tag sub-modes, returns to the list first)
-
-Editable fields when editing an existing entry: start, end, break, billable, project, account, description, tags. (The date field is only available during creation.)
-
-Field-specific controls:
-
-| Field | Widget | Keys |
-|-------|--------|------|
-| Date (creation only) | Text input (`YYYY-MM-DD`) | Type date, `Tab`/`Enter` confirm |
-| Start / End | Time stepper (`[HH]:MM`) | `←`/`→` switch hour/minute, `↑`/`↓` adjust (+5 min; Shift: +1 min), `0-9` type digits |
-| Break | Minute stepper | `↑`/`↓` adjust (+5 min; Shift: +1 min), `0-9` type digits |
-| Billable | Yes/No toggle | `Space` or arrow keys toggle |
-| Project / Account / Description | Scrollable list of known values | `↑`/`↓` select, `a` add a new/custom value, `Enter` save |
-| Tags | Checkbox multi-select | `↑`/`↓` navigate, `Space` toggle, `a` add new tag, `Enter` save |
-
-The summary bar shows context-specific key hints while editing. During creation, the overlay title reads **Creating Entry** and the Esc hint reads **Discard & cancel**; on the Tags field, Tab is labeled **Finish & save**.
-
-Additional entry keys:
-
-- `n` — start the creation flow for a new entry
-- `x` — delete the selected entry
-- `s` — write changes to disk
-
-A `*` in the summary bar indicates unsaved changes. Pressing `q` with unsaved changes requires a second `q` to confirm quitting without saving.
+File-watcher reload is deferred while the form is open. External editor (`E`) is always available.
 
 #### File watcher
 
@@ -345,9 +319,8 @@ Use `--watch` (or `-w`) at startup, or press `W` during the session, to enable a
 When watch mode is active, a `W●` indicator appears in the summary bar.
 
 - Changes are detected via file modification time, with a short debounce to handle multi-step editor saves.
-- If you have unsaved in-memory edits (`*`), external changes are not applied automatically — a warning appears in the messages panel instead.
-- Saving with `s` does not trigger a spurious reload.
-- Inline field editing is not interrupted; reload is deferred until edit mode ends.
+- Reload is deferred while the entry form is open.
+- Saving does not trigger a spurious reload.
 
 #### External editor
 

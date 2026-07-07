@@ -6,7 +6,7 @@ use chrono::NaiveDate;
 use chrono::NaiveTime;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimeEntry {
     pub project: String,
     pub account: String,

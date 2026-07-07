@@ -9,7 +9,8 @@ use ratatui::{
 use crate::watcher::WatchEvent;
 
 use super::{
-    App, AppMessageKind, DateFilter, DisplayRow, EditWidget, FieldNavDirection, Panel, draw,
+    edit::EditField,
+    App, AppMessageKind, DateFilter, DisplayRow, Panel, draw,
 };
 
 pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
@@ -51,16 +52,11 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                             app.start_notes_edit();
                         }
                         KeyCode::Char('a') => {
-                            // move cursor past the last note to create a new one
                             app.notes_cursor = app.file.notes.len();
                             app.start_notes_edit();
                         }
-                        // let q / s / Tab / Esc fall through to global handlers
                         _ => {}
                     }
-                    // Only continue for non-global keys; Tab and q must still
-                    // reach the handlers below, so we do NOT blanket-continue here.
-                    // Instead, skip the rest of the match for keys we handled above.
                     if matches!(
                         key.code,
                         KeyCode::Up
@@ -89,16 +85,14 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                     }
                 }
 
-                // `q` and Ctrl-C always quit (with unsaved-changes guard)
                 if key.code == KeyCode::Char('q')
                     || (key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL))
                 {
-                    if app.dirty && !app.quit_pending {
-                        app.quit_pending = true;
+                    if app.persist_failed {
                         app.push_app_message(
                             AppMessageKind::Warning,
-                            "Unsaved changes — press q again to quit",
+                            "Last save failed — fix and press s before quitting",
                         );
                         continue;
                     }
@@ -106,8 +100,6 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                 }
 
                 match key.code {
-                KeyCode::Esc => return Ok(()),
-
                 KeyCode::Tab | KeyCode::BackTab => {
                     app.focus = app.next_focus(key.code == KeyCode::BackTab);
                 }
@@ -199,14 +191,7 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
 
                 KeyCode::Char('E') => {
                     if app.focus == Panel::Entries {
-                        if app.dirty {
-                            app.push_app_message(
-                                AppMessageKind::Warning,
-                                "Unsaved changes — save first (s) or quit without saving (q)",
-                            );
-                        } else {
-                            app.open_external_editor(terminal);
-                        }
+                        app.open_external_editor(terminal);
                     }
                 }
 
@@ -218,8 +203,14 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
 
                 KeyCode::Char('s') => {
                     match app.save() {
-                        Ok(()) => app.push_app_message(AppMessageKind::Info, "Saved"),
-                        Err(e) => app.push_app_message(AppMessageKind::Error, format!("Save failed: {e}")),
+                        Ok(()) => {
+                            app.push_app_message(AppMessageKind::Info, "Saved");
+                            app.persist_failed = false;
+                        }
+                        Err(e) => {
+                            app.push_app_message(AppMessageKind::Error, format!("Save failed: {e}"));
+                            app.persist_failed = true;
+                        }
                     }
                 }
 
@@ -229,6 +220,18 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                             .selected_day()
                             .unwrap_or_else(|| chrono::Local::now().date_naive());
                         app.add_entry_and_start_edit(date);
+                    }
+                }
+
+                KeyCode::Char('p') => {
+                    if app.focus == Panel::Entries {
+                        app.switch_project();
+                    }
+                }
+
+                KeyCode::Char('u') => {
+                    if app.focus == Panel::Entries {
+                        app.undo_delete();
                     }
                 }
 
@@ -281,35 +284,79 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
         return;
     }
 
-    if key.code == KeyCode::Enter {
-        if let Some(edit) = &mut app.edit
-            && matches!(edit.widget, EditWidget::TagSelect { add_input: Some(_), .. }) {
-                edit.widget.handle_key(key, event);
-                return;
-            }
-        app.commit_edit_field(FieldNavDirection::Stay);
+    if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        app.save_edit();
         return;
     }
 
-    if matches!(
-        key.code,
-        KeyCode::Tab | KeyCode::BackTab
-    )
+    if key.code == KeyCode::Enter {
+        if let Some(edit) = &mut app.edit
+            && matches!(edit.widget, super::FieldWidget::TagSelect { add_input: Some(_), .. }) {
+                edit.widget.handle_key(key, event);
+                return;
+            }
+        if let Some(edit) = &app.edit {
+            if edit.focus == EditField::Tags {
+                app.save_edit();
+            } else if let Some(mut session) = app.edit.take() {
+                session.move_focus(app, 1);
+                app.edit = Some(session);
+            }
+        }
+        return;
+    }
+
+    if matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
         && let Some(edit) = &mut app.edit {
             edit.widget.flush_submode_input();
         }
 
     match key.code {
         KeyCode::Tab => {
-            if key.modifiers.contains(KeyModifiers::SHIFT) {
-                app.commit_edit_field(FieldNavDirection::Prev);
+            let delta = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                -1
             } else {
-                app.commit_edit_field(FieldNavDirection::Next);
+                1
+            };
+            if let Some(mut session) = app.edit.take() {
+                session.move_focus(app, delta);
+                app.edit = Some(session);
             }
             return;
         }
         KeyCode::BackTab => {
-            app.commit_edit_field(FieldNavDirection::Prev);
+            if let Some(mut session) = app.edit.take() {
+                session.move_focus(app, -1);
+                app.edit = Some(session);
+            }
+            return;
+        }
+        KeyCode::Up => {
+            if let Some(edit) = &app.edit
+                && edit.widget.in_submode() {
+                    if let Some(edit) = &mut app.edit {
+                        edit.widget.handle_key(key, event);
+                    }
+                    return;
+                }
+            if let Some(mut session) = app.edit.take() {
+                session.move_focus(app, -1);
+                app.edit = Some(session);
+            }
+            return;
+        }
+        KeyCode::Down => {
+            if let Some(edit) = &app.edit
+                && edit.widget.in_submode() {
+                    if let Some(edit) = &mut app.edit {
+                        edit.widget.handle_key(key, event);
+                    }
+                    return;
+                }
+            if let Some(mut session) = app.edit.take() {
+                session.move_focus(app, 1);
+                app.edit = Some(session);
+            }
             return;
         }
         _ => {}
