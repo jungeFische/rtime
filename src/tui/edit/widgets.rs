@@ -228,9 +228,9 @@ impl FieldWidget {
                 if add_input.is_some() {
                     "Esc:Back  Enter/Tab:Add tag"
                 } else if active {
-                    "↑↓:Nav  Space:Toggle  a:Add  Esc:Done"
+                    "↑↓:Nav  Space:Toggle  a:Add  Enter:Save  Esc:Done"
                 } else {
-                    "Enter:Edit tags"
+                    "Space:Toggle  a:Add  Enter:Save"
                 }
             }
         }

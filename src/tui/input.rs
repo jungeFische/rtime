@@ -8,7 +8,7 @@ use ratatui::{
 
 use crate::watcher::WatchEvent;
 
-use super::{App, AppMessageKind, DateFilter, DisplayRow, Panel, draw};
+use super::{edit::EditField, App, AppMessageKind, DateFilter, DisplayRow, Panel, draw};
 
 pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
     const POLL_MS: u64 = 200;
@@ -315,7 +315,9 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
                 return;
             }
         if let Some(edit) = &app.edit {
-            if edit.active {
+            if edit.focus == EditField::Tags {
+                app.save_edit();
+            } else if edit.active {
                 // Accept the current value/selection and move on; move_focus
                 // syncs the widget into the draft and clears `active`.
                 if let Some(mut session) = app.edit.take() {
@@ -618,7 +620,7 @@ mod edit_navigation_tests {
     }
 
     #[test]
-    fn enter_on_tags_field_deactivates_instead_of_saving() {
+    fn enter_on_tags_field_saves_form() {
         let mut app = app_with_entry();
         app.start_edit_by_index(DATE, 0);
         let mut session = app.edit.take().expect("edit open");
@@ -626,15 +628,8 @@ mod edit_navigation_tests {
         session.reload_widget(&app);
         app.edit = Some(session);
 
-        send(&mut app, KeyCode::Enter); // activate the tag picker
-        assert!(app.edit.as_ref().unwrap().active);
-
-        send(&mut app, KeyCode::Enter); // Tags has no "next" field, so this just deactivates
-
-        let edit = app.edit.as_ref().unwrap();
-        assert!(!edit.active);
-        assert_eq!(edit.focus, EditField::Tags);
-        assert!(app.edit.is_some(), "Enter on Tags must not silently save the form");
+        send(&mut app, KeyCode::Enter);
+        assert!(app.edit.is_none(), "Enter on Tags should save the form");
     }
 
     #[test]
