@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-07-07
+
+### Added
+- replace edit overlay with full-form editor panel
+- allow RTIME_FILE as fallback input path
+
 ## [0.2.0] - 2026-06-29
 
 ### ⚙️ Miscellaneous
