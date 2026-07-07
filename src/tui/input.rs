@@ -280,6 +280,24 @@ fn is_widget_shortcut_key(code: KeyCode) -> bool {
         || matches!(code, KeyCode::Char(c) if c.is_ascii_digit() || c == 'a' || c == ' ')
 }
 
+fn is_edit_save_shortcut(key: &event::KeyEvent) -> bool {
+    if key.code != KeyCode::Char('s') {
+        return false;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        key.modifiers.contains(KeyModifiers::CONTROL)
+            || key.modifiers.contains(KeyModifiers::SUPER)
+            || key.modifiers.contains(KeyModifiers::META)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        key.modifiers.contains(KeyModifiers::CONTROL)
+    }
+}
+
 fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
     if key.code == KeyCode::Esc {
         if let Some(edit) = &mut app.edit {
@@ -301,7 +319,7 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
         edit.discard_pending = false;
     }
 
-    if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+    if is_edit_save_shortcut(key) {
         app.save_edit();
         return;
     }
@@ -506,7 +524,11 @@ mod edit_navigation_tests {
     }
 
     fn send(app: &mut App, code: KeyCode) {
-        let ke = event::KeyEvent::new(code, KeyModifiers::NONE);
+        send_with_modifiers(app, code, KeyModifiers::NONE);
+    }
+
+    fn send_with_modifiers(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        let ke = event::KeyEvent::new(code, modifiers);
         handle_edit_key(app, &ke, &Event::Key(ke));
     }
 
@@ -686,5 +708,26 @@ mod edit_navigation_tests {
         };
         assert_ne!(after_space, after_up);
         assert_eq!(app.edit.as_ref().unwrap().focus, EditField::Billable);
+    }
+
+    #[test]
+    fn ctrl_s_saves_edit_session() {
+        let mut app = app_with_entry();
+        app.start_edit_by_index(DATE, 0);
+
+        send_with_modifiers(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+
+        assert!(app.edit.is_none(), "save should close the edit session");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cmd_s_saves_edit_session_on_macos() {
+        let mut app = app_with_entry();
+        app.start_edit_by_index(DATE, 0);
+
+        send_with_modifiers(&mut app, KeyCode::Char('s'), KeyModifiers::SUPER);
+
+        assert!(app.edit.is_none(), "save should close the edit session");
     }
 }

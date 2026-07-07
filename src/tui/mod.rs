@@ -4,6 +4,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use chrono::Local;
+#[cfg(target_os = "macos")]
+use ratatui::crossterm::{
+    event::{KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags},
+    execute,
+};
 use ratatui::widgets::TableState;
 
 use crate::edit::collect_entry_metadata;
@@ -87,7 +92,14 @@ impl App {
 
 pub fn run(file: TimesheetFile, path: PathBuf, watch: bool, seeded: bool) -> io::Result<()> {
     let mut terminal = ratatui::init();
+    #[cfg(target_os = "macos")]
+    let _ = execute!(
+        std::io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
     let result = input::run_loop(&mut terminal, App::new(file, path, watch, seeded));
+    #[cfg(target_os = "macos")]
+    let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     ratatui::restore();
     result
 }
