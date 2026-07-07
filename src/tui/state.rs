@@ -376,13 +376,7 @@ impl App {
         }
         self.notes_editing = false;
         self.notes_edit_buffer.clear();
-        if let Err(e) = self.persist() {
-            self.push_app_message(
-                AppMessageKind::Error,
-                format!("Save failed: {e}"),
-            );
-            self.persist_failed = true;
-        }
+        self.persist_and_report();
     }
 
     /// Discard any in-progress notes edit without mutating the notes list.
@@ -653,13 +647,13 @@ impl App {
         let removed = entries[entry_index].clone();
         self.undo_slot = Some((date, entry_index, removed));
 
-        if let Some((live_date, live_idx)) = self.live_entry {
-            if live_date == date {
-                if live_idx == entry_index {
-                    self.live_entry = None;
-                } else if live_idx > entry_index {
-                    self.live_entry = Some((date, live_idx - 1));
-                }
+        if let Some((live_date, live_idx)) = self.live_entry
+            && live_date == date
+        {
+            if live_idx == entry_index {
+                self.live_entry = None;
+            } else if live_idx > entry_index {
+                self.live_entry = Some((date, live_idx - 1));
             }
         }
         if let Some(entries) = self.file.days.get_mut(&date) {
@@ -673,13 +667,7 @@ impl App {
         self.refresh_metadata();
         self.recompute();
         self.clamp_selections();
-        if let Err(e) = self.persist() {
-            self.push_app_message(
-                AppMessageKind::Error,
-                format!("Save failed: {e}"),
-            );
-            self.persist_failed = true;
-        }
+        self.persist_and_report();
     }
 
     pub(crate) fn undo_delete(&mut self) {
@@ -689,17 +677,19 @@ impl App {
         let entries = self.file.days.entry(date).or_default();
         let insert_at = index.min(entries.len());
         entries.insert(insert_at, entry);
+        // Deleting shifted any later live entry down; restoring shifts it back.
+        if let Some((live_date, live_idx)) = self.live_entry
+            && live_date == date
+            && live_idx >= insert_at
+        {
+            self.live_entry = Some((date, live_idx + 1));
+        }
         self.expanded_days.insert(date);
         self.refresh_metadata();
         self.recompute();
         self.select_collapsed_entry(date, insert_at);
-        if let Err(e) = self.persist() {
-            self.push_app_message(
-                AppMessageKind::Error,
-                format!("Save failed: {e}"),
-            );
-            self.persist_failed = true;
-        } else {
+        self.persist_and_report();
+        if !self.persist_failed {
             self.push_app_message(AppMessageKind::Info, "Restored deleted entry");
         }
     }
@@ -894,15 +884,27 @@ impl App {
         }
     }
 
+    /// Write-through save. If an external change is pending (reload is
+    /// deferred while the form is open), the in-app mutation wins: skipping
+    /// the write here would let the deferred reload silently drop the user's
+    /// change, so we overwrite and warn instead.
     pub(crate) fn persist(&mut self) -> io::Result<()> {
         if self.watch.has_unacknowledged_change() {
             self.push_app_message(
                 AppMessageKind::Warning,
-                "Disk changed externally — reload pending; save skipped",
+                "Disk changed externally — overwritten by in-app change",
             );
-            return Ok(());
         }
         self.save_to_disk()
+    }
+
+    /// Persist and surface failures in the message log; sets `persist_failed`
+    /// so the summary bar shows `!` and quitting is blocked until a manual save.
+    pub(crate) fn persist_and_report(&mut self) {
+        if let Err(e) = self.persist() {
+            self.push_app_message(AppMessageKind::Error, format!("Save failed: {e}"));
+            self.persist_failed = true;
+        }
     }
 
     pub(crate) fn save(&mut self) -> io::Result<()> {
@@ -926,17 +928,17 @@ impl App {
     }
 
     fn clone_source_for_new_entry(&self, date: NaiveDate) -> TimeEntry {
-        if let Some(sel) = self.collapsed_table_state.selected() {
-            if let Some(DisplayRow::Entry(ri)) = self.display_rows.get(sel) {
-                let row = &self.filtered_rows[*ri];
-                if let Some(entry) = self
-                    .file
-                    .days
-                    .get(&row.date)
-                    .and_then(|e| e.get(row.entry_index))
-                {
-                    return entry.clone();
-                }
+        if let Some(sel) = self.collapsed_table_state.selected()
+            && let Some(DisplayRow::Entry(ri)) = self.display_rows.get(sel)
+        {
+            let row = &self.filtered_rows[*ri];
+            if let Some(entry) = self
+                .file
+                .days
+                .get(&row.date)
+                .and_then(|e| e.get(row.entry_index))
+            {
+                return entry.clone();
             }
         }
         last_entry_on_date(&self.file, date)
@@ -973,7 +975,7 @@ impl App {
 
     pub(crate) fn switch_project(&mut self) {
         let now = Local::now().time();
-        if let Some((live_date, live_idx)) = self.live_entry {
+        let (date, source) = if let Some((live_date, live_idx)) = self.live_entry {
             self.write_live_end_time(live_date, live_idx);
             self.live_entry = None;
             let source = self
@@ -983,38 +985,19 @@ impl App {
                 .and_then(|e| e.get(live_idx))
                 .cloned()
                 .unwrap_or_else(|| default_new_entry(&self.file, now));
-            if let Err(e) = self.persist() {
-                self.push_app_message(
-                    AppMessageKind::Error,
-                    format!("Save failed: {e}"),
-                );
-                self.persist_failed = true;
-            }
-            let _today = Local::now().date_naive();
-            let date = live_date;
-            let mut entry = clone_entry_for_new(&source, now, true);
-            entry.project.clear();
-            let entries = self.file.days.entry(date).or_default();
-            entries.push(entry.clone());
-            let entry_index = entries.len() - 1;
-            self.live_entry = Some((date, entry_index));
-            self.refresh_metadata();
-            self.recompute();
-            self.select_collapsed_entry(date, entry_index);
-            let (session, warn) =
-                EditSession::new_create(self, date, entry_index, entry, EditField::Project);
-            if let Some(msg) = warn {
-                self.push_app_message(AppMessageKind::Warning, msg);
-            }
-            self.edit = Some(session);
-            return;
-        }
+            self.persist_and_report();
+            // The new live entry starts now, so it belongs to today even if
+            // the previous live entry was started on an earlier day.
+            (Local::now().date_naive(), source)
+        } else {
+            let date = self
+                .selected_day()
+                .unwrap_or_else(|| Local::now().date_naive());
+            (date, self.clone_source_for_new_entry(date))
+        };
 
-        let date = self
-            .selected_day()
-            .unwrap_or_else(|| Local::now().date_naive());
-        let source = self.clone_source_for_new_entry(date);
         let mut entry = clone_entry_for_new(&source, now, true);
+        entry.project.clear();
         let entries = self.file.days.entry(date).or_default();
         entries.push(entry.clone());
         let entry_index = entries.len() - 1;
@@ -1040,8 +1023,14 @@ impl App {
                 self.expanded_days.remove(&date);
             }
         }
-        if self.live_entry == Some((date, entry_index)) {
-            self.live_entry = None;
+        if let Some((live_date, live_idx)) = self.live_entry
+            && live_date == date
+        {
+            if live_idx == entry_index {
+                self.live_entry = None;
+            } else if live_idx > entry_index {
+                self.live_entry = Some((date, live_idx - 1));
+            }
         }
     }
 
@@ -1243,13 +1232,7 @@ impl App {
         self.last_auto_save = Instant::now();
         self.recompute();
         self.push_app_message(AppMessageKind::Info, "Live tracking on");
-        if let Err(e) = self.persist() {
-            self.push_app_message(
-                AppMessageKind::Error,
-                format!("Save failed: {e}"),
-            );
-            self.persist_failed = true;
-        }
+        self.persist_and_report();
     }
 
     fn stop_live_tracking(&mut self) {
@@ -1259,29 +1242,23 @@ impl App {
         self.write_live_end_time(date, entry_index);
         self.recompute();
         self.push_app_message(AppMessageKind::Info, "Live tracking off");
-        if let Err(e) = self.persist() {
-            self.push_app_message(
-                AppMessageKind::Error,
-                format!("Save failed: {e}"),
-            );
-            self.persist_failed = true;
-        }
+        self.persist_and_report();
     }
 
     fn write_live_end_time(&mut self, date: NaiveDate, entry_index: usize) {
         let now_str = Local::now().format("%H:%M").to_string();
-        if let Some(entries) = self.file.days.get_mut(&date) {
-            if let Some(entry) = entries.get_mut(entry_index) {
-                entry.end_time = Some(now_str);
-            }
+        if let Some(entries) = self.file.days.get_mut(&date)
+            && let Some(entry) = entries.get_mut(entry_index)
+        {
+            entry.end_time = Some(now_str);
         }
     }
 
     fn restore_live_end_none(&mut self, date: NaiveDate, entry_index: usize) {
-        if let Some(entries) = self.file.days.get_mut(&date) {
-            if let Some(entry) = entries.get_mut(entry_index) {
-                entry.end_time = None;
-            }
+        if let Some(entries) = self.file.days.get_mut(&date)
+            && let Some(entry) = entries.get_mut(entry_index)
+        {
+            entry.end_time = None;
         }
     }
 
@@ -1296,6 +1273,11 @@ impl App {
     }
 
     pub(crate) fn maybe_auto_save(&mut self) {
+        // Don't flush while the form is open: a creation draft (e.g. from `p`)
+        // sits in the file with placeholder values until the user saves.
+        if self.edit.is_some() {
+            return;
+        }
         if self.live_entry.is_none() {
             return;
         }
@@ -1474,7 +1456,6 @@ mod bar_tests {
 
 #[cfg(test)]
 mod creation_flow_tests {
-    use std::path::PathBuf;
 
     use chrono::NaiveDate;
 
@@ -1490,7 +1471,7 @@ mod creation_flow_tests {
                 notes: vec![],
                 days: Default::default(),
             },
-            path: PathBuf::from("test.yaml"),
+            path: std::env::temp_dir().join("rtime_tui_test.yaml"),
             date_filter: DateFilter::All,
             active_tags: BTreeSet::new(),
             active_projects: BTreeSet::new(),
@@ -1521,7 +1502,7 @@ mod creation_flow_tests {
             messages_panel_width: 80,
             messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
             validation_summary: None,
-            watch: FileWatch::new(&PathBuf::from("test.yaml"), false),
+            watch: FileWatch::new(&std::env::temp_dir().join("rtime_tui_test.yaml"), false),
             live_entry: None,
             last_auto_save: Instant::now(),
         }
@@ -1617,7 +1598,7 @@ mod creation_flow_tests {
         assert!(entry.account.is_empty());
         assert!(entry.billable);
         assert!(entry.tags.is_empty());
-        assert_eq!(last_entry_defaults(&app.file).billable, true);
+        assert!(last_entry_defaults(&app.file).billable);
     }
 
     #[test]
@@ -1701,7 +1682,6 @@ mod creation_flow_tests {
 
 #[cfg(test)]
 mod edit_session_tests {
-    use std::path::PathBuf;
 
     use chrono::NaiveDate;
 
@@ -1737,7 +1717,7 @@ mod edit_session_tests {
             crate::edit::collect_entry_metadata(&file);
         let mut app = App {
             file,
-            path: PathBuf::from("test.yaml"),
+            path: std::env::temp_dir().join("rtime_tui_test.yaml"),
             date_filter: DateFilter::All,
             active_tags: all_tags.iter().cloned().collect(),
             active_projects: all_projects.iter().cloned().collect(),
@@ -1768,7 +1748,7 @@ mod edit_session_tests {
             messages_panel_width: 80,
             messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
             validation_summary: None,
-            watch: FileWatch::new(&PathBuf::from("test.yaml"), false),
+            watch: FileWatch::new(&std::env::temp_dir().join("rtime_tui_test.yaml"), false),
             live_entry: None,
             last_auto_save: Instant::now(),
         };
@@ -1814,7 +1794,6 @@ mod edit_session_tests {
 
 #[cfg(test)]
 mod quick_action_tests {
-    use std::path::PathBuf;
 
     use chrono::NaiveDate;
 
@@ -1850,7 +1829,7 @@ mod quick_action_tests {
             crate::edit::collect_entry_metadata(&file);
         let mut app = App {
             file,
-            path: PathBuf::from("test.yaml"),
+            path: std::env::temp_dir().join("rtime_tui_test.yaml"),
             date_filter: DateFilter::All,
             active_tags: all_tags.iter().cloned().collect(),
             active_projects: all_projects.iter().cloned().collect(),
@@ -1881,7 +1860,7 @@ mod quick_action_tests {
             messages_panel_width: 80,
             messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
             validation_summary: None,
-            watch: FileWatch::new(&PathBuf::from("test.yaml"), false),
+            watch: FileWatch::new(&std::env::temp_dir().join("rtime_tui_test.yaml"), false),
             live_entry: None,
             last_auto_save: Instant::now(),
         };
@@ -1893,12 +1872,16 @@ mod quick_action_tests {
             app.edit.as_ref().unwrap().focus,
             EditField::Project
         ));
+        let (live_date, live_idx) = app.live_entry.unwrap();
+        assert_eq!(
+            app.file.days[&live_date][live_idx].project, "",
+            "switch_project should clear the cloned project"
+        );
     }
 }
 
 #[cfg(test)]
 mod accordion_tests {
-    use std::path::PathBuf;
 
     use chrono::NaiveDate;
 
@@ -1918,7 +1901,7 @@ mod accordion_tests {
 
         let mut app = App {
             file,
-            path: PathBuf::from("test.yaml"),
+            path: std::env::temp_dir().join("rtime_tui_test.yaml"),
             date_filter: DateFilter::All,
             active_tags: all_tags.iter().cloned().collect(),
             active_projects: all_projects.iter().cloned().collect(),
@@ -1949,7 +1932,7 @@ mod accordion_tests {
             messages_panel_width: 80,
             messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
             validation_summary: None,
-            watch: FileWatch::new(&PathBuf::from("test.yaml"), false),
+            watch: FileWatch::new(&std::env::temp_dir().join("rtime_tui_test.yaml"), false),
             live_entry: None,
             last_auto_save: Instant::now(),
         };
@@ -2057,6 +2040,49 @@ mod accordion_tests {
         );
         app.toggle_live_tracking(DATE, 1);
         app.delete_entry_by_index(DATE, 0);
+        assert_eq!(app.live_entry, Some((DATE, 0)));
+    }
+
+    #[test]
+    fn undo_delete_restores_live_index() {
+        let mut app = test_app_with_day(
+            DATE,
+            vec![sample_entry(), TimeEntry {
+                project: "Q".into(),
+                account: "A".into(),
+                start: "13:00".into(),
+                end_time: Some("17:00".into()),
+                break_mins: 0,
+                billable: true,
+                description: String::new(),
+                tags: Vec::new(),
+            }],
+        );
+        app.toggle_live_tracking(DATE, 1);
+        app.delete_entry_by_index(DATE, 0);
+        assert_eq!(app.live_entry, Some((DATE, 0)));
+        app.undo_delete();
+        assert_eq!(app.live_entry, Some((DATE, 1)));
+        assert_eq!(app.file.days[&DATE][0].project, "P");
+    }
+
+    #[test]
+    fn remove_entry_at_adjusts_live_index() {
+        let mut app = test_app_with_day(
+            DATE,
+            vec![sample_entry(), TimeEntry {
+                project: "Q".into(),
+                account: "A".into(),
+                start: "13:00".into(),
+                end_time: Some("17:00".into()),
+                break_mins: 0,
+                billable: true,
+                description: String::new(),
+                tags: Vec::new(),
+            }],
+        );
+        app.toggle_live_tracking(DATE, 1);
+        app.remove_entry_at(DATE, 0);
         assert_eq!(app.live_entry, Some((DATE, 0)));
     }
 }

@@ -320,6 +320,7 @@ When watch mode is active, a `W●` indicator appears in the summary bar.
 
 - Changes are detected via file modification time, with a short debounce to handle multi-step editor saves.
 - Reload is deferred while the entry form is open.
+- If the file changes externally while a reload is deferred, the next in-app save wins: the external change is overwritten and a warning appears in the messages panel.
 - Saving does not trigger a spurious reload.
 
 #### External editor

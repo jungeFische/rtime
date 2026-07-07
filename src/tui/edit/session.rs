@@ -39,10 +39,7 @@ impl EditSession {
         let (widget, warn) = FieldWidget::for_field(
             focus,
             &draft,
-            &app.all_projects,
-            &app.all_tags,
-            &app.all_accounts,
-            &app.all_descriptions,
+            app,
             &date.format("%Y-%m-%d").to_string(),
             is_live,
         );
@@ -73,10 +70,7 @@ impl EditSession {
         let (widget, warn) = FieldWidget::for_field(
             focus,
             &draft,
-            &app.all_projects,
-            &app.all_tags,
-            &app.all_accounts,
-            &app.all_descriptions,
+            app,
             &date.format("%Y-%m-%d").to_string(),
             is_live,
         );
@@ -158,10 +152,7 @@ impl EditSession {
         let (widget, warn) = FieldWidget::for_field(
             self.focus,
             &self.draft,
-            &app.all_projects,
-            &app.all_tags,
-            &app.all_accounts,
-            &app.all_descriptions,
+            app,
             &self.date.format("%Y-%m-%d").to_string(),
             is_live,
         );
@@ -180,6 +171,8 @@ impl EditSession {
                 app.push_app_message(crate::tui::state::AppMessageKind::Error, err);
                 return;
             }
+            // Keep the days table in sync with the in-file draft.
+            app.recompute();
         }
 
         let new_focus = match delta {
@@ -210,9 +203,7 @@ impl EditSession {
     }
 
     pub(crate) fn save(&mut self, app: &mut App) -> Result<(), String> {
-        if let Err(err) = self.sync_widget_to_draft(app) {
-            return Err(err);
-        }
+        self.sync_widget_to_draft(app)?;
 
         match &self.mode {
             EditMode::Create => {
@@ -246,6 +237,14 @@ impl EditSession {
             }
         }
 
+        // The draft is applied; re-anchor the session so a retry after a
+        // failed persist doesn't move/remove the wrong entry.
+        self.mode = EditMode::Edit {
+            original: self.draft.clone(),
+            original_date: self.date,
+            original_index: self.entry_index,
+        };
+
         if self.draft.end_time.is_some()
             && app.live_entry == Some((self.date, self.entry_index))
         {
@@ -263,11 +262,8 @@ impl EditSession {
             );
         }
 
+        // The caller (`App::save_edit`) reports the returned error.
         if let Err(e) = app.persist() {
-            app.push_app_message(
-                crate::tui::state::AppMessageKind::Error,
-                format!("Save failed: {e}"),
-            );
             app.persist_failed = true;
             return Err(format!("Save failed: {e}"));
         }
@@ -326,9 +322,6 @@ impl EditSession {
     }
 
     pub(crate) fn overlap_warning(&self, app: &App) -> Option<String> {
-        if self.is_creating() {
-            return None;
-        }
         let mut entries = app.file.days.get(&self.date)?.clone();
         if self.entry_index < entries.len() {
             entries[self.entry_index] = self.draft.clone();
@@ -354,8 +347,6 @@ pub(crate) fn form_hints(session: &EditSession) -> String {
         "↑↓/Tab:Field  {field_hint}  Ctrl+S:Save  Esc:Discard{}",
         if session.discard_pending {
             " (Esc again)"
-        } else if session.modified {
-            ""
         } else {
             ""
         }

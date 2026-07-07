@@ -73,7 +73,7 @@ impl App {
         if seeded {
             let today = Local::now().date_naive();
             app.select_collapsed_entry(today, 0);
-            let _ = app.persist();
+            app.persist_and_report();
         } else if !app.display_rows.is_empty() {
             app.collapsed_table_state.select(Some(0));
         }
@@ -108,9 +108,12 @@ mod tests {
         let now = Local::now().time();
         crate::edit::seed_today_if_empty(&mut file, today, now);
 
-        let app = App::new(file, PathBuf::from("test.yaml"), false, true);
+        // Use a temp path: App::new persists the seed to disk.
+        let path = std::env::temp_dir().join("rtime_seed_persist_test.yaml");
+        let app = App::new(file, path.clone(), false, true);
         assert!(app.expanded_days.contains(&today));
         assert!(!app.display_rows.is_empty());
         assert!(!app.persist_failed);
+        let _ = std::fs::remove_file(&path);
     }
 }

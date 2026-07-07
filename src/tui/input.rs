@@ -284,6 +284,11 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
         return;
     }
 
+    // Any other key aborts a pending discard confirmation.
+    if let Some(edit) = &mut app.edit {
+        edit.discard_pending = false;
+    }
+
     if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
         app.save_edit();
         return;

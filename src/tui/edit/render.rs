@@ -82,19 +82,17 @@ pub(crate) fn draw_edit_form(f: &mut Frame, app: &App, area: Rect) {
     }
 
     let footer_area = rows[all_fields().len()];
-    let mut footer = session
-        .overlap_warning(app)
-        .unwrap_or_else(|| "Ctrl+S save · Esc discard".to_string());
-    if session.discard_pending {
-        footer = "Esc again to discard changes".to_string();
-    }
+    let overlap = session.overlap_warning(app);
+    let (footer, color) = if session.discard_pending {
+        ("Esc again to discard changes".to_string(), Color::DarkGray)
+    } else if let Some(warning) = overlap {
+        (warning, Color::Red)
+    } else {
+        ("Ctrl+S save · Esc discard".to_string(), Color::DarkGray)
+    };
     let footer_line = Line::from(Span::styled(
         format!(" {footer}"),
-        Style::default().fg(if session.overlap_warning(app).is_some() {
-            Color::Red
-        } else {
-            Color::DarkGray
-        }),
+        Style::default().fg(color),
     ));
     f.render_widget(Paragraph::new(footer_line), footer_area);
 }
@@ -257,13 +255,17 @@ fn draw_focused_field(
 }
 
 fn draw_text_input(f: &mut Frame, area: Rect, label: Span<'_>, input: &Input) {
-    const LABEL_COLS: u16 = 14;
-    let width = area.width.saturating_sub(LABEL_COLS + 1) as usize;
-    let scroll = input.visual_scroll(width.max(1));
-    let line = Line::from(vec![label, Span::raw(input.value())]);
-    let paragraph = Paragraph::new(line).scroll((0, scroll as u16));
-    f.render_widget(paragraph, area);
-    let x = area.x + LABEL_COLS + (input.visual_cursor().max(scroll) - scroll) as u16;
+    // " ▶ " prefix (3 cols) + 12-column padded label.
+    const LABEL_COLS: u16 = 15;
+    let [label_area, input_area] =
+        Layout::horizontal([Constraint::Length(LABEL_COLS), Constraint::Min(1)]).areas(area);
+    f.render_widget(Paragraph::new(Line::from(label)), label_area);
+
+    let width = input_area.width.max(1) as usize;
+    let scroll = input.visual_scroll(width);
+    let paragraph = Paragraph::new(input.value()).scroll((0, scroll as u16));
+    f.render_widget(paragraph, input_area);
+    let x = input_area.x + (input.visual_cursor().max(scroll) - scroll) as u16;
     if area.height > 0 {
         f.set_cursor_position((x, area.y));
     }

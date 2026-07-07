@@ -131,12 +131,18 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-fn format_description_cell(description: &str, tags: &[String]) -> String {
-    if tags.is_empty() {
-        description.to_string()
-    } else {
-        format!("{} [{}]", description, tags.join(","))
+fn description_cell(description: &str, tags: &[String]) -> Line<'static> {
+    let mut spans = vec![Span::raw(description.to_string())];
+    if !tags.is_empty() {
+        if !description.is_empty() {
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(
+            format!("[{}]", tags.join(",")),
+            Style::default().fg(Color::DarkGray),
+        ));
     }
+    Line::from(spans)
 }
 
 fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
@@ -210,7 +216,7 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     format!("  {} – {}", row.start, row.end_time)
                 };
-                let desc = format_description_cell(&row.description, &row.tags);
+                let desc = description_cell(&row.description, &row.tags);
                 Row::new(vec![
                     Cell::from(""),
                     Cell::from(time_range),
@@ -219,7 +225,7 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
                     Cell::from(bill).style(bill_style),
                     Cell::from(row.project.clone()),
                     Cell::from(row.account.clone()),
-                    Cell::from(desc).style(Style::default().fg(Color::DarkGray)),
+                    Cell::from(desc),
                 ])
                 .style(row_style)
             }

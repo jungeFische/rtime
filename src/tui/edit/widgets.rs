@@ -56,10 +56,7 @@ impl FieldWidget {
     pub(crate) fn for_field(
         field: EditField,
         entry: &crate::model::TimeEntry,
-        all_projects: &[String],
-        all_tags: &[String],
-        all_accounts: &[String],
-        all_descriptions: &[String],
+        app: &crate::tui::state::App,
         date_str: &str,
         is_live: bool,
     ) -> (Self, Option<String>) {
@@ -109,13 +106,13 @@ impl FieldWidget {
                 },
                 None,
             ),
-            EditField::Project => (Self::list_select(all_projects, &entry.project), None),
-            EditField::Account => (Self::list_select(all_accounts, &entry.account), None),
+            EditField::Project => (Self::list_select(&app.all_projects, &entry.project), None),
+            EditField::Account => (Self::list_select(&app.all_accounts, &entry.account), None),
             EditField::Description => {
-                (Self::list_select(all_descriptions, &entry.description), None)
+                (Self::list_select(&app.all_descriptions, &entry.description), None)
             }
             EditField::Tags => {
-                let mut items: Vec<String> = all_tags.to_vec();
+                let mut items: Vec<String> = app.all_tags.to_vec();
                 for tag in &entry.tags {
                     if !items.iter().any(|t| t == tag) {
                         items.push(tag.clone());
