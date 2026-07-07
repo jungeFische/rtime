@@ -8,10 +8,7 @@ use ratatui::{
 
 use crate::watcher::WatchEvent;
 
-use super::{
-    edit::EditField,
-    App, AppMessageKind, DateFilter, DisplayRow, Panel, draw,
-};
+use super::{App, AppMessageKind, DateFilter, DisplayRow, Panel, draw};
 
 pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
     const POLL_MS: u64 = 200;
@@ -273,13 +270,28 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
     }
 }
 
+/// Keys that a widget consumes directly even before the field is explicitly
+/// activated (digits, time-segment switching, the billable toggle, the
+/// "custom value"/"add tag" shortcut). Pressing one of these implicitly
+/// activates the field so a follow-up arrow key keeps affecting the widget
+/// instead of moving focus.
+fn is_widget_shortcut_key(code: KeyCode) -> bool {
+    matches!(code, KeyCode::Left | KeyCode::Right)
+        || matches!(code, KeyCode::Char(c) if c.is_ascii_digit() || c == 'a' || c == ' ')
+}
+
 fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
     if key.code == KeyCode::Esc {
-        if let Some(edit) = &mut app.edit
-            && edit.widget.in_submode() {
+        if let Some(edit) = &mut app.edit {
+            if edit.widget.in_submode() {
                 edit.widget.cancel_submode();
                 return;
             }
+            if edit.active {
+                edit.active = false;
+                return;
+            }
+        }
         app.cancel_edit();
         return;
     }
@@ -295,15 +307,27 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
     }
 
     if key.code == KeyCode::Enter {
+        // Committing a typed tag name is a nested action that stays within
+        // the (already active) Tags field rather than advancing focus.
         if let Some(edit) = &mut app.edit
             && matches!(edit.widget, super::FieldWidget::TagSelect { add_input: Some(_), .. }) {
                 edit.widget.handle_key(key, event);
                 return;
             }
         if let Some(edit) = &app.edit {
-            if edit.focus == EditField::Tags {
-                app.save_edit();
+            if edit.active {
+                // Accept the current value/selection and move on; move_focus
+                // syncs the widget into the draft and clears `active`.
+                if let Some(mut session) = app.edit.take() {
+                    session.move_focus(app, 1);
+                    app.edit = Some(session);
+                }
+            } else if edit.widget.supports_activation() {
+                if let Some(edit) = &mut app.edit {
+                    edit.active = true;
+                }
             } else if let Some(mut session) = app.edit.take() {
+                // Date field: no activation concept, Enter just advances.
                 session.move_focus(app, 1);
                 app.edit = Some(session);
             }
@@ -336,30 +360,17 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
             }
             return;
         }
-        KeyCode::Up => {
-            if let Some(edit) = &app.edit
-                && edit.widget.in_submode() {
-                    if let Some(edit) = &mut app.edit {
-                        edit.widget.handle_key(key, event);
-                    }
-                    return;
+        KeyCode::Up | KeyCode::Down => {
+            let active = app.edit.as_ref().is_some_and(|e| e.active);
+            if active {
+                if let Some(edit) = &mut app.edit {
+                    edit.widget.handle_key(key, event);
                 }
-            if let Some(mut session) = app.edit.take() {
-                session.move_focus(app, -1);
-                app.edit = Some(session);
+                return;
             }
-            return;
-        }
-        KeyCode::Down => {
-            if let Some(edit) = &app.edit
-                && edit.widget.in_submode() {
-                    if let Some(edit) = &mut app.edit {
-                        edit.widget.handle_key(key, event);
-                    }
-                    return;
-                }
+            let delta = if key.code == KeyCode::Up { -1 } else { 1 };
             if let Some(mut session) = app.edit.take() {
-                session.move_focus(app, 1);
+                session.move_focus(app, delta);
                 app.edit = Some(session);
             }
             return;
@@ -368,6 +379,9 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
     }
 
     if let Some(edit) = &mut app.edit {
+        if !edit.active && edit.widget.supports_activation() && is_widget_shortcut_key(key.code) {
+            edit.active = true;
+        }
         edit.widget.handle_key(key, event);
     }
 }
@@ -387,5 +401,270 @@ fn handle_notes_edit_key(app: &mut App, code: KeyCode) {
             app.cancel_notes_edit();
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod edit_navigation_tests {
+    use std::collections::{BTreeSet, HashSet};
+    use std::time::Instant;
+
+    use chrono::NaiveDate;
+    use ratatui::widgets::TableState;
+
+    use crate::model::{TimeEntry, TimesheetFile};
+    use crate::tui::edit::{EditField, FieldWidget};
+    use crate::watcher::FileWatch;
+
+    use super::*;
+
+    const DATE: NaiveDate = match NaiveDate::from_ymd_opt(2026, 6, 24) {
+        Some(d) => d,
+        None => panic!("invalid test date"),
+    };
+
+    fn sample_entry() -> TimeEntry {
+        TimeEntry {
+            project: "Alpha".into(),
+            account: "A".into(),
+            start: "09:00".into(),
+            end_time: Some("12:00".into()),
+            break_mins: 0,
+            billable: true,
+            description: "Work".into(),
+            tags: vec!["ops".into()],
+        }
+    }
+
+    fn app_with_entry() -> App {
+        let mut file = TimesheetFile {
+            notes: vec![],
+            days: Default::default(),
+        };
+        file.days.insert(DATE, vec![sample_entry()]);
+        // A second, unrelated entry so the Project list has more than one
+        // known value to navigate through (refresh_metadata derives
+        // `all_projects` from the file, so this must be real entry data).
+        let other_date = DATE - chrono::Duration::days(1);
+        file.days.insert(
+            other_date,
+            vec![TimeEntry {
+                project: "Beta".into(),
+                ..sample_entry()
+            }],
+        );
+        let (all_tags, all_projects, all_accounts, all_descriptions) =
+            crate::edit::collect_entry_metadata(&file);
+        let temp_path = std::env::temp_dir().join("rtime_input_nav_test.yaml");
+        let mut app = App {
+            file,
+            path: temp_path.clone(),
+            date_filter: DateFilter::All,
+            active_tags: all_tags.iter().cloned().collect(),
+            active_projects: all_projects.iter().cloned().collect(),
+            show_billable: true,
+            show_non_billable: true,
+            focus: Panel::Entries,
+            filter_cursor: 0,
+            collapsed_table_state: TableState::default(),
+            expanded_days: BTreeSet::new(),
+            filtered_rows: Vec::new(),
+            day_summaries: Vec::new(),
+            display_rows: Vec::new(),
+            validation_issues: Vec::new(),
+            invalid_entries: HashSet::new(),
+            all_tags,
+            all_projects,
+            all_accounts,
+            all_descriptions,
+            notes_cursor: 0,
+            notes_editing: false,
+            notes_edit_buffer: String::new(),
+            edit: None,
+            undo_slot: None,
+            persist_failed: false,
+            message_log: Vec::new(),
+            message_scroll_offset: 0,
+            message_scroll_pending: false,
+            messages_panel_width: 80,
+            messages_viewport_lines: crate::tui::MESSAGES_VIEWPORT_LINES,
+            validation_summary: None,
+            watch: FileWatch::new(&temp_path, false),
+            live_entry: None,
+            last_auto_save: Instant::now(),
+        };
+        app.recompute();
+        app
+    }
+
+    fn send(app: &mut App, code: KeyCode) {
+        let ke = event::KeyEvent::new(code, KeyModifiers::NONE);
+        handle_edit_key(app, &ke, &Event::Key(ke));
+    }
+
+    fn list_cursor(app: &App) -> usize {
+        match &app.edit.as_ref().unwrap().widget {
+            FieldWidget::ListSelect { cursor, .. } => *cursor,
+            _ => panic!("expected ListSelect widget"),
+        }
+    }
+
+    #[test]
+    fn up_down_move_focus_when_inactive() {
+        let mut app = app_with_entry();
+        app.start_edit_by_index(DATE, 0);
+        assert_eq!(app.edit.as_ref().unwrap().focus, EditField::Start);
+
+        send(&mut app, KeyCode::Down);
+
+        let edit = app.edit.as_ref().unwrap();
+        assert_eq!(edit.focus, EditField::End);
+        assert!(!edit.active);
+    }
+
+    #[test]
+    fn enter_activates_list_select_popup_without_moving_focus() {
+        let mut app = app_with_entry();
+        app.add_entry_and_start_edit(DATE);
+        assert_eq!(app.edit.as_ref().unwrap().focus, EditField::Project);
+
+        send(&mut app, KeyCode::Enter);
+
+        let edit = app.edit.as_ref().unwrap();
+        assert!(edit.active);
+        assert_eq!(edit.focus, EditField::Project);
+    }
+
+    #[test]
+    fn up_down_change_list_cursor_instead_of_focus_when_active() {
+        let mut app = app_with_entry();
+        app.add_entry_and_start_edit(DATE);
+        send(&mut app, KeyCode::Enter);
+        let before = list_cursor(&app);
+
+        send(&mut app, KeyCode::Down);
+
+        assert_ne!(before, list_cursor(&app));
+        assert_eq!(app.edit.as_ref().unwrap().focus, EditField::Project);
+    }
+
+    #[test]
+    fn enter_while_active_accepts_selection_and_advances_focus() {
+        let mut app = app_with_entry();
+        app.add_entry_and_start_edit(DATE);
+        send(&mut app, KeyCode::Enter);
+        send(&mut app, KeyCode::Down);
+
+        send(&mut app, KeyCode::Enter);
+
+        let edit = app.edit.as_ref().unwrap();
+        assert!(!edit.active);
+        assert_eq!(edit.focus, EditField::Account);
+    }
+
+    #[test]
+    fn esc_while_active_deactivates_without_discarding() {
+        let mut app = app_with_entry();
+        app.add_entry_and_start_edit(DATE);
+        send(&mut app, KeyCode::Enter);
+        assert!(app.edit.as_ref().unwrap().active);
+
+        send(&mut app, KeyCode::Esc);
+
+        let edit = app.edit.as_ref().unwrap();
+        assert!(!edit.active);
+        assert_eq!(edit.focus, EditField::Project);
+    }
+
+    #[test]
+    fn esc_while_inactive_triggers_discard_confirmation() {
+        let mut app = app_with_entry();
+        app.add_entry_and_start_edit(DATE);
+        if let Some(edit) = &mut app.edit {
+            edit.modified = true;
+        }
+
+        send(&mut app, KeyCode::Esc);
+
+        assert!(app.edit.as_ref().unwrap().discard_pending);
+    }
+
+    #[test]
+    fn digit_on_time_field_autoactivates_so_arrows_adjust_it() {
+        let mut app = app_with_entry();
+        app.start_edit_by_index(DATE, 0);
+
+        send(&mut app, KeyCode::Char('9'));
+        assert!(app.edit.as_ref().unwrap().active);
+
+        send(&mut app, KeyCode::Up);
+
+        // Up adjusted the time in place rather than moving off Start.
+        assert_eq!(app.edit.as_ref().unwrap().focus, EditField::Start);
+    }
+
+    #[test]
+    fn tab_always_moves_focus_and_deactivates() {
+        let mut app = app_with_entry();
+        app.add_entry_and_start_edit(DATE);
+        send(&mut app, KeyCode::Enter);
+        assert!(app.edit.as_ref().unwrap().active);
+
+        send(&mut app, KeyCode::Tab);
+
+        let edit = app.edit.as_ref().unwrap();
+        assert!(!edit.active);
+        assert_eq!(edit.focus, EditField::Account);
+    }
+
+    #[test]
+    fn enter_on_tags_field_deactivates_instead_of_saving() {
+        let mut app = app_with_entry();
+        app.start_edit_by_index(DATE, 0);
+        let mut session = app.edit.take().expect("edit open");
+        session.focus = EditField::Tags;
+        session.reload_widget(&app);
+        app.edit = Some(session);
+
+        send(&mut app, KeyCode::Enter); // activate the tag picker
+        assert!(app.edit.as_ref().unwrap().active);
+
+        send(&mut app, KeyCode::Enter); // Tags has no "next" field, so this just deactivates
+
+        let edit = app.edit.as_ref().unwrap();
+        assert!(!edit.active);
+        assert_eq!(edit.focus, EditField::Tags);
+        assert!(app.edit.is_some(), "Enter on Tags must not silently save the form");
+    }
+
+    #[test]
+    fn space_on_billable_autoactivates_then_arrows_toggle_again() {
+        let mut app = app_with_entry();
+        app.start_edit_by_index(DATE, 0);
+        let mut session = app.edit.take().expect("edit open");
+        session.focus = EditField::Billable;
+        session.reload_widget(&app);
+        app.edit = Some(session);
+
+        let initial = match &app.edit.as_ref().unwrap().widget {
+            FieldWidget::BillableToggle { billable } => *billable,
+            _ => panic!("expected BillableToggle widget"),
+        };
+
+        send(&mut app, KeyCode::Char(' '));
+        let after_space = match &app.edit.as_ref().unwrap().widget {
+            FieldWidget::BillableToggle { billable } => *billable,
+            _ => panic!("expected BillableToggle widget"),
+        };
+        assert_ne!(initial, after_space);
+        assert!(app.edit.as_ref().unwrap().active);
+
+        send(&mut app, KeyCode::Up);
+        let after_up = match &app.edit.as_ref().unwrap().widget {
+            FieldWidget::BillableToggle { billable } => *billable,
+            _ => panic!("expected BillableToggle widget"),
+        };
+        assert_ne!(after_space, after_up);
+        assert_eq!(app.edit.as_ref().unwrap().focus, EditField::Billable);
     }
 }

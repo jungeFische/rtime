@@ -4,7 +4,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
 };
 use tui_input::Input;
 
@@ -95,6 +95,12 @@ pub(crate) fn draw_edit_form(f: &mut Frame, app: &App, area: Rect) {
         Style::default().fg(color),
     ));
     f.render_widget(Paragraph::new(footer_line), footer_area);
+
+    if session.active
+        && let FieldWidget::ListSelect { .. } = &session.widget
+    {
+        draw_list_popup(f, area, session.focus.label(), &session.widget);
+    }
 }
 
 fn draw_focused_field(
@@ -105,11 +111,14 @@ fn draw_focused_field(
     marker: &str,
     label: &str,
 ) {
+    let label_color = if session.active {
+        Color::Cyan
+    } else {
+        Color::Yellow
+    };
     let label_span = Span::styled(
         format!(" {marker} {label}"),
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(label_color).add_modifier(Modifier::BOLD),
     );
 
     match &session.widget {
@@ -180,38 +189,21 @@ fn draw_focused_field(
             items,
             cursor,
             custom,
-            list_state,
+            ..
         } => {
-            if let Some(input) = custom {
-                draw_text_input(f, area, label_span, input);
-            } else if area.height > 1 {
-                let list_items: Vec<ListItem> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, item)| {
-                        let prefix = if i == *cursor { "▶ " } else { "  " };
-                        let label = if item.is_empty() { "(none)" } else { item.as_str() };
-                        ListItem::new(format!("{prefix}{label}"))
-                    })
-                    .collect();
-                let list = List::new(list_items).highlight_style(
-                    Style::default()
-                        .bg(Color::DarkGray)
-                        .add_modifier(Modifier::BOLD),
-                );
-                let mut state = *list_state;
-                state.select(Some(*cursor));
-                f.render_stateful_widget(list, area, &mut state);
+            // The interactive picker lives in a popup while active (see
+            // draw_list_popup); this row only ever shows the current value.
+            let current = match custom {
+                Some(input) => input.value().to_string(),
+                None => items.get(*cursor).cloned().unwrap_or_default(),
+            };
+            let display = if current.is_empty() {
+                "(none)".to_string()
             } else {
-                let current = items.get(*cursor).cloned().unwrap_or_default();
-                let display = if current.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    current
-                };
-                let line = Line::from(vec![label_span, Span::raw(display)]);
-                f.render_widget(Paragraph::new(line), area);
-            }
+                current
+            };
+            let line = Line::from(vec![label_span, Span::raw(display), Span::raw(" ▾")]);
+            f.render_widget(Paragraph::new(line), area);
         }
         FieldWidget::TagSelect {
             items,
@@ -269,4 +261,93 @@ fn draw_text_input(f: &mut Frame, area: Rect, label: Span<'_>, input: &Input) {
     if area.height > 0 {
         f.set_cursor_position((x, area.y));
     }
+}
+
+/// Centers a `width` x `height` rect inside `area`, clamping to fit.
+fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    let x = area.x + (area.width.saturating_sub(width)) / 2;
+    let y = area.y + (area.height.saturating_sub(height)) / 2;
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// Popup shown while a `ListSelect` field is active. This is the single
+/// place ↑/↓ are ever ambiguous with field navigation: once the popup is
+/// open, it exclusively owns key input until `Enter`/`Esc` closes it.
+fn draw_list_popup(f: &mut Frame, area: Rect, title: &str, widget: &FieldWidget) {
+    let FieldWidget::ListSelect {
+        items,
+        cursor,
+        custom,
+        list_state,
+    } = widget
+    else {
+        return;
+    };
+
+    let longest = items
+        .iter()
+        .map(|item| if item.is_empty() { 6 } else { item.chars().count() })
+        .max()
+        .unwrap_or(6);
+    let width = ((longest as u16) + 8).clamp(24, area.width.saturating_sub(4).max(24));
+    let content_rows = if custom.is_some() {
+        1
+    } else {
+        (items.len() as u16).max(1)
+    };
+    let height = (content_rows + 4).clamp(5, area.height.saturating_sub(2).max(5));
+    let popup_area = centered_rect(width, height, area);
+
+    f.render_widget(Clear, popup_area);
+    let block = Block::default()
+        .title(format!(" Select {title} "))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(popup_area);
+    f.render_widget(block, popup_area);
+
+    let [content_area, footer_area] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+
+    if let Some(input) = custom {
+        draw_text_input(f, content_area, Span::raw("New value: "), input);
+    } else {
+        let list_items: Vec<ListItem> = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let prefix = if i == *cursor { "▶ " } else { "  " };
+                let label = if item.is_empty() { "(none)" } else { item.as_str() };
+                ListItem::new(format!("{prefix}{label}"))
+            })
+            .collect();
+        let list = List::new(list_items).highlight_style(
+            Style::default()
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        );
+        let mut state = *list_state;
+        state.select(Some(*cursor));
+        f.render_stateful_widget(list, content_area, &mut state);
+    }
+
+    let footer_text = if custom.is_some() {
+        "Esc:Back  Enter:Accept"
+    } else {
+        "↑↓:Select  a:New  Enter:Accept  Esc:Cancel"
+    };
+    f.render_widget(
+        Paragraph::new(Span::styled(
+            footer_text,
+            Style::default().fg(Color::DarkGray),
+        )),
+        footer_area,
+    );
 }

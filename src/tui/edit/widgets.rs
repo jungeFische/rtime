@@ -148,14 +148,21 @@ impl FieldWidget {
 
     pub(crate) fn form_height(&self) -> u16 {
         match self {
-            Self::ListSelect { items, custom, .. } if custom.is_none() => {
-                (items.len() as u16 + 1).clamp(1, 4)
-            }
+            // ListSelect always renders as a single collapsed line in the form;
+            // the picker itself lives in a popup while active (see render.rs).
+            Self::ListSelect { .. } => 1,
             Self::TagSelect { items, add_input, .. } if add_input.is_none() => {
                 (items.len() as u16 + 1).clamp(1, 4)
             }
             _ => 1,
         }
+    }
+
+    /// Whether this widget has a distinct "active" interaction mode where it
+    /// consumes arrow keys itself instead of them moving field focus. Only
+    /// `DateInput` has no such mode (its keys never conflict with navigation).
+    pub(crate) fn supports_activation(&self) -> bool {
+        !matches!(self, Self::DateInput { .. })
     }
 
     pub(crate) fn commit_payload(&self) -> CommitPayload {
@@ -184,24 +191,46 @@ impl FieldWidget {
         }
     }
 
-    pub(crate) fn edit_hints(&self) -> &'static str {
+    pub(crate) fn edit_hints(&self, active: bool) -> &'static str {
         match self {
             Self::DateInput { .. } => "Type YYYY-MM-DD",
-            Self::Time { .. } => "←→:Segment  ↑↓:Adjust  0-9:Type",
-            Self::BreakMinutes { .. } => "↑↓:Adjust  0-9:Type",
-            Self::BillableToggle { .. } => "Space/Arrows:Toggle",
+            Self::Time { .. } => {
+                if active {
+                    "←→:Segment  ↑↓:Adjust  0-9:Type  Esc:Done"
+                } else {
+                    "Enter:Adjust  ←→:Segment  0-9:Type"
+                }
+            }
+            Self::BreakMinutes { .. } => {
+                if active {
+                    "↑↓:Adjust  0-9:Type  Esc:Done"
+                } else {
+                    "Enter:Adjust  0-9:Type"
+                }
+            }
+            Self::BillableToggle { .. } => {
+                if active {
+                    "↑↓/Space:Toggle  Esc:Done"
+                } else {
+                    "Space:Toggle  Enter:Adjust"
+                }
+            }
             Self::ListSelect { custom, .. } => {
                 if custom.is_some() {
                     "Esc:Back  Enter:Accept"
+                } else if active {
+                    "↑↓:Select  a:New  Enter:Accept  Esc:Cancel"
                 } else {
-                    "↑↓:Select  a:New  Enter:Accept"
+                    "Enter:Open"
                 }
             }
             Self::TagSelect { add_input, .. } => {
                 if add_input.is_some() {
                     "Esc:Back  Enter/Tab:Add tag"
+                } else if active {
+                    "↑↓:Nav  Space:Toggle  a:Add  Esc:Done"
                 } else {
-                    "↑↓:Nav  Space:Toggle  a:Add"
+                    "Enter:Edit tags"
                 }
             }
         }

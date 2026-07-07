@@ -25,6 +25,10 @@ pub(crate) struct EditSession {
     pub(crate) widget: FieldWidget,
     pub(crate) modified: bool,
     pub(crate) discard_pending: bool,
+    /// Whether the focused field's widget currently owns arrow-key input
+    /// (e.g. a popup is open, or a value is being adjusted in place),
+    /// as opposed to arrows moving field focus.
+    pub(crate) active: bool,
 }
 
 impl EditSession {
@@ -53,6 +57,7 @@ impl EditSession {
                 widget,
                 modified: false,
                 discard_pending: false,
+                active: false,
             },
             warn,
         )
@@ -88,6 +93,7 @@ impl EditSession {
                 widget,
                 modified: false,
                 discard_pending: false,
+                active: false,
             },
             warn,
         )
@@ -161,6 +167,8 @@ impl EditSession {
     }
 
     pub(crate) fn move_focus(&mut self, app: &mut App, delta: i32) {
+        self.active = false;
+
         if let Err(err) = self.sync_widget_to_draft(app) {
             app.push_app_message(crate::tui::state::AppMessageKind::Error, err);
             return;
@@ -342,15 +350,19 @@ impl EditSession {
 pub(crate) const EDIT_FORM_HEIGHT: u16 = 12;
 
 pub(crate) fn form_hints(session: &EditSession) -> String {
-    let field_hint = session.widget.edit_hints();
-    format!(
-        "↑↓/Tab:Field  {field_hint}  Ctrl+S:Save  Esc:Discard{}",
-        if session.discard_pending {
-            " (Esc again)"
-        } else {
-            ""
-        }
-    )
+    let field_hint = session.widget.edit_hints(session.active);
+    if session.active {
+        format!("{field_hint}  Ctrl+S:Save")
+    } else {
+        format!(
+            "↑↓/Tab:Field  {field_hint}  Ctrl+S:Save  Esc:Discard{}",
+            if session.discard_pending {
+                " (Esc again)"
+            } else {
+                ""
+            }
+        )
+    }
 }
 
 pub(crate) fn all_fields() -> &'static [EditField] {
