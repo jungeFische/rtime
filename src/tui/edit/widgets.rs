@@ -151,9 +151,9 @@ impl FieldWidget {
             // ListSelect always renders as a single collapsed line in the form;
             // the picker itself lives in a popup while active (see render.rs).
             Self::ListSelect { .. } => 1,
-            Self::TagSelect { items, add_input, .. } if add_input.is_none() => {
-                (items.len() as u16 + 1).clamp(1, 4)
-            }
+            // TagSelect also renders as a single line and opens a popup while
+            // active, matching other selectable fields.
+            Self::TagSelect { .. } => 1,
             _ => 1,
         }
     }
@@ -228,9 +228,9 @@ impl FieldWidget {
                 if add_input.is_some() {
                     "Esc:Back  Enter/Tab:Add tag"
                 } else if active {
-                    "↑↓:Nav  Space:Toggle  a:Add  Enter:Save  Esc:Done"
+                    "↑↓:Select  Space:Toggle  a:Add  Enter:Accept  Esc:Cancel"
                 } else {
-                    "Space:Toggle  a:Add  Enter:Save"
+                    "Enter:Open"
                 }
             }
         }

@@ -315,14 +315,20 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
                 return;
             }
         if let Some(edit) = &app.edit {
-            if edit.focus == EditField::Tags {
-                app.save_edit();
-            } else if edit.active {
+            if edit.active {
+                if edit.focus == EditField::Tags {
+                    // Tags accepts in-place and stays focused.
+                    if let Some(mut session) = app.edit.take() {
+                        session.move_focus(app, 0);
+                        app.edit = Some(session);
+                    }
+                } else {
                 // Accept the current value/selection and move on; move_focus
                 // syncs the widget into the draft and clears `active`.
-                if let Some(mut session) = app.edit.take() {
-                    session.move_focus(app, 1);
-                    app.edit = Some(session);
+                    if let Some(mut session) = app.edit.take() {
+                        session.move_focus(app, 1);
+                        app.edit = Some(session);
+                    }
                 }
             } else if edit.widget.supports_activation() {
                 if let Some(edit) = &mut app.edit {
@@ -620,7 +626,7 @@ mod edit_navigation_tests {
     }
 
     #[test]
-    fn enter_on_tags_field_saves_form() {
+    fn enter_on_tags_field_activates_picker() {
         let mut app = app_with_entry();
         app.start_edit_by_index(DATE, 0);
         let mut session = app.edit.take().expect("edit open");
@@ -629,7 +635,26 @@ mod edit_navigation_tests {
         app.edit = Some(session);
 
         send(&mut app, KeyCode::Enter);
-        assert!(app.edit.is_none(), "Enter on Tags should save the form");
+        let edit = app.edit.as_ref().expect("edit remains open");
+        assert!(edit.active, "Enter on Tags should activate the picker");
+        assert_eq!(edit.focus, EditField::Tags);
+    }
+
+    #[test]
+    fn enter_on_active_tags_accepts_without_saving() {
+        let mut app = app_with_entry();
+        app.start_edit_by_index(DATE, 0);
+        let mut session = app.edit.take().expect("edit open");
+        session.focus = EditField::Tags;
+        session.reload_widget(&app);
+        session.active = true;
+        app.edit = Some(session);
+
+        send(&mut app, KeyCode::Enter);
+
+        let edit = app.edit.as_ref().expect("edit remains open");
+        assert!(!edit.active, "Enter should accept and deactivate");
+        assert_eq!(edit.focus, EditField::Tags);
     }
 
     #[test]

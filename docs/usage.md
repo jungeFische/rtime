@@ -281,7 +281,7 @@ Press `n` to create a new entry or `Enter` on an entry row to edit. Both open th
 - Clones project, account, billable, description, and tags from the selected entry, or the last entry of that day, or the last entry in the file.
 - Start time is set to now (rounded to 15 minutes); end defaults to start + 8 hours.
 - Form opens with focus on **Project** so you can type the new project immediately.
-- `Ctrl+S` or `Enter` on the **Tags** field saves and writes to disk.
+- Open fields with `Enter`; save with `Ctrl+S`.
 
 **Edit existing entry (`Enter` on a row):**
 
@@ -295,7 +295,7 @@ Press `n` to create a new entry or `Enter` on an entry row to edit. Both open th
 | `↑` / `↓` / `Tab` / `Shift+Tab` | Move between fields |
 | Field-specific keys | Same as before (time stepper, list pickers, tag toggles) |
 | `Ctrl+S` | Save entry and write to disk |
-| `Enter` | On Tags: save; other fields: move to next field |
+| `Enter` | Open/accept focused field interaction (Tags opens popup picker) |
 | `Esc` | Discard (creation: remove draft; edit: restore original). Press `Esc` twice if modified. |
 
 **Quick actions:**

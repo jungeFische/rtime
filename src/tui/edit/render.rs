@@ -96,10 +96,16 @@ pub(crate) fn draw_edit_form(f: &mut Frame, app: &App, area: Rect) {
     ));
     f.render_widget(Paragraph::new(footer_line), footer_area);
 
-    if session.active
-        && let FieldWidget::ListSelect { .. } = &session.widget
-    {
-        draw_list_popup(f, area, session.focus.label(), &session.widget);
+    if session.active {
+        match &session.widget {
+            FieldWidget::ListSelect { .. } => {
+                draw_list_popup(f, area, session.focus.label(), &session.widget);
+            }
+            FieldWidget::TagSelect { .. } => {
+                draw_tag_popup(f, area, session.focus.label(), &session.widget);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -205,43 +211,19 @@ fn draw_focused_field(
             let line = Line::from(vec![label_span, Span::raw(display), Span::raw(" ▾")]);
             f.render_widget(Paragraph::new(line), area);
         }
-        FieldWidget::TagSelect {
-            items,
-            selected,
-            cursor,
-            add_input,
-            list_state,
-            ..
-        } => {
-            if let Some(input) = add_input {
-                draw_text_input(f, area, label_span, input);
-            } else if area.height > 1 {
-                let list_items: Vec<ListItem> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, tag)| {
-                        let marker = if selected.contains(tag) { "☑" } else { "☐" };
-                        let prefix = if i == *cursor { "▶" } else { " " };
-                        ListItem::new(format!(" {prefix} {marker} {tag}"))
-                    })
-                    .collect();
-                let list = List::new(list_items).highlight_style(
-                    Style::default()
-                        .bg(Color::DarkGray)
-                        .add_modifier(Modifier::BOLD),
-                );
-                let mut state = *list_state;
-                state.select(Some(*cursor));
-                f.render_stateful_widget(list, area, &mut state);
+        FieldWidget::TagSelect { items, selected, .. } => {
+            let tags = if selected.is_empty() {
+                "(none)".to_string()
             } else {
-                let tags = if session.draft.tags.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    session.draft.tags.join(", ")
-                };
-                let line = Line::from(vec![label_span, Span::raw(tags)]);
-                f.render_widget(Paragraph::new(line), area);
-            }
+                items
+                    .iter()
+                    .filter(|tag| selected.contains(*tag))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let line = Line::from(vec![label_span, Span::raw(tags), Span::raw(" ▾")]);
+            f.render_widget(Paragraph::new(line), area);
         }
     }
 }
@@ -342,6 +324,76 @@ fn draw_list_popup(f: &mut Frame, area: Rect, title: &str, widget: &FieldWidget)
         "Esc:Back  Enter:Accept"
     } else {
         "↑↓:Select  a:New  Enter:Accept  Esc:Cancel"
+    };
+    f.render_widget(
+        Paragraph::new(Span::styled(
+            footer_text,
+            Style::default().fg(Color::DarkGray),
+        )),
+        footer_area,
+    );
+}
+
+fn draw_tag_popup(f: &mut Frame, area: Rect, title: &str, widget: &FieldWidget) {
+    let FieldWidget::TagSelect {
+        items,
+        selected,
+        cursor,
+        add_input,
+        list_state,
+        ..
+    } = widget
+    else {
+        return;
+    };
+
+    let longest = items.iter().map(|item| item.chars().count()).max().unwrap_or(6);
+    let width = ((longest as u16) + 12).clamp(30, area.width.saturating_sub(4).max(30));
+    let content_rows = if add_input.is_some() {
+        1
+    } else {
+        (items.len() as u16).max(1)
+    };
+    let height = (content_rows + 4).clamp(5, area.height.saturating_sub(2).max(5));
+    let popup_area = centered_rect(width, height, area);
+
+    f.render_widget(Clear, popup_area);
+    let block = Block::default()
+        .title(format!(" Select {title} "))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(popup_area);
+    f.render_widget(block, popup_area);
+
+    let [content_area, footer_area] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+
+    if let Some(input) = add_input {
+        draw_text_input(f, content_area, Span::raw("New tag: "), input);
+    } else {
+        let list_items: Vec<ListItem> = items
+            .iter()
+            .enumerate()
+            .map(|(i, tag)| {
+                let prefix = if i == *cursor { "▶ " } else { "  " };
+                let marker = if selected.contains(tag) { "[x]" } else { "[ ]" };
+                ListItem::new(format!("{prefix}{marker} {tag}"))
+            })
+            .collect();
+        let list = List::new(list_items).highlight_style(
+            Style::default()
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        );
+        let mut state = *list_state;
+        state.select(Some(*cursor));
+        f.render_stateful_widget(list, content_area, &mut state);
+    }
+
+    let footer_text = if add_input.is_some() {
+        "Esc:Back  Enter:Add"
+    } else {
+        "↑↓:Select  Space:Toggle  a:New  Enter:Accept  Esc:Cancel"
     };
     f.render_widget(
         Paragraph::new(Span::styled(
