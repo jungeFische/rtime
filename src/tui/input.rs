@@ -242,6 +242,10 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                     app.toggle_watch();
                 }
 
+                KeyCode::Char('o') => {
+                    app.toggle_entries_sort();
+                }
+
                 KeyCode::Char('L') => {
                     if app.focus == Panel::Entries {
                         let sel = app.collapsed_table_state.selected();
@@ -494,6 +498,7 @@ mod edit_navigation_tests {
             filter_cursor: 0,
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::new(),
+            newest_first: true,
             filtered_rows: Vec::new(),
             day_summaries: Vec::new(),
             display_rows: Vec::new(),

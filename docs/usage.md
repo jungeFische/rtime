@@ -216,7 +216,7 @@ Multiple days can be expanded at once. `▼` marks expanded days, `▶` marks co
 |----------------|---------------------------------------------------------------------|
 | **Title**      | Top bar showing app name and version (`rtime 0.1.0`)                |
 | **Filters**    | Left sidebar with date range, tags, projects, and billable filters  |
-| **Days/Entries** | Accordion table — day summaries with inline expandable entry rows |
+| **Days/Entries** | Accordion table — day summaries with inline expandable entry rows (newest-first by default; press `o` to toggle) |
 | **Notes**      | Read-only list of notes/todos (shown below entries if present)      |
 | **Summary**    | Bottom bar with totals, validation indicator, and key binding hints |
 | **Messages**   | Session log under Notes: overlap details, save/reload/errors; hidden when empty |
@@ -242,6 +242,7 @@ Multiple days can be expanded at once. `▼` marks expanded days, `▶` marks co
 | `w`                   | Date filter: This week        | same           | —              |
 | `d`                   | Date filter: Today            | same           | —              |
 | `W`                   | Toggle file watch on/off      | same           | —              |
+| `o`                   | Toggle sort order (newest/oldest first) | same | —              |
 | `[` / `]` or `PgUp`/`PgDn` | —                        | —              | Scroll messages |
 
 ### Summary bar

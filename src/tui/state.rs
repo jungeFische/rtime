@@ -208,6 +208,7 @@ pub(crate) struct App {
     // Table
     pub(crate) collapsed_table_state: TableState,
     pub(crate) expanded_days: BTreeSet<NaiveDate>,
+    pub(crate) newest_first: bool,
     // Derived data
     pub(crate) filtered_rows: Vec<FlatRow>,
     pub(crate) day_summaries: Vec<DaySummary>,
@@ -513,15 +514,41 @@ impl App {
 
     pub(crate) fn rebuild_display_rows(&mut self) {
         self.display_rows.clear();
-        for (si, summary) in self.day_summaries.iter().enumerate() {
+        let day_order: Vec<usize> = if self.newest_first {
+            (0..self.day_summaries.len()).rev().collect()
+        } else {
+            (0..self.day_summaries.len()).collect()
+        };
+        for si in day_order {
+            let summary = &self.day_summaries[si];
             self.display_rows.push(DisplayRow::Day(si));
             if self.expanded_days.contains(&summary.date) {
-                for (ri, row) in self.filtered_rows.iter().enumerate() {
-                    if row.date == summary.date {
-                        self.display_rows.push(DisplayRow::Entry(ri));
-                    }
+                let mut entry_indices: Vec<usize> = self
+                    .filtered_rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| row.date == summary.date)
+                    .map(|(ri, _)| ri)
+                    .collect();
+                if self.newest_first {
+                    entry_indices.reverse();
+                }
+                for ri in entry_indices {
+                    self.display_rows.push(DisplayRow::Entry(ri));
                 }
             }
+        }
+    }
+
+    pub(crate) fn toggle_entries_sort(&mut self) {
+        let date = self.selected_day();
+        let entry_index = self.selected_file_entry().map(|(_, i)| i);
+        self.newest_first = !self.newest_first;
+        self.rebuild_display_rows();
+        if let Some(date) = date {
+            self.restore_collapsed_selection(date, entry_index);
+        } else {
+            self.clamp_selections();
         }
     }
 
@@ -1481,6 +1508,7 @@ mod creation_flow_tests {
             filter_cursor: 0,
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::new(),
+            newest_first: true,
             filtered_rows: Vec::new(),
             day_summaries: Vec::new(),
             display_rows: Vec::new(),
@@ -1727,6 +1755,7 @@ mod edit_session_tests {
             filter_cursor: 0,
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::new(),
+            newest_first: true,
             filtered_rows: Vec::new(),
             day_summaries: Vec::new(),
             display_rows: Vec::new(),
@@ -1839,6 +1868,7 @@ mod quick_action_tests {
             filter_cursor: 0,
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::new(),
+            newest_first: true,
             filtered_rows: Vec::new(),
             day_summaries: Vec::new(),
             display_rows: Vec::new(),
@@ -1911,6 +1941,7 @@ mod accordion_tests {
             filter_cursor: 0,
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::new(),
+            newest_first: true,
             filtered_rows: Vec::new(),
             day_summaries: Vec::new(),
             display_rows: Vec::new(),
@@ -1958,6 +1989,108 @@ mod accordion_tests {
         Some(d) => d,
         None => panic!("invalid test date"),
     };
+
+    #[test]
+    fn default_newest_first_puts_latest_day_on_top() {
+        let older = NaiveDate::from_ymd_opt(2026, 6, 23).unwrap();
+        let mut app = test_app_with_day(DATE, vec![sample_entry()]);
+        app.file.days.insert(older, vec![sample_entry()]);
+        app.refresh_metadata();
+        app.recompute();
+
+        assert!(app.newest_first);
+        let day_dates: Vec<NaiveDate> = app
+            .display_rows
+            .iter()
+            .filter_map(|row| match row {
+                DisplayRow::Day(si) => Some(app.day_summaries[*si].date),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(day_dates, vec![DATE, older]);
+    }
+
+    #[test]
+    fn toggle_entries_sort_reverses_day_order() {
+        let older = NaiveDate::from_ymd_opt(2026, 6, 23).unwrap();
+        let mut app = test_app_with_day(DATE, vec![sample_entry()]);
+        app.file.days.insert(older, vec![sample_entry()]);
+        app.refresh_metadata();
+        app.recompute();
+
+        app.toggle_entries_sort();
+
+        assert!(!app.newest_first);
+        let day_dates: Vec<NaiveDate> = app
+            .display_rows
+            .iter()
+            .filter_map(|row| match row {
+                DisplayRow::Day(si) => Some(app.day_summaries[*si].date),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(day_dates, vec![older, DATE]);
+    }
+
+    #[test]
+    fn newest_first_reverses_within_day_entry_order() {
+        let second = TimeEntry {
+            project: "Q".into(),
+            account: "A".into(),
+            start: "13:00".into(),
+            end_time: Some("17:00".into()),
+            break_mins: 0,
+            billable: true,
+            description: String::new(),
+            tags: Vec::new(),
+        };
+        let mut app = test_app_with_day(DATE, vec![sample_entry(), second]);
+        app.toggle_day_expansion(DATE);
+
+        let entry_indices: Vec<usize> = app
+            .display_rows
+            .iter()
+            .filter_map(|row| match row {
+                DisplayRow::Entry(ri) => Some(app.filtered_rows[*ri].entry_index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(entry_indices, vec![1, 0]);
+
+        app.toggle_entries_sort();
+        let entry_indices: Vec<usize> = app
+            .display_rows
+            .iter()
+            .filter_map(|row| match row {
+                DisplayRow::Entry(ri) => Some(app.filtered_rows[*ri].entry_index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(entry_indices, vec![0, 1]);
+    }
+
+    #[test]
+    fn toggle_entries_sort_preserves_selection() {
+        let second = TimeEntry {
+            project: "Q".into(),
+            account: "A".into(),
+            start: "13:00".into(),
+            end_time: Some("17:00".into()),
+            break_mins: 0,
+            billable: true,
+            description: String::new(),
+            tags: Vec::new(),
+        };
+        let mut app = test_app_with_day(DATE, vec![sample_entry(), second]);
+        app.select_collapsed_entry(DATE, 1);
+        let sel_before = app.collapsed_table_state.selected().unwrap();
+
+        app.toggle_entries_sort();
+
+        assert_eq!(app.selected_file_entry(), Some((DATE, 1)));
+        let sel_after = app.collapsed_table_state.selected().unwrap();
+        assert_ne!(sel_before, sel_after);
+    }
 
     #[test]
     fn toggle_day_expansion_shows_child_rows() {

@@ -200,8 +200,9 @@ fn description_cell(description: &str, tags: &[String]) -> Line<'static> {
 }
 
 fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
+    let sort_hint = if app.newest_first { " ↓" } else { " ↑" };
     let block = Block::default()
-        .title(" Days ")
+        .title(format!(" Days{sort_hint} "))
         .borders(Borders::ALL)
         .border_style(if app.focus == Panel::Entries {
             Style::default().fg(Color::Cyan)
@@ -411,7 +412,7 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
         );
         notes_hints.as_str()
     } else {
-        "q:Quit  Tab:Focus  ↑↓:Nav  Enter:Edit  n:New  p:Switch  u:Undo  x:Delete  s:Save  E:ExtEdit  L:Live  W:Watch  a/w/d:Date"
+        "q:Quit  Tab:Focus  ↑↓:Nav  Enter:Edit  n:New  p:Switch  u:Undo  x:Delete  s:Save  E:ExtEdit  L:Live  W:Watch  o:Sort  a/w/d:Date"
     };
 
     let mut status_spans = vec![];

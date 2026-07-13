@@ -49,6 +49,7 @@ impl App {
             filter_cursor: 0,
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::new(),
+            newest_first: true,
             filtered_rows: Vec::new(),
             day_summaries: Vec::new(),
             display_rows: Vec::new(),
