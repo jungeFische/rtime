@@ -7,7 +7,7 @@ use ratatui::{
 };
 
 use crate::model::{format_hm, Note};
-use crate::tui::edit::{form_hints, render::draw_edit_form};
+use crate::tui::edit::{form_hints, render::draw_edit_form, EDIT_FORM_HEIGHT};
 
 use super::{
     App, AppMessageKind, DisplayRow, Panel, flatten_message_log, MESSAGES_PANEL_HEIGHT,
@@ -89,9 +89,22 @@ fn draw_filters(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(list, area);
 }
 
+fn popup_anchor(table_area: Option<Rect>, form_area: Rect) -> Rect {
+    match table_area {
+        Some(table) => Rect {
+            x: table.x,
+            y: table.y,
+            width: table.width,
+            height: table.height.saturating_add(form_area.height),
+        },
+        None => form_area,
+    }
+}
+
 fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
     let has_notes = app.notes_panel_visible();
     let has_messages = app.messages_panel_visible();
+    let edit_open = app.edit.is_some();
 
     let messages_height = if has_messages {
         MESSAGES_PANEL_HEIGHT
@@ -103,11 +116,34 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         0
     };
+
+    let form_reserve = if edit_open { EDIT_FORM_HEIGHT } else { 0 };
     if notes_height > 0 && messages_height > 0 {
-        notes_height = notes_height.min(area.height.saturating_sub(messages_height + 1));
+        notes_height = notes_height.min(
+            area.height
+                .saturating_sub(messages_height + form_reserve + 1),
+        );
+    } else if notes_height > 0 && edit_open {
+        notes_height = notes_height.min(area.height.saturating_sub(form_reserve + 1));
     }
 
-    let mut constraints = vec![Constraint::Min(1)];
+    let middle_height = area
+        .height
+        .saturating_sub(notes_height)
+        .saturating_sub(messages_height);
+    let form_replaces_table = edit_open && middle_height < EDIT_FORM_HEIGHT + 4;
+
+    let mut constraints = Vec::new();
+    if edit_open {
+        if form_replaces_table {
+            constraints.push(Constraint::Min(1));
+        } else {
+            constraints.push(Constraint::Min(1));
+            constraints.push(Constraint::Length(EDIT_FORM_HEIGHT));
+        }
+    } else {
+        constraints.push(Constraint::Min(1));
+    }
     if notes_height > 0 {
         constraints.push(Constraint::Length(notes_height));
     }
@@ -116,12 +152,30 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let chunks = Layout::vertical(constraints).split(area);
 
-    draw_collapsed_table(f, app, chunks[0]);
-    if app.edit.is_some() {
-        draw_edit_form(f, app, chunks[0]);
+    let mut idx = 0;
+    let table_area = if edit_open && form_replaces_table {
+        None
+    } else {
+        let chunk = chunks[idx];
+        idx += 1;
+        Some(chunk)
+    };
+
+    let form_area = if edit_open {
+        let chunk = chunks[idx];
+        idx += 1;
+        Some(chunk)
+    } else {
+        None
+    };
+
+    if let Some(table_area) = table_area {
+        draw_collapsed_table(f, app, table_area);
+    }
+    if let Some(form_area) = form_area {
+        draw_edit_form(f, app, form_area, popup_anchor(table_area, form_area));
     }
 
-    let mut idx = 1;
     if notes_height > 0 {
         draw_notes(f, app, chunks[idx]);
         idx += 1;

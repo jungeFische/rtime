@@ -12,19 +12,12 @@ use crate::edit::TimeSegment;
 use crate::tui::state::App;
 
 use super::field::EditField;
-use super::session::{all_fields, EditSession, EDIT_FORM_HEIGHT};
+use super::session::{all_fields, EditSession};
 use super::widgets::FieldWidget;
 
-pub(crate) fn draw_edit_form(f: &mut Frame, app: &App, area: Rect) {
+pub(crate) fn draw_edit_form(f: &mut Frame, app: &App, form_area: Rect, popup_anchor: Rect) {
     let Some(session) = &app.edit else {
         return;
-    };
-
-    let form_height = EDIT_FORM_HEIGHT.min(area.height);
-    let form_area = if area.height >= EDIT_FORM_HEIGHT + 4 {
-        Layout::vertical([Constraint::Min(1), Constraint::Length(form_height)]).split(area)[1]
-    } else {
-        area
     };
 
     let title = if session.is_creating() {
@@ -46,6 +39,7 @@ pub(crate) fn draw_edit_form(f: &mut Frame, app: &App, area: Rect) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Yellow));
 
+    f.render_widget(Clear, form_area);
     let inner = block.inner(form_area);
     f.render_widget(block, form_area);
 
@@ -99,10 +93,10 @@ pub(crate) fn draw_edit_form(f: &mut Frame, app: &App, area: Rect) {
     if session.active {
         match &session.widget {
             FieldWidget::ListSelect { .. } => {
-                draw_list_popup(f, area, session.focus.label(), &session.widget);
+                draw_list_popup(f, popup_anchor, session.focus.label(), &session.widget);
             }
             FieldWidget::TagSelect { .. } => {
-                draw_tag_popup(f, area, session.focus.label(), &session.widget);
+                draw_tag_popup(f, popup_anchor, session.focus.label(), &session.widget);
             }
             _ => {}
         }
