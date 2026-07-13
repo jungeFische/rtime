@@ -152,7 +152,7 @@ struct App {
     filter_cursor: usize,           // cursor position within selectable filter items
     collapsed_table_state: TableState, // scroll/selection for the accordion table
     expanded_days: BTreeSet<NaiveDate>, // accordion-expanded days
-    newest_first: bool,             // display order: true = newest day/entry on top
+    newest_first: bool,             // display order: true = newest day / latest start on top
 
     // Derived (recomputed on every filter change)
     filtered_rows: Vec<FlatRow>,    // all matching entries (flat list)
@@ -185,7 +185,7 @@ The Entries Table is a single accordion view — one `DaySummary` row per day, w
 
 - **Day rows**: toggled with `Enter` or `Space`; `e` / `c` expand or collapse all days at once.
 - **Entry rows** (visible when expanded): `Enter` opens inline field editing; `x` deletes the selected entry.
-- **Sort order**: newest day and newest entry (by YAML/`entry_index` order) on top by default; `o` toggles to oldest-first. Session-only — not persisted to disk.
+- **Sort order**: days follow `newest_first` (newest day on top by default); entries within a day are ordered by start time (ascending on disk, reversed in the UI when `newest_first` is on). Toggle with `o` (session-only).
 
 `DisplayRow` is an enum used to build the visual row list:
 
@@ -206,6 +206,9 @@ toggle_current_filter() or direct date_filter assignment
         │
         v
 recompute()
+   ├── normalize_entry_order():
+   │     Sort each day's entries by start time; remap live_entry, edit, and undo indices
+   │
    ├── Build filtered_rows:
    │     For each (date, entries) in file.days:
    │       ├── Apply date_filter (All / ThisWeek / Today)

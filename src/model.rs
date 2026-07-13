@@ -233,13 +233,45 @@ pub fn has_time_entries(file: &TimesheetFile) -> bool {
     file.days.values().any(|entries| !entries.is_empty())
 }
 
+fn compare_entries_by_start(a: &TimeEntry, b: &TimeEntry) -> std::cmp::Ordering {
+    match (a.try_parse_start(), b.try_parse_start()) {
+        (Ok(ta), Ok(tb)) => ta.cmp(&tb),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => std::cmp::Ordering::Equal,
+    }
+}
+
+/// Sort entries ascending by start time. Returns `old_index -> new_index` remap.
+pub fn sort_day_entries_by_start(entries: &mut Vec<TimeEntry>) -> Vec<usize> {
+    let len = entries.len();
+    let mut order: Vec<usize> = (0..len).collect();
+    order.sort_by(|&i, &j| {
+        compare_entries_by_start(&entries[i], &entries[j]).then_with(|| i.cmp(&j))
+    });
+    let sorted: Vec<TimeEntry> = order.iter().map(|&i| entries[i].clone()).collect();
+    *entries = sorted;
+    let mut remap = vec![0usize; len];
+    for (new_idx, &old_idx) in order.iter().enumerate() {
+        remap[old_idx] = new_idx;
+    }
+    remap
+}
+
+pub fn sort_timesheet_by_start(file: &mut TimesheetFile) {
+    for entries in file.days.values_mut() {
+        sort_day_entries_by_start(entries);
+    }
+}
+
 pub fn format_hm(total_minutes: i64) -> String {
     let h = total_minutes / 60;
     let m = total_minutes % 60;
     format!("{h}h {m:02}min")
 }
 
-pub fn save_timesheet(path: &Path, file: &TimesheetFile) -> io::Result<()> {
+pub fn save_timesheet(path: &Path, file: &mut TimesheetFile) -> io::Result<()> {
+    sort_timesheet_by_start(file);
     let yaml = serde_saphyr::to_string(file)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     std::fs::write(path, yaml)?;
@@ -439,10 +471,10 @@ mod tests {
     #[test]
     fn round_trip_serialization() {
         let contents = include_str!("../examples/timesheet.yaml");
-        let file: TimesheetFile = serde_saphyr::from_str(contents).unwrap();
+        let mut file: TimesheetFile = serde_saphyr::from_str(contents).unwrap();
         let mut path = std::env::temp_dir();
         path.push("rtime_roundtrip_test.yaml");
-        save_timesheet(&path, &file).unwrap();
+        save_timesheet(&path, &mut file).unwrap();
         let round: TimesheetFile =
             serde_saphyr::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(file.days.len(), round.days.len());
@@ -481,5 +513,63 @@ mod tests {
             days,
         };
         assert!(has_time_entries(&file));
+    }
+
+    #[test]
+    fn sort_day_entries_by_start_reorders_unsorted() {
+        let mut entries = vec![entry("13:00", "17:00"), entry("09:00", "12:00")];
+        sort_day_entries_by_start(&mut entries);
+        assert_eq!(entries[0].start, "09:00");
+        assert_eq!(entries[1].start, "13:00");
+    }
+
+    #[test]
+    fn sort_day_entries_by_start_stable_tie() {
+        let mut first = entry("09:00", "12:00");
+        first.project = "First".into();
+        let mut second = entry("09:00", "13:00");
+        second.project = "Second".into();
+        let mut entries = vec![first, second];
+        sort_day_entries_by_start(&mut entries);
+        assert_eq!(entries[0].project, "First");
+        assert_eq!(entries[1].project, "Second");
+    }
+
+    #[test]
+    fn sort_day_entries_by_start_invalid_start_at_end() {
+        let mut entries = vec![entry("bad", "12:00"), entry("09:00", "12:00")];
+        sort_day_entries_by_start(&mut entries);
+        assert_eq!(entries[0].start, "09:00");
+        assert_eq!(entries[1].start, "bad");
+    }
+
+    #[test]
+    fn sort_day_entries_by_start_returns_remap() {
+        let mut entries = vec![entry("13:00", "17:00"), entry("09:00", "12:00")];
+        let remap = sort_day_entries_by_start(&mut entries);
+        assert_eq!(remap, vec![1, 0]);
+    }
+
+    #[test]
+    fn save_timesheet_writes_sorted_entries() {
+        let date = NaiveDate::from_ymd_opt(2026, 6, 24).unwrap();
+        let mut days = BTreeMap::new();
+        days.insert(
+            date,
+            vec![entry("13:00", "17:00"), entry("09:00", "12:00")],
+        );
+        let mut file = TimesheetFile {
+            days,
+            notes: Vec::new(),
+        };
+        let mut path = std::env::temp_dir();
+        path.push("rtime_sort_save_test.yaml");
+        save_timesheet(&path, &mut file).unwrap();
+        let saved: TimesheetFile =
+            serde_saphyr::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.days[&date][0].start, "09:00");
+        assert_eq!(saved.days[&date][1].start, "13:00");
+        assert_eq!(file.days[&date][0].start, "09:00");
+        let _ = std::fs::remove_file(path);
     }
 }

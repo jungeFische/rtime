@@ -12,8 +12,9 @@ use ratatui::{
 use crate::edit::{clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date};
 use crate::editor;
 use crate::model::{
-    collect_overlap_warnings, EntryValidation, TimeEntry, TimesheetFile,
-    save_timesheet, validate_timesheet, validation_status_summary,
+    collect_overlap_warnings, sort_day_entries_by_start, sort_timesheet_by_start,
+    EntryValidation, TimeEntry, TimesheetFile, save_timesheet, validate_timesheet,
+    validation_status_summary,
 };
 use crate::watcher::FileWatch;
 
@@ -82,6 +83,7 @@ pub(crate) enum FilterKind {
 }
 
 use super::edit::{EditField, EditSession};
+use super::edit::session::EditMode;
 
 struct ReloadContext {
     date_filter: DateFilter,
@@ -240,7 +242,51 @@ pub(crate) struct App {
 }
 
 impl App {
+    fn normalize_entry_order(&mut self) {
+        let dates: Vec<NaiveDate> = self.file.days.keys().copied().collect();
+        for date in dates {
+            let Some(entries) = self.file.days.get_mut(&date) else {
+                continue;
+            };
+            if entries.is_empty() {
+                continue;
+            }
+            let remap = sort_day_entries_by_start(entries);
+
+            if let Some((live_date, live_idx)) = self.live_entry
+                && live_date == date
+                && live_idx < remap.len()
+            {
+                self.live_entry = Some((date, remap[live_idx]));
+            }
+
+            if let Some((undo_date, undo_idx, _)) = &mut self.undo_slot
+                && *undo_date == date
+                && *undo_idx < remap.len()
+            {
+                *undo_idx = remap[*undo_idx];
+            }
+
+            if let Some(edit) = &mut self.edit {
+                if edit.date == date && edit.entry_index < remap.len() {
+                    edit.entry_index = remap[edit.entry_index];
+                }
+                if let EditMode::Edit {
+                    original_date,
+                    original_index,
+                    ..
+                } = &mut edit.mode
+                    && *original_date == date
+                    && *original_index < remap.len()
+                {
+                    *original_index = remap[*original_index];
+                }
+            }
+        }
+    }
+
     pub(crate) fn recompute(&mut self) {
+        self.normalize_entry_order();
         let today = Local::now().date_naive();
         let week_start =
             today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
@@ -943,7 +989,7 @@ impl App {
         if let Some((date, idx)) = live_snapshot {
             self.write_live_end_time(date, idx);
         }
-        save_timesheet(&self.path, &self.file)?;
+        save_timesheet(&self.path, &mut self.file)?;
         if let Some((date, idx)) = live_snapshot {
             self.restore_live_end_none(date, idx);
             self.live_entry = live_snapshot;
@@ -1190,6 +1236,7 @@ impl App {
         let file: TimesheetFile = serde_saphyr::from_str(&contents)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         self.file = file;
+        sort_timesheet_by_start(&mut self.file);
 
         let (all_tags, all_projects, all_accounts, all_descriptions) =
             collect_entry_metadata(&self.file);
@@ -1315,7 +1362,7 @@ impl App {
             return;
         };
         self.write_live_end_time(date, idx);
-        if save_timesheet(&self.path, &self.file).is_ok() {
+        if save_timesheet(&self.path, &mut self.file).is_ok() {
             self.watch.note_write(&self.path);
             self.restore_live_end_none(date, idx);
         }
@@ -2034,7 +2081,7 @@ mod accordion_tests {
 
     #[test]
     fn newest_first_reverses_within_day_entry_order() {
-        let second = TimeEntry {
+        let later = TimeEntry {
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -2044,7 +2091,10 @@ mod accordion_tests {
             description: String::new(),
             tags: Vec::new(),
         };
-        let mut app = test_app_with_day(DATE, vec![sample_entry(), second]);
+        // Intentionally unsorted on disk; recompute normalizes to ascending start time.
+        let mut app = test_app_with_day(DATE, vec![later.clone(), sample_entry()]);
+        assert_eq!(app.file.days[&DATE][0].start, "09:00");
+        assert_eq!(app.file.days[&DATE][1].start, "13:00");
         app.toggle_day_expansion(DATE);
 
         let entry_indices: Vec<usize> = app
@@ -2067,6 +2117,45 @@ mod accordion_tests {
             })
             .collect();
         assert_eq!(entry_indices, vec![0, 1]);
+    }
+
+    #[test]
+    fn start_time_edit_reorders_entries_in_file() {
+        let later = TimeEntry {
+            project: "Q".into(),
+            account: "A".into(),
+            start: "13:00".into(),
+            end_time: Some("17:00".into()),
+            break_mins: 0,
+            billable: true,
+            description: String::new(),
+            tags: Vec::new(),
+        };
+        let mut app = test_app_with_day(DATE, vec![sample_entry(), later]);
+        app.file.days.get_mut(&DATE).unwrap()[1].start = "08:00".into();
+        app.recompute();
+        assert_eq!(app.file.days[&DATE][0].start, "08:00");
+        assert_eq!(app.file.days[&DATE][1].start, "09:00");
+    }
+
+    #[test]
+    fn live_entry_index_follows_start_time_sort() {
+        let later = TimeEntry {
+            project: "Q".into(),
+            account: "A".into(),
+            start: "13:00".into(),
+            end_time: Some("17:00".into()),
+            break_mins: 0,
+            billable: true,
+            description: String::new(),
+            tags: Vec::new(),
+        };
+        let mut app = test_app_with_day(DATE, vec![later, sample_entry()]);
+        // Reintroduce unsorted file order while live_entry tracks the 13:00 row.
+        app.file.days.get_mut(&DATE).unwrap().swap(0, 1);
+        app.live_entry = Some((DATE, 0));
+        app.recompute();
+        assert_eq!(app.live_entry, Some((DATE, 1)));
     }
 
     #[test]

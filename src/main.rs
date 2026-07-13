@@ -15,7 +15,7 @@ use chrono::Local;
 use clap::Parser;
 
 use edit::seed_today_if_empty;
-use model::TimesheetFile;
+use model::{sort_timesheet_by_start, TimesheetFile};
 
 #[derive(Parser)]
 #[command(name = "rtime", version, about = "Evaluate YAML-based time tracking files")]
@@ -67,6 +67,7 @@ fn main() {
         eprintln!("Error parsing YAML file: {}", e);
         process::exit(1);
     });
+    sort_timesheet_by_start(&mut file);
 
     let today = Local::now().date_naive();
     let now = Local::now().time();

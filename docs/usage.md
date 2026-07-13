@@ -49,6 +49,8 @@ The seed is written to disk automatically when the TUI starts (write-through sav
 
 The timesheet file uses dates as top-level keys, each mapping to a list of time entries. An optional `notes` section can be added alongside the date keys.
 
+Entries within a day are stored in ascending start-time order (`HH:MM`). rtime normalizes order on load and save.
+
 ### Time Entry Fields
 
 | Field         | Type       | Required | Default | Description                          |
