@@ -200,13 +200,22 @@ impl EditSession {
     }
 
     fn apply_create_draft_to_file(&mut self, app: &mut App) -> Result<(), String> {
-        let Some(entries) = app.file.days.get_mut(&self.date) else {
-            return Err("Entry not found".to_string());
-        };
-        let Some(entry) = entries.get_mut(self.entry_index) else {
-            return Err("Entry not found".to_string());
-        };
-        *entry = self.draft.clone();
+        {
+            let Some(entries) = app.file.days.get_mut(&self.date) else {
+                return Err("Entry not found".to_string());
+            };
+            let Some(entry) = entries.get_mut(self.entry_index) else {
+                return Err("Entry not found".to_string());
+            };
+            *entry = self.draft.clone();
+        }
+        // The commit may have changed the draft's start time, which re-sorts
+        // the day. The session lives *outside* `app.edit` while this runs
+        // (the input layer takes it out), so `App::recompute` cannot remap
+        // `entry_index` for us — follow the remap here or the next commit
+        // would overwrite an unrelated sibling entry.
+        let remap = app.sort_day_and_remap(self.date);
+        self.entry_index = remap[self.entry_index];
         Ok(())
     }
 
@@ -241,6 +250,16 @@ impl EditSession {
                     *entry = draft;
                 } else {
                     return Err("Entry not found".to_string());
+                }
+
+                // A changed start time (or the insert above) re-sorts the
+                // day, and the session is detached from `app.edit` here, so
+                // follow the remap ourselves. Without this the re-anchored
+                // session would target the wrong entry on a retry after a
+                // failed persist, and the restored selection would be off.
+                let remap = app.sort_day_and_remap(self.date);
+                if self.entry_index < remap.len() {
+                    self.entry_index = remap[self.entry_index];
                 }
             }
         }
