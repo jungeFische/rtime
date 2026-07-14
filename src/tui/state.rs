@@ -985,15 +985,23 @@ impl App {
     }
 
     fn save_to_disk(&mut self) -> io::Result<()> {
+        // Canonicalize in-memory order first. `save_timesheet` sorts the file,
+        // so the index we use to write/restore the live entry's temporary end
+        // time is only stable if the file is already sorted going in. Sorting
+        // here (which also remaps `live_entry`) makes that sort idempotent and
+        // keeps the write/restore aimed at the same entry.
+        self.normalize_entry_order();
         let live_snapshot = self.live_entry;
         if let Some((date, idx)) = live_snapshot {
             self.write_live_end_time(date, idx);
         }
-        save_timesheet(&self.path, &mut self.file)?;
+        let result = save_timesheet(&self.path, &mut self.file);
+        // Always restore the open-ended state in memory, even if the write
+        // failed, so the live entry never lingers with a stale end time.
         if let Some((date, idx)) = live_snapshot {
             self.restore_live_end_none(date, idx);
-            self.live_entry = live_snapshot;
         }
+        result?;
         self.watch.note_write(&self.path);
         self.persist_failed = false;
         self.recompute();
@@ -1032,10 +1040,16 @@ impl App {
         let entry = clone_entry_for_new(&source, now, false);
         let entries = self.file.days.entry(date).or_default();
         entries.push(entry.clone());
+        // The new entry's start is the current clock time, so on a historical
+        // day it does not necessarily stay last after sorting. Follow the
+        // remap to the new entry's true index instead of assuming it is last,
+        // otherwise the edit session would overwrite an unrelated entry.
+        let pushed_index = entries.len() - 1;
+        let remap = sort_day_entries_by_start(entries);
+        let entry_index = remap[pushed_index];
         self.refresh_metadata();
         self.recompute();
 
-        let entry_index = self.file.days[&date].len() - 1;
         self.select_collapsed_entry(date, entry_index);
 
         let (session, warn) =
@@ -1073,7 +1087,13 @@ impl App {
         entry.project.clear();
         let entries = self.file.days.entry(date).or_default();
         entries.push(entry.clone());
-        let entry_index = entries.len() - 1;
+        // A live entry starts at the current clock time, which on a historical
+        // day sorts *before* existing later entries. Sort now and follow the
+        // remap so the tracked index points at the new entry rather than a
+        // stale "last" slot that would clobber an unrelated existing entry.
+        let pushed_index = entries.len() - 1;
+        let remap = sort_day_entries_by_start(entries);
+        let entry_index = remap[pushed_index];
         self.live_entry = Some((date, entry_index));
         self.refresh_metadata();
         self.recompute();
@@ -1358,13 +1378,18 @@ impl App {
         if self.last_auto_save.elapsed() < Duration::from_secs(60) {
             return;
         }
+        // Sort first so the write/restore index survives the sort inside
+        // `save_timesheet` (see `save_to_disk`), then read the remapped index.
+        self.normalize_entry_order();
         let Some((date, idx)) = self.live_entry else {
             return;
         };
         self.write_live_end_time(date, idx);
-        if save_timesheet(&self.path, &mut self.file).is_ok() {
+        let saved = save_timesheet(&self.path, &mut self.file).is_ok();
+        // Restore the open-ended state regardless of the write outcome.
+        self.restore_live_end_none(date, idx);
+        if saved {
             self.watch.note_write(&self.path);
-            self.restore_live_end_none(date, idx);
         }
         self.last_auto_save = Instant::now();
     }
@@ -1882,25 +1907,38 @@ mod quick_action_tests {
         None => panic!("invalid test date"),
     };
 
-    #[test]
-    fn switch_project_without_live_opens_live_draft() {
+    fn completed(start: &str, end: &str, description: &str) -> TimeEntry {
+        TimeEntry {
+            project: "Alpha".into(),
+            account: "A".into(),
+            start: start.into(),
+            end_time: Some(end.into()),
+            break_mins: 0,
+            billable: true,
+            description: description.into(),
+            tags: Vec::new(),
+        }
+    }
+
+    fn live_open(start: &str) -> TimeEntry {
+        TimeEntry {
+            project: "Beta".into(),
+            account: "A".into(),
+            start: start.into(),
+            end_time: None,
+            break_mins: 0,
+            billable: true,
+            description: "live".into(),
+            tags: Vec::new(),
+        }
+    }
+
+    fn app_with_day(entries: Vec<TimeEntry>) -> App {
         let mut file = TimesheetFile {
             notes: vec![],
             days: Default::default(),
         };
-        file.days.insert(
-            DATE,
-            vec![TimeEntry {
-                project: "Alpha".into(),
-                account: "A".into(),
-                start: "09:00".into(),
-                end_time: Some("12:00".into()),
-                break_mins: 0,
-                billable: true,
-                description: String::new(),
-                tags: Vec::new(),
-            }],
-        );
+        file.days.insert(DATE, entries);
         let (all_tags, all_projects, all_accounts, all_descriptions) =
             crate::edit::collect_entry_metadata(&file);
         let mut app = App {
@@ -1942,6 +1980,12 @@ mod quick_action_tests {
             last_auto_save: Instant::now(),
         };
         app.recompute();
+        app
+    }
+
+    #[test]
+    fn switch_project_without_live_opens_live_draft() {
+        let mut app = app_with_day(vec![completed("09:00", "12:00", "")]);
         app.switch_project();
         assert!(app.live_entry.is_some());
         assert!(app.edit.is_some());
@@ -1953,6 +1997,130 @@ mod quick_action_tests {
         assert_eq!(
             app.file.days[&live_date][live_idx].project, "",
             "switch_project should clear the cloned project"
+        );
+    }
+
+    /// Regression: after `switch_project` the edit session must point at the
+    /// same slot as the live entry. The new live entry starts at the current
+    /// clock time, so sorting by start moves it away from the last index; a
+    /// stale index would make the create draft overwrite an unrelated entry
+    /// (data loss / scrambled start & end times). See the `p` then save bug.
+    #[test]
+    fn switch_project_edit_session_tracks_live_entry_after_sort() {
+        // Fill the whole day so that, whatever time "now" rounds to, the new
+        // live entry almost never lands on the last index — forcing the sort
+        // remap to be non-identity and exercising the index bookkeeping.
+        let entries: Vec<TimeEntry> = (0..96)
+            .map(|q| {
+                let mins = q * 15;
+                let start = format!("{:02}:{:02}", mins / 60, mins % 60);
+                let end_mins = mins + 5;
+                let end = format!("{:02}:{:02}", end_mins / 60, end_mins % 60);
+                completed(&start, &end, &format!("entry-{q}"))
+            })
+            .collect();
+        let mut app = app_with_day(entries);
+
+        app.switch_project();
+
+        let (live_date, live_idx) = app.live_entry.expect("live entry set");
+        let session = app.edit.as_ref().expect("edit session open");
+        assert_eq!(
+            (session.date, session.entry_index),
+            (live_date, live_idx),
+            "edit session must reference the same slot as the live entry"
+        );
+        let tracked = &app.file.days[&live_date][live_idx];
+        assert_eq!(tracked.project, "", "tracked entry must be the live draft");
+        assert!(
+            tracked.end_time.is_none(),
+            "tracked entry must be the live (open-ended) draft"
+        );
+    }
+
+    /// Regression: pressing `p` on a historical day and then saving must not
+    /// mutate or drop any pre-existing entry. Previously the edit session
+    /// wrote its draft over a wrongly-indexed sibling, corrupting its
+    /// start/end times and duplicating rows.
+    #[test]
+    fn switch_project_then_save_preserves_existing_entries() {
+        let originals = vec![
+            completed("09:00", "12:00", "morning"),
+            completed("18:00", "19:38", "evening"),
+            completed("21:45", "23:16", "night"),
+        ];
+        let mut app = app_with_day(originals.clone());
+
+        app.switch_project();
+        app.save_edit();
+
+        let day = &app.file.days[&DATE];
+        assert_eq!(
+            day.len(),
+            originals.len() + 1,
+            "exactly one new entry should be added"
+        );
+        for original in &originals {
+            assert!(
+                day.iter().any(|e| e.start == original.start
+                    && e.end_time == original.end_time
+                    && e.description == original.description),
+                "existing entry {:?} must survive unchanged",
+                original.description
+            );
+        }
+    }
+
+    /// Regression: saving while a day's in-memory order has drifted out of
+    /// start-time order must not clear the wrong entry's end time. Previously
+    /// `save_to_disk` wrote a temporary end at the live index, let
+    /// `save_timesheet` sort, then restored `None` at the *same* index — which
+    /// then pointed at a different (completed) entry, wiping its end time.
+    #[test]
+    fn save_preserves_end_times_when_memory_order_drifts() {
+        let path = std::env::temp_dir().join("rtime_harden_save_test.yaml");
+        let mut app = app_with_day(vec![completed("09:00", "12:00", "morning")]);
+        app.path = path.clone();
+        app.watch = FileWatch::new(&path, false);
+
+        // Force an unsorted layout: the live (open-ended) entry sits *before*
+        // an earlier completed entry, so `save_timesheet`'s sort will reorder.
+        app.file.days.insert(
+            DATE,
+            vec![live_open("18:00"), completed("09:00", "12:00", "morning")],
+        );
+        app.live_entry = Some((DATE, 0));
+
+        app.save().expect("save succeeds");
+
+        let day = &app.file.days[&DATE];
+        let morning = day.iter().find(|e| e.start == "09:00").expect("morning");
+        assert_eq!(
+            morning.end_time.as_deref(),
+            Some("12:00"),
+            "completed entry must keep its end time"
+        );
+        let evening = day.iter().find(|e| e.start == "18:00").expect("evening");
+        assert!(
+            evening.end_time.is_none(),
+            "live entry must stay open-ended in memory after save"
+        );
+        let (ld, li) = app.live_entry.expect("live entry retained");
+        assert_eq!(
+            app.file.days[&ld][li].start, "18:00",
+            "live_entry must still point at the open-ended entry"
+        );
+
+        // On disk the live entry is materialized with a concrete end time.
+        let saved: TimesheetFile =
+            serde_saphyr::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let disk_evening = saved.days[&DATE]
+            .iter()
+            .find(|e| e.start == "18:00")
+            .expect("evening on disk");
+        assert!(
+            disk_evening.end_time.is_some(),
+            "saved file should give the live entry a concrete end time"
         );
     }
 }
