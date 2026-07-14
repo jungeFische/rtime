@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use chrono::{Duration, NaiveDate, NaiveTime, Timelike};
 
-use crate::model::{TimeEntry, TimesheetFile, has_time_entries};
+use crate::model::{EntryId, TimeEntry, TimesheetFile, has_time_entries};
 
 /// Seed values carried into a freshly-created TimeEntry.
 #[derive(Debug, Default)]
@@ -74,6 +74,7 @@ pub fn clone_entry_for_new(source: &TimeEntry, now: NaiveTime, live: bool) -> Ti
         Some(format_hh_mm(end))
     };
     TimeEntry {
+        id: EntryId::fresh(),
         project: source.project.clone(),
         account: source.account.clone(),
         start,
@@ -90,6 +91,7 @@ pub fn default_new_entry(file: &TimesheetFile, now: NaiveTime) -> TimeEntry {
     let defaults = last_entry_defaults(file);
     let (start, end_time) = default_entry_times_at(now);
     TimeEntry {
+        id: EntryId::fresh(),
         project: defaults.project,
         account: defaults.account,
         start,
@@ -248,6 +250,7 @@ mod tests {
 
     fn sample_entry() -> TimeEntry {
         TimeEntry {
+            id: EntryId::fresh(),
             project: "Alpha".into(),
             account: "ACC-1".into(),
             start: "09:00".into(),

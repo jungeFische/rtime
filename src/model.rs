@@ -1,13 +1,31 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::NaiveDate;
 use chrono::NaiveTime;
 use serde::{Deserialize, Serialize};
 
+/// In-memory identity of a time entry. Never serialized; every entry gets a
+/// fresh id when constructed or parsed. All app state that needs to refer to
+/// an entry across mutations (live tracking, undo, the edit session) stores
+/// an `EntryId` and resolves it to a position on demand, so re-sorting a
+/// day's `Vec<TimeEntry>` can never invalidate a reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EntryId(u64);
+
+impl EntryId {
+    pub fn fresh() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimeEntry {
+    #[serde(skip, default = "EntryId::fresh")]
+    pub id: EntryId,
     pub project: String,
     pub account: String,
     pub start: String,
@@ -242,20 +260,12 @@ fn compare_entries_by_start(a: &TimeEntry, b: &TimeEntry) -> std::cmp::Ordering 
     }
 }
 
-/// Sort entries ascending by start time. Returns `old_index -> new_index` remap.
-pub fn sort_day_entries_by_start(entries: &mut Vec<TimeEntry>) -> Vec<usize> {
-    let len = entries.len();
-    let mut order: Vec<usize> = (0..len).collect();
-    order.sort_by(|&i, &j| {
-        compare_entries_by_start(&entries[i], &entries[j]).then_with(|| i.cmp(&j))
-    });
-    let sorted: Vec<TimeEntry> = order.iter().map(|&i| entries[i].clone()).collect();
-    *entries = sorted;
-    let mut remap = vec![0usize; len];
-    for (new_idx, &old_idx) in order.iter().enumerate() {
-        remap[old_idx] = new_idx;
-    }
-    remap
+/// Sort entries ascending by start time. Stable, so equal (or equally
+/// unparseable) start times keep their file order and repeated sorts are
+/// the identity. Entry identity lives in `TimeEntry::id`, so no remap is
+/// needed — nothing may hold a positional index across this call.
+pub fn sort_day_entries_by_start(entries: &mut [TimeEntry]) {
+    entries.sort_by(compare_entries_by_start);
 }
 
 pub fn sort_timesheet_by_start(file: &mut TimesheetFile) {
@@ -284,6 +294,7 @@ mod tests {
 
     fn entry(start: &str, end: &str) -> TimeEntry {
         TimeEntry {
+            id: EntryId::fresh(),
             project: "P".into(),
             account: "A".into(),
             start: start.into(),
@@ -420,6 +431,7 @@ mod tests {
     #[test]
     fn net_minutes_none_when_end_missing() {
         let entry = TimeEntry {
+            id: EntryId::fresh(),
             project: "P".into(),
             account: "A".into(),
             start: "09:00".into(),
@@ -448,6 +460,7 @@ mod tests {
         days.insert(
             date,
             vec![TimeEntry {
+                id: EntryId::fresh(),
                 project: "P".into(),
                 account: "A".into(),
                 start: "09:00".into(),
@@ -544,10 +557,19 @@ mod tests {
     }
 
     #[test]
-    fn sort_day_entries_by_start_returns_remap() {
+    fn sort_day_entries_by_start_preserves_identity() {
         let mut entries = vec![entry("13:00", "17:00"), entry("09:00", "12:00")];
-        let remap = sort_day_entries_by_start(&mut entries);
-        assert_eq!(remap, vec![1, 0]);
+        let moved_id = entries[0].id;
+        sort_day_entries_by_start(&mut entries);
+        assert_eq!(entries[1].id, moved_id, "id must travel with the entry");
+    }
+
+    #[test]
+    fn parsed_entries_get_distinct_ids() {
+        let yaml = "2026-06-24:\n  - project: P\n    account: A\n    start: \"09:00\"\n  - project: P\n    account: A\n    start: \"13:00\"\n";
+        let file: TimesheetFile = serde_saphyr::from_str(yaml).unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 6, 24).unwrap();
+        assert_ne!(file.days[&date][0].id, file.days[&date][1].id);
     }
 
     #[test]

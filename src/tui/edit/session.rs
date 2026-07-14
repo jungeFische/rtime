@@ -1,6 +1,6 @@
 use chrono::NaiveDate;
 
-use crate::model::TimeEntry;
+use crate::model::{EntryId, TimeEntry};
 use crate::tui::state::App;
 
 use super::field::{EditField, ALL_FIELDS};
@@ -12,13 +12,15 @@ pub(crate) enum EditMode {
     Edit {
         original: TimeEntry,
         original_date: NaiveDate,
-        original_index: usize,
     },
 }
 
 pub(crate) struct EditSession {
     pub(crate) date: NaiveDate,
-    pub(crate) entry_index: usize,
+    /// Identity of the entry being edited. Create drafts are materialized in
+    /// the file immediately, so this always refers to an in-file entry;
+    /// positions are resolved on demand and survive any re-sort.
+    pub(crate) entry_id: EntryId,
     pub(crate) mode: EditMode,
     pub(crate) draft: TimeEntry,
     pub(crate) focus: EditField,
@@ -35,11 +37,10 @@ impl EditSession {
     pub(crate) fn new_create(
         app: &App,
         date: NaiveDate,
-        entry_index: usize,
         draft: TimeEntry,
         focus: EditField,
     ) -> (Self, Option<String>) {
-        let is_live = app.is_live_entry(date, entry_index);
+        let is_live = app.live_entry == Some(draft.id);
         let (widget, warn) = FieldWidget::for_field(
             focus,
             &draft,
@@ -50,7 +51,7 @@ impl EditSession {
         (
             Self {
                 date,
-                entry_index,
+                entry_id: draft.id,
                 mode: EditMode::Create,
                 draft,
                 focus,
@@ -66,12 +67,11 @@ impl EditSession {
     pub(crate) fn new_edit(
         app: &App,
         date: NaiveDate,
-        entry_index: usize,
         entry: &TimeEntry,
         focus: EditField,
     ) -> (Self, Option<String>) {
         let draft = entry.clone();
-        let is_live = app.is_live_entry(date, entry_index);
+        let is_live = app.live_entry == Some(entry.id);
         let (widget, warn) = FieldWidget::for_field(
             focus,
             &draft,
@@ -82,11 +82,10 @@ impl EditSession {
         (
             Self {
                 date,
-                entry_index,
+                entry_id: entry.id,
                 mode: EditMode::Edit {
                     original: entry.clone(),
                     original_date: date,
-                    original_index: entry_index,
                 },
                 draft,
                 focus,
@@ -119,10 +118,8 @@ impl EditSession {
             let new_date = NaiveDate::parse_from_str(date_str.trim(), "%Y-%m-%d")
                 .map_err(|_| format!("Invalid date '{date_str}', use YYYY-MM-DD"))?;
             if new_date != self.date {
-                let old_date = self.date;
-                let old_index = self.entry_index;
                 if self.is_creating() {
-                    self.entry_index = app.move_entry(old_date, old_index, new_date);
+                    app.move_entry(self.entry_id, new_date);
                 }
                 self.date = new_date;
                 self.mark_modified();
@@ -154,7 +151,7 @@ impl EditSession {
     }
 
     pub(crate) fn reload_widget(&mut self, app: &App) -> Option<String> {
-        let is_live = app.is_live_entry(self.date, self.entry_index);
+        let is_live = app.live_entry == Some(self.entry_id);
         let (widget, warn) = FieldWidget::for_field(
             self.focus,
             &self.draft,
@@ -175,7 +172,7 @@ impl EditSession {
         }
 
         if self.is_creating() {
-            if let Err(err) = self.apply_create_draft_to_file(app) {
+            if let Err(err) = self.apply_draft_to_file(app) {
                 app.push_app_message(crate::tui::state::AppMessageKind::Error, err);
                 return;
             }
@@ -199,88 +196,52 @@ impl EditSession {
         }
     }
 
-    fn apply_create_draft_to_file(&mut self, app: &mut App) -> Result<(), String> {
-        {
-            let Some(entries) = app.file.days.get_mut(&self.date) else {
-                return Err("Entry not found".to_string());
-            };
-            let Some(entry) = entries.get_mut(self.entry_index) else {
-                return Err("Entry not found".to_string());
-            };
-            *entry = self.draft.clone();
-        }
-        // The commit may have changed the draft's start time, which re-sorts
-        // the day. The session lives *outside* `app.edit` while this runs
-        // (the input layer takes it out), so `App::recompute` cannot remap
-        // `entry_index` for us — follow the remap here or the next commit
-        // would overwrite an unrelated sibling entry.
-        let remap = app.sort_day_and_remap(self.date);
-        self.entry_index = remap[self.entry_index];
+    /// Write the draft over the in-file entry it represents, located by id.
+    fn apply_draft_to_file(&mut self, app: &mut App) -> Result<(), String> {
+        let Some((date, entry_index)) = app.locate_entry(self.entry_id) else {
+            return Err("Entry not found".to_string());
+        };
+        let Some(entry) = app
+            .file
+            .days
+            .get_mut(&date)
+            .and_then(|entries| entries.get_mut(entry_index))
+        else {
+            return Err("Entry not found".to_string());
+        };
+        *entry = self.draft.clone();
         Ok(())
     }
 
     pub(crate) fn save(&mut self, app: &mut App) -> Result<(), String> {
         self.sync_widget_to_draft(app)?;
 
-        match &self.mode {
-            EditMode::Create => {
-                self.apply_create_draft_to_file(app)?;
-            }
-            EditMode::Edit {
-                original_date,
-                original_index,
-                ..
-            } => {
-                let from_date = *original_date;
-                let from_index = *original_index;
-                let target_date = self.date;
-                let draft = self.draft.clone();
-
-                if target_date != from_date || self.entry_index != from_index {
-                    app.remove_entry_at(from_date, from_index);
-                    let new_index = app.insert_entry(target_date, draft);
-                    self.entry_index = new_index;
-                    self.date = target_date;
-                } else if let Some(entry) = app
-                    .file
-                    .days
-                    .get_mut(&target_date)
-                    .and_then(|e| e.get_mut(self.entry_index))
-                {
-                    *entry = draft;
-                } else {
-                    return Err("Entry not found".to_string());
-                }
-
-                // A changed start time (or the insert above) re-sorts the
-                // day, and the session is detached from `app.edit` here, so
-                // follow the remap ourselves. Without this the re-anchored
-                // session would target the wrong entry on a retry after a
-                // failed persist, and the restored selection would be off.
-                let remap = app.sort_day_and_remap(self.date);
-                if self.entry_index < remap.len() {
-                    self.entry_index = remap[self.entry_index];
-                }
-            }
+        // In Edit mode a date change is deferred until save; move the entry
+        // now. (Create drafts are moved eagerly in `sync_widget_to_draft`.)
+        // Identity travels with the entry, so live tracking survives.
+        if let Some((current_date, _)) = app.locate_entry(self.entry_id)
+            && current_date != self.date
+        {
+            app.move_entry(self.entry_id, self.date);
         }
+        self.apply_draft_to_file(app)?;
 
         // The draft is applied; re-anchor the session so a retry after a
-        // failed persist doesn't move/remove the wrong entry.
+        // failed persist starts from the saved state.
         self.mode = EditMode::Edit {
             original: self.draft.clone(),
             original_date: self.date,
-            original_index: self.entry_index,
         };
 
-        if self.draft.end_time.is_some()
-            && app.live_entry == Some((self.date, self.entry_index))
-        {
+        if self.draft.end_time.is_some() && app.live_entry == Some(self.entry_id) {
             app.clear_live_entry();
         }
 
         app.refresh_metadata();
         app.recompute();
-        app.select_collapsed_entry(self.date, self.entry_index);
+        if let Some((date, entry_index)) = app.locate_entry(self.entry_id) {
+            app.select_collapsed_entry(date, entry_index);
+        }
 
         if !app.date_matches_filter(self.date) {
             app.push_app_message(
@@ -302,7 +263,7 @@ impl EditSession {
 
     pub(crate) fn discard(&mut self, app: &mut App) {
         if self.is_creating() {
-            app.remove_entry_at(self.date, self.entry_index);
+            app.remove_entry_by_id(self.entry_id);
             app.refresh_metadata();
             app.recompute();
         }
@@ -318,7 +279,7 @@ impl EditSession {
             EditField::Date => self.date.format("%Y-%m-%d").to_string(),
             EditField::Start => self.draft.start.clone(),
             EditField::End => {
-                if app.is_live_entry(self.date, self.entry_index) {
+                if app.live_entry == Some(self.entry_id) {
                     "(live)".to_string()
                 } else {
                     self.draft
@@ -350,18 +311,25 @@ impl EditSession {
 
     pub(crate) fn overlap_warning(&self, app: &App) -> Option<String> {
         let mut entries = app.file.days.get(&self.date)?.clone();
-        if self.entry_index < entries.len() {
-            entries[self.entry_index] = self.draft.clone();
-        } else {
-            entries.push(self.draft.clone());
-        }
+        let draft_index = match entries.iter().position(|e| e.id == self.entry_id) {
+            Some(idx) => {
+                entries[idx] = self.draft.clone();
+                idx
+            }
+            None => {
+                // The entry still lives on another day (date changed in Edit
+                // mode); preview the draft as an addition to the target day.
+                entries.push(self.draft.clone());
+                entries.len() - 1
+            }
+        };
         let issues = crate::model::validate_timesheet(&crate::model::TimesheetFile {
             notes: vec![],
             days: std::collections::BTreeMap::from([(self.date, entries)]),
         });
         issues
             .iter()
-            .find(|i| i.index == self.entry_index)
+            .find(|i| i.index == draft_index)
             .map(|_| "Draft overlaps another entry on this day".to_string())
     }
 }

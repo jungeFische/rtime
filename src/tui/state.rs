@@ -12,8 +12,8 @@ use ratatui::{
 use crate::edit::{clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date};
 use crate::editor;
 use crate::model::{
-    collect_overlap_warnings, sort_day_entries_by_start, sort_timesheet_by_start,
-    EntryValidation, TimeEntry, TimesheetFile, save_timesheet, validate_timesheet,
+    collect_overlap_warnings, sort_timesheet_by_start,
+    EntryId, EntryValidation, TimeEntry, TimesheetFile, save_timesheet, validate_timesheet,
     validation_status_summary,
 };
 use crate::watcher::FileWatch;
@@ -83,7 +83,6 @@ pub(crate) enum FilterKind {
 }
 
 use super::edit::{EditField, EditSession};
-use super::edit::session::EditMode;
 
 struct ReloadContext {
     date_filter: DateFilter,
@@ -228,7 +227,7 @@ pub(crate) struct App {
     pub(crate) notes_edit_buffer: String,
     // Editing
     pub(crate) edit: Option<EditSession>,
-    pub(crate) undo_slot: Option<(NaiveDate, usize, TimeEntry)>,
+    pub(crate) undo_slot: Option<(NaiveDate, TimeEntry)>,
     pub(crate) persist_failed: bool,
     pub(crate) message_log: Vec<AppMessage>,
     pub(crate) message_scroll_offset: usize,
@@ -237,61 +236,27 @@ pub(crate) struct App {
     pub(crate) messages_viewport_lines: u16,
     pub(crate) validation_summary: Option<String>,
     pub(crate) watch: FileWatch,
-    pub(crate) live_entry: Option<(NaiveDate, usize)>,
+    pub(crate) live_entry: Option<EntryId>,
     pub(crate) last_auto_save: Instant,
 }
 
 impl App {
-    /// Sort one day's entries by start time and remap every app-held index
-    /// into that day (`live_entry`, `undo_slot`, an open edit session).
-    /// Returns the `old_index -> new_index` remap so callers can update any
-    /// locally-held indices too. This is the ONLY place a day may be
-    /// reordered; anything holding an index across a call must follow the
-    /// returned remap.
-    pub(crate) fn sort_day_and_remap(&mut self, date: NaiveDate) -> Vec<usize> {
-        let Some(entries) = self.file.days.get_mut(&date) else {
-            return Vec::new();
-        };
-        let remap = sort_day_entries_by_start(entries);
-
-        if let Some((live_date, live_idx)) = self.live_entry
-            && live_date == date
-            && live_idx < remap.len()
-        {
-            self.live_entry = Some((date, remap[live_idx]));
-        }
-
-        if let Some((undo_date, undo_idx, _)) = &mut self.undo_slot
-            && *undo_date == date
-            && *undo_idx < remap.len()
-        {
-            *undo_idx = remap[*undo_idx];
-        }
-
-        if let Some(edit) = &mut self.edit {
-            if edit.date == date && edit.entry_index < remap.len() {
-                edit.entry_index = remap[edit.entry_index];
-            }
-            if let EditMode::Edit {
-                original_date,
-                original_index,
-                ..
-            } = &mut edit.mode
-                && *original_date == date
-                && *original_index < remap.len()
-            {
-                *original_index = remap[*original_index];
-            }
-        }
-
-        remap
+    /// Canonical in-memory order: every day sorted by start time. All entry
+    /// references (`live_entry`, `undo_slot`, the edit session) are stored
+    /// as `EntryId`s and resolved to positions on demand, so re-sorting
+    /// never invalidates anything.
+    fn normalize_entry_order(&mut self) {
+        sort_timesheet_by_start(&mut self.file);
     }
 
-    fn normalize_entry_order(&mut self) {
-        let dates: Vec<NaiveDate> = self.file.days.keys().copied().collect();
-        for date in dates {
-            self.sort_day_and_remap(date);
+    /// Resolve an entry id to its current `(date, index)` position.
+    pub(crate) fn locate_entry(&self, id: EntryId) -> Option<(NaiveDate, usize)> {
+        for (date, entries) in &self.file.days {
+            if let Some(idx) = entries.iter().position(|e| e.id == id) {
+                return Some((*date, idx));
+            }
         }
+        None
     }
 
     pub(crate) fn recompute(&mut self) {
@@ -320,7 +285,7 @@ impl App {
                 if !self.matches_entry(entry) {
                     continue;
                 }
-                let is_live = self.live_entry == Some((*date, entry_index));
+                let is_live = self.live_entry == Some(entry.id);
                 let (end_time, net_minutes) = if is_live {
                     let now = Local::now().time();
                     let end_str = format!("{:02}:{:02}", now.hour(), now.minute());
@@ -700,8 +665,7 @@ impl App {
         else {
             return;
         };
-        let (session, warn) =
-            EditSession::new_edit(self, date, entry_index, &entry, EditField::Start);
+        let (session, warn) = EditSession::new_edit(self, date, &entry, EditField::Start);
         if let Some(msg) = warn {
             self.push_app_message(AppMessageKind::Warning, msg);
         }
@@ -727,17 +691,11 @@ impl App {
             return;
         }
         let removed = entries[entry_index].clone();
-        self.undo_slot = Some((date, entry_index, removed));
-
-        if let Some((live_date, live_idx)) = self.live_entry
-            && live_date == date
-        {
-            if live_idx == entry_index {
-                self.live_entry = None;
-            } else if live_idx > entry_index {
-                self.live_entry = Some((date, live_idx - 1));
-            }
+        if self.live_entry == Some(removed.id) {
+            self.live_entry = None;
         }
+        self.undo_slot = Some((date, removed));
+
         if let Some(entries) = self.file.days.get_mut(&date) {
             entries.remove(entry_index);
             if entries.is_empty() {
@@ -753,23 +711,17 @@ impl App {
     }
 
     pub(crate) fn undo_delete(&mut self) {
-        let Some((date, index, entry)) = self.undo_slot.take() else {
+        let Some((date, entry)) = self.undo_slot.take() else {
             return;
         };
-        let entries = self.file.days.entry(date).or_default();
-        let insert_at = index.min(entries.len());
-        entries.insert(insert_at, entry);
-        // Deleting shifted any later live entry down; restoring shifts it back.
-        if let Some((live_date, live_idx)) = self.live_entry
-            && live_date == date
-            && live_idx >= insert_at
-        {
-            self.live_entry = Some((date, live_idx + 1));
-        }
+        let id = entry.id;
+        self.file.days.entry(date).or_default().push(entry);
         self.expanded_days.insert(date);
         self.refresh_metadata();
         self.recompute();
-        self.select_collapsed_entry(date, insert_at);
+        if let Some((date, entry_index)) = self.locate_entry(id) {
+            self.select_collapsed_entry(date, entry_index);
+        }
         self.persist_and_report();
         if !self.persist_failed {
             self.push_app_message(AppMessageKind::Info, "Restored deleted entry");
@@ -966,6 +918,17 @@ impl App {
         }
     }
 
+    /// Advance or retreat field focus in the open edit form. The session is
+    /// borrowed through a brief take/restore so callers never hold a detached
+    /// session across a re-sort; entry identity is by `EntryId`, not index.
+    pub(crate) fn edit_move_focus(&mut self, delta: i32) {
+        let Some(mut session) = self.edit.take() else {
+            return;
+        };
+        session.move_focus(self, delta);
+        self.edit = Some(session);
+    }
+
     /// Write-through save. If an external change is pending (reload is
     /// deferred while the form is open), the in-app mutation wins: skipping
     /// the write here would let the deferred reload silently drop the user's
@@ -994,22 +957,15 @@ impl App {
     }
 
     fn save_to_disk(&mut self) -> io::Result<()> {
-        // Canonicalize in-memory order first. `save_timesheet` sorts the file,
-        // so the index we use to write/restore the live entry's temporary end
-        // time is only stable if the file is already sorted going in. Sorting
-        // here (which also remaps `live_entry`) makes that sort idempotent and
-        // keeps the write/restore aimed at the same entry.
-        self.normalize_entry_order();
-        let live_snapshot = self.live_entry;
-        if let Some((date, idx)) = live_snapshot {
-            self.write_live_end_time(date, idx);
-        }
+        // The live entry is materialized with a concrete end time on disk
+        // only; write it before the save and restore the open-ended state
+        // after. Both target the entry by id, so the sort inside
+        // `save_timesheet` cannot redirect the restore.
+        self.write_live_end_time();
         let result = save_timesheet(&self.path, &mut self.file);
         // Always restore the open-ended state in memory, even if the write
         // failed, so the live entry never lingers with a stale end time.
-        if let Some((date, idx)) = live_snapshot {
-            self.restore_live_end_none(date, idx);
-        }
+        self.restore_live_end_none();
         result?;
         self.watch.note_write(&self.path);
         self.persist_failed = false;
@@ -1047,24 +1003,15 @@ impl App {
         let now = Local::now().time();
         let source = self.clone_source_for_new_entry(date);
         let entry = clone_entry_for_new(&source, now, false);
-        let entries = self.file.days.entry(date).or_default();
-        entries.push(entry.clone());
-        // The new entry's start is the current clock time, so on a historical
-        // day it does not necessarily stay last after sorting. Follow the
-        // remap to the new entry's true index instead of assuming it is last,
-        // otherwise the edit session would overwrite an unrelated entry.
-        // `sort_day_and_remap` also re-points `live_entry`/`undo_slot` when
-        // the insert shifts them.
-        let pushed_index = entries.len() - 1;
-        let remap = self.sort_day_and_remap(date);
-        let entry_index = remap[pushed_index];
+        self.file.days.entry(date).or_default().push(entry.clone());
         self.refresh_metadata();
         self.recompute();
 
-        self.select_collapsed_entry(date, entry_index);
+        if let Some((date, entry_index)) = self.locate_entry(entry.id) {
+            self.select_collapsed_entry(date, entry_index);
+        }
 
-        let (session, warn) =
-            EditSession::new_create(self, date, entry_index, entry, EditField::Project);
+        let (session, warn) = EditSession::new_create(self, date, entry, EditField::Project);
         if let Some(msg) = warn {
             self.push_app_message(AppMessageKind::Warning, msg);
         }
@@ -1073,14 +1020,12 @@ impl App {
 
     pub(crate) fn switch_project(&mut self) {
         let now = Local::now().time();
-        let (date, source) = if let Some((live_date, live_idx)) = self.live_entry {
-            self.write_live_end_time(live_date, live_idx);
+        let (date, source) = if let Some(live_id) = self.live_entry {
+            self.write_live_end_time();
             self.live_entry = None;
             let source = self
-                .file
-                .days
-                .get(&live_date)
-                .and_then(|e| e.get(live_idx))
+                .locate_entry(live_id)
+                .and_then(|(d, i)| self.file.days.get(&d).and_then(|e| e.get(i)))
                 .cloned()
                 .unwrap_or_else(|| default_new_entry(&self.file, now));
             self.persist_and_report();
@@ -1096,83 +1041,52 @@ impl App {
 
         let mut entry = clone_entry_for_new(&source, now, true);
         entry.project.clear();
-        let entries = self.file.days.entry(date).or_default();
-        entries.push(entry.clone());
-        // A live entry starts at the current clock time, which on a historical
-        // day sorts *before* existing later entries. Sort now and follow the
-        // remap so the tracked index points at the new entry rather than a
-        // stale "last" slot that would clobber an unrelated existing entry.
-        let pushed_index = entries.len() - 1;
-        let remap = self.sort_day_and_remap(date);
-        let entry_index = remap[pushed_index];
-        self.live_entry = Some((date, entry_index));
+        self.file.days.entry(date).or_default().push(entry.clone());
+        self.live_entry = Some(entry.id);
         self.refresh_metadata();
         self.recompute();
-        self.select_collapsed_entry(date, entry_index);
-        let (session, warn) =
-            EditSession::new_create(self, date, entry_index, entry, EditField::Project);
+        if let Some((date, entry_index)) = self.locate_entry(entry.id) {
+            self.select_collapsed_entry(date, entry_index);
+        }
+        let (session, warn) = EditSession::new_create(self, date, entry, EditField::Project);
         if let Some(msg) = warn {
             self.push_app_message(AppMessageKind::Warning, msg);
         }
         self.edit = Some(session);
     }
 
-    pub(crate) fn remove_entry_at(&mut self, date: NaiveDate, entry_index: usize) {
+    /// Remove an entry wherever it currently lives. Clears live tracking if
+    /// it pointed at the removed entry.
+    pub(crate) fn remove_entry_by_id(&mut self, id: EntryId) {
+        let Some((date, entry_index)) = self.locate_entry(id) else {
+            return;
+        };
         if let Some(entries) = self.file.days.get_mut(&date) {
-            if entry_index < entries.len() {
-                entries.remove(entry_index);
-            }
+            entries.remove(entry_index);
             if entries.is_empty() {
                 self.file.days.remove(&date);
                 self.expanded_days.remove(&date);
             }
         }
-        if let Some((live_date, live_idx)) = self.live_entry
-            && live_date == date
-        {
-            if live_idx == entry_index {
-                self.live_entry = None;
-            } else if live_idx > entry_index {
-                self.live_entry = Some((date, live_idx - 1));
-            }
-        }
-        // Keep the undo insertion hint aligned; `undo_delete` uses it to
-        // decide whether the live index must shift.
-        if let Some((undo_date, undo_idx, _)) = &mut self.undo_slot
-            && *undo_date == date
-            && *undo_idx > entry_index
-        {
-            *undo_idx -= 1;
+        if self.live_entry == Some(id) {
+            self.live_entry = None;
         }
     }
 
-    pub(crate) fn insert_entry(&mut self, date: NaiveDate, entry: TimeEntry) -> usize {
-        let entries = self.file.days.entry(date).or_default();
-        entries.push(entry);
-        entries.len() - 1
-    }
-
-    pub(crate) fn move_entry(&mut self, from: NaiveDate, idx: usize, to: NaiveDate) -> usize {
+    /// Move an entry to another day. Identity (and therefore live tracking
+    /// and any open edit session) travels with it.
+    pub(crate) fn move_entry(&mut self, id: EntryId, to: NaiveDate) {
+        let Some((from, entry_index)) = self.locate_entry(id) else {
+            return;
+        };
+        if from == to {
+            return;
+        }
         let entry = self
             .file
             .days
             .get_mut(&from)
-            .and_then(|v| {
-                if idx < v.len() {
-                    Some(v.remove(idx))
-                } else {
-                    None
-                }
-            });
-        let live_was_moved = entry.is_some() && self.live_entry == Some((from, idx));
-        // The removal shifts later entries on the source day down by one.
-        if entry.is_some()
-            && let Some((live_date, live_idx)) = self.live_entry
-            && live_date == from
-            && live_idx > idx
-        {
-            self.live_entry = Some((from, live_idx - 1));
-        }
+            .map(|v| v.remove(entry_index));
         if self
             .file
             .days
@@ -1182,24 +1096,11 @@ impl App {
             self.file.days.remove(&from);
             self.expanded_days.remove(&from);
         }
-        let new_index = if let Some(entry) = entry {
-            let entries = self.file.days.entry(to).or_default();
-            entries.push(entry);
-            let pushed_index = entries.len() - 1;
-            if live_was_moved {
-                self.live_entry = Some((to, pushed_index));
-            }
-            // The moved entry does not necessarily stay last on the target
-            // day; sort now and follow the remap (which also re-points
-            // `live_entry` if it was the moved entry).
-            let remap = self.sort_day_and_remap(to);
-            remap[pushed_index]
-        } else {
-            0
-        };
+        if let Some(entry) = entry {
+            self.file.days.entry(to).or_default().push(entry);
+        }
         self.refresh_metadata();
         self.recompute();
-        new_index
     }
 
     pub(crate) fn clear_live_entry(&mut self) {
@@ -1340,11 +1241,18 @@ impl App {
     }
 
     pub(crate) fn is_live_entry(&self, date: NaiveDate, entry_index: usize) -> bool {
-        self.live_entry == Some((date, entry_index))
+        let Some(live_id) = self.live_entry else {
+            return false;
+        };
+        self.file
+            .days
+            .get(&date)
+            .and_then(|entries| entries.get(entry_index))
+            .is_some_and(|entry| entry.id == live_id)
     }
 
     pub(crate) fn toggle_live_tracking(&mut self, date: NaiveDate, entry_index: usize) {
-        if self.live_entry == Some((date, entry_index)) {
+        if self.is_live_entry(date, entry_index) {
             self.stop_live_tracking();
             return;
         }
@@ -1362,7 +1270,7 @@ impl App {
             return;
         };
         entry.end_time = None;
-        self.live_entry = Some((date, entry_index));
+        self.live_entry = Some(entry.id);
         self.last_auto_save = Instant::now();
         self.recompute();
         self.push_app_message(AppMessageKind::Info, "Live tracking on");
@@ -1370,26 +1278,37 @@ impl App {
     }
 
     fn stop_live_tracking(&mut self) {
-        let Some((date, entry_index)) = self.live_entry.take() else {
+        if self.live_entry.is_none() {
             return;
-        };
-        self.write_live_end_time(date, entry_index);
+        }
+        self.write_live_end_time();
+        self.live_entry = None;
         self.recompute();
         self.push_app_message(AppMessageKind::Info, "Live tracking off");
         self.persist_and_report();
     }
 
-    fn write_live_end_time(&mut self, date: NaiveDate, entry_index: usize) {
+    /// Give the live entry a concrete end time (the current clock).
+    fn write_live_end_time(&mut self) {
+        let Some(live_id) = self.live_entry else {
+            return;
+        };
         let now_str = Local::now().format("%H:%M").to_string();
-        if let Some(entries) = self.file.days.get_mut(&date)
+        if let Some((date, entry_index)) = self.locate_entry(live_id)
+            && let Some(entries) = self.file.days.get_mut(&date)
             && let Some(entry) = entries.get_mut(entry_index)
         {
             entry.end_time = Some(now_str);
         }
     }
 
-    fn restore_live_end_none(&mut self, date: NaiveDate, entry_index: usize) {
-        if let Some(entries) = self.file.days.get_mut(&date)
+    /// Re-open the live entry after a save materialized its end time.
+    fn restore_live_end_none(&mut self) {
+        let Some(live_id) = self.live_entry else {
+            return;
+        };
+        if let Some((date, entry_index)) = self.locate_entry(live_id)
+            && let Some(entries) = self.file.days.get_mut(&date)
             && let Some(entry) = entries.get_mut(entry_index)
         {
             entry.end_time = None;
@@ -1418,16 +1337,12 @@ impl App {
         if self.last_auto_save.elapsed() < Duration::from_secs(60) {
             return;
         }
-        // Sort first so the write/restore index survives the sort inside
-        // `save_timesheet` (see `save_to_disk`), then read the remapped index.
-        self.normalize_entry_order();
-        let Some((date, idx)) = self.live_entry else {
-            return;
-        };
-        self.write_live_end_time(date, idx);
+        // Write/restore target the live entry by id (see `save_to_disk`), so
+        // the sort inside `save_timesheet` cannot redirect the restore.
+        self.write_live_end_time();
         let saved = save_timesheet(&self.path, &mut self.file).is_ok();
         // Restore the open-ended state regardless of the write outcome.
-        self.restore_live_end_none(date, idx);
+        self.restore_live_end_none();
         if saved {
             self.watch.note_write(&self.path);
         }
@@ -1690,6 +1605,7 @@ mod creation_flow_tests {
         app.file.days.insert(
             prior_date,
             vec![TimeEntry {
+                id: crate::model::EntryId::fresh(),
                 project: "Alpha".into(),
                 account: "ACC-1".into(),
                 start: "10:00".into(),
@@ -1836,6 +1752,7 @@ mod edit_session_tests {
 
     fn sample_entry() -> TimeEntry {
         TimeEntry {
+            id: crate::model::EntryId::fresh(),
             project: "P".into(),
             account: "A".into(),
             start: "09:00".into(),
@@ -1949,6 +1866,7 @@ mod quick_action_tests {
 
     fn completed(start: &str, end: &str, description: &str) -> TimeEntry {
         TimeEntry {
+            id: crate::model::EntryId::fresh(),
             project: "Alpha".into(),
             account: "A".into(),
             start: start.into(),
@@ -1962,6 +1880,7 @@ mod quick_action_tests {
 
     fn live_open(start: &str) -> TimeEntry {
         TimeEntry {
+            id: crate::model::EntryId::fresh(),
             project: "Beta".into(),
             account: "A".into(),
             start: start.into(),
@@ -2033,7 +1952,8 @@ mod quick_action_tests {
             app.edit.as_ref().unwrap().focus,
             EditField::Project
         ));
-        let (live_date, live_idx) = app.live_entry.unwrap();
+        let live_id = app.live_entry.unwrap();
+        let (live_date, live_idx) = app.locate_entry(live_id).expect("live entry in file");
         assert_eq!(
             app.file.days[&live_date][live_idx].project, "",
             "switch_project should clear the cloned project"
@@ -2063,12 +1983,13 @@ mod quick_action_tests {
 
         app.switch_project();
 
-        let (live_date, live_idx) = app.live_entry.expect("live entry set");
+        let live_id = app.live_entry.expect("live entry set");
+        let (live_date, live_idx) = app.locate_entry(live_id).expect("live entry in file");
         let session = app.edit.as_ref().expect("edit session open");
         assert_eq!(
-            (session.date, session.entry_index),
-            (live_date, live_idx),
-            "edit session must reference the same slot as the live entry"
+            (session.date, session.entry_id),
+            (live_date, live_id),
+            "edit session must reference the same entry as live tracking"
         );
         let tracked = &app.file.days[&live_date][live_idx];
         assert_eq!(tracked.project, "", "tracked entry must be the live draft");
@@ -2129,7 +2050,7 @@ mod quick_action_tests {
             DATE,
             vec![live_open("18:00"), completed("09:00", "12:00", "morning")],
         );
-        app.live_entry = Some((DATE, 0));
+        app.live_entry = Some(app.file.days[&DATE][0].id);
 
         app.save().expect("save succeeds");
 
@@ -2145,7 +2066,8 @@ mod quick_action_tests {
             evening.end_time.is_none(),
             "live entry must stay open-ended in memory after save"
         );
-        let (ld, li) = app.live_entry.expect("live entry retained");
+        let live_id = app.live_entry.expect("live entry retained");
+        let (ld, li) = app.locate_entry(live_id).expect("live entry in file");
         assert_eq!(
             app.file.days[&ld][li].start, "18:00",
             "live_entry must still point at the open-ended entry"
@@ -2186,6 +2108,7 @@ mod sort_index_invariant_tests {
 
     fn entry(start: &str, end: Option<&str>, description: &str) -> TimeEntry {
         TimeEntry {
+            id: crate::model::EntryId::fresh(),
             project: "P".into(),
             account: "A".into(),
             start: start.into(),
@@ -2301,55 +2224,61 @@ mod sort_index_invariant_tests {
             );
         }
         let session = app.edit.as_ref().unwrap();
+        let (_, draft_idx) = app.locate_entry(session.entry_id).expect("draft in file");
         assert_eq!(
-            day[session.entry_index].start, "00:00",
+            day[draft_idx].start, "00:00",
             "session must track the draft across the re-sort"
         );
     }
 
-    /// Regression: `move_entry` must return the moved entry's index *after*
-    /// the destination day is sorted, not assume it stays last.
+    /// Regression: `move_entry` places the moved entry at its sorted
+    /// position on the target day, not at the last index.
     #[test]
     fn move_entry_returns_sorted_index() {
         let mut app = app_with_days(vec![
             (DATE, vec![entry("09:00", Some("10:00"), "moved")]),
             (OTHER_DATE, vec![entry("18:00", Some("19:00"), "existing")]),
         ]);
+        let moved_id = app.file.days[&DATE][0].id;
 
-        let idx = app.move_entry(DATE, 0, OTHER_DATE);
+        app.move_entry(moved_id, OTHER_DATE);
 
         let day = &app.file.days[&OTHER_DATE];
         assert_eq!(day.len(), 2);
+        let (_, idx) = app.locate_entry(moved_id).expect("moved entry on target day");
         assert_eq!(
             day[idx].description, "moved",
-            "returned index must point at the moved entry"
+            "moved entry must be findable at its sorted position"
         );
     }
 
-    /// Regression: moving the live entry to another day must re-point
-    /// `live_entry`, otherwise save's write/restore of the temporary end time
-    /// hits an unrelated entry on the old day.
+    /// Regression: moving the live entry to another day keeps live tracking
+    /// on the same entry (by id), so save's write/restore of the temporary
+    /// end time cannot hit an unrelated entry on the old day.
     #[test]
     fn move_entry_remaps_live_entry() {
+        let live = entry("09:00", None, "live");
+        let live_id = live.id;
         let mut app = app_with_days(vec![
             (
                 DATE,
                 vec![
-                    entry("09:00", None, "live"),
+                    live,
                     entry("13:00", Some("14:00"), "completed"),
                 ],
             ),
             (OTHER_DATE, vec![entry("18:00", Some("19:00"), "existing")]),
         ]);
-        app.live_entry = Some((DATE, 0));
+        app.live_entry = Some(live_id);
 
-        let idx = app.move_entry(DATE, 0, OTHER_DATE);
+        app.move_entry(live_id, OTHER_DATE);
 
         assert_eq!(
             app.live_entry,
-            Some((OTHER_DATE, idx)),
-            "live_entry must follow the moved entry"
+            Some(live_id),
+            "live_entry must follow the moved entry by id"
         );
+        let (_, idx) = app.locate_entry(live_id).expect("live entry on target day");
         assert!(
             app.file.days[&OTHER_DATE][idx].end_time.is_none(),
             "tracked entry must still be the open-ended one"
@@ -2357,22 +2286,23 @@ mod sort_index_invariant_tests {
     }
 
     /// Regression: `n` while a later-starting live entry is tracked must not
-    /// leave `live_entry` pointing at the wrong slot after the insert-sort.
+    /// re-point live tracking at the new draft.
     #[test]
     fn add_entry_keeps_live_entry_pinned() {
-        // Completed entries at 00:00..23:30 plus a live entry at 23:45; the
-        // new draft (wall-clock start) sorts before 23:45, shifting the live
-        // entry's index.
+        // Completed entries at 00:00..23:30 plus a live entry at 23:45.
         let mut entries = quarter_hour_entries(0, 95);
-        entries.push(entry("23:45", None, "live"));
+        let live = entry("23:45", None, "live");
+        let live_id = live.id;
+        entries.push(live);
         let mut app = app_with_days(vec![(DATE, entries)]);
-        app.live_entry = Some((DATE, 95));
+        app.live_entry = Some(live_id);
         app.recompute();
-        assert_eq!(app.live_entry, Some((DATE, 95)));
+        assert_eq!(app.live_entry, Some(live_id));
 
         app.add_entry_and_start_edit(DATE);
 
-        let (live_date, live_idx) = app.live_entry.expect("live entry retained");
+        assert_eq!(app.live_entry, Some(live_id), "live_entry must stay pinned");
+        let (live_date, live_idx) = app.locate_entry(live_id).expect("live entry in file");
         assert!(
             app.file.days[&live_date][live_idx].end_time.is_none(),
             "live_entry must still point at the open-ended entry"
@@ -2534,6 +2464,7 @@ mod accordion_tests {
 
     fn sample_entry() -> TimeEntry {
         TimeEntry {
+            id: crate::model::EntryId::fresh(),
             project: "P".into(),
             account: "A".into(),
             start: "09:00".into(),
@@ -2595,6 +2526,7 @@ mod accordion_tests {
     #[test]
     fn newest_first_reverses_within_day_entry_order() {
         let later = TimeEntry {
+            id: crate::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -2635,6 +2567,7 @@ mod accordion_tests {
     #[test]
     fn start_time_edit_reorders_entries_in_file() {
         let later = TimeEntry {
+            id: crate::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -2652,8 +2585,9 @@ mod accordion_tests {
     }
 
     #[test]
-    fn live_entry_index_follows_start_time_sort() {
+    fn live_entry_id_survives_start_time_sort() {
         let later = TimeEntry {
+            id: crate::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -2663,17 +2597,19 @@ mod accordion_tests {
             description: String::new(),
             tags: Vec::new(),
         };
+        let live_id = later.id;
         let mut app = test_app_with_day(DATE, vec![later, sample_entry()]);
         // Reintroduce unsorted file order while live_entry tracks the 13:00 row.
         app.file.days.get_mut(&DATE).unwrap().swap(0, 1);
-        app.live_entry = Some((DATE, 0));
+        app.live_entry = Some(live_id);
         app.recompute();
-        assert_eq!(app.live_entry, Some((DATE, 1)));
+        assert_eq!(app.live_entry, Some(live_id));
     }
 
     #[test]
     fn toggle_entries_sort_preserves_selection() {
         let second = TimeEntry {
+            id: crate::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -2739,7 +2675,8 @@ mod accordion_tests {
     fn toggle_live_tracking_sets_and_clears_end_time() {
         let mut app = test_app_with_day(DATE, vec![sample_entry()]);
         app.toggle_live_tracking(DATE, 0);
-        assert_eq!(app.live_entry, Some((DATE, 0)));
+        let live_id = app.file.days[&DATE][0].id;
+        assert_eq!(app.live_entry, Some(live_id));
         assert_eq!(app.file.days[&DATE][0].end_time, None);
 
         app.toggle_live_tracking(DATE, 0);
@@ -2760,64 +2697,66 @@ mod accordion_tests {
 
     #[test]
     fn delete_entry_adjusts_live_index() {
-        let mut app = test_app_with_day(
-            DATE,
-            vec![sample_entry(), TimeEntry {
-                project: "Q".into(),
-                account: "A".into(),
-                start: "13:00".into(),
-                end_time: Some("17:00".into()),
-                break_mins: 0,
-                billable: true,
-                description: String::new(),
-                tags: Vec::new(),
-            }],
-        );
+        let second = TimeEntry {
+            id: crate::model::EntryId::fresh(),
+            project: "Q".into(),
+            account: "A".into(),
+            start: "13:00".into(),
+            end_time: Some("17:00".into()),
+            break_mins: 0,
+            billable: true,
+            description: String::new(),
+            tags: Vec::new(),
+        };
+        let live_id = second.id;
+        let mut app = test_app_with_day(DATE, vec![sample_entry(), second]);
         app.toggle_live_tracking(DATE, 1);
         app.delete_entry_by_index(DATE, 0);
-        assert_eq!(app.live_entry, Some((DATE, 0)));
+        assert_eq!(app.live_entry, Some(live_id));
     }
 
     #[test]
     fn undo_delete_restores_live_index() {
-        let mut app = test_app_with_day(
-            DATE,
-            vec![sample_entry(), TimeEntry {
-                project: "Q".into(),
-                account: "A".into(),
-                start: "13:00".into(),
-                end_time: Some("17:00".into()),
-                break_mins: 0,
-                billable: true,
-                description: String::new(),
-                tags: Vec::new(),
-            }],
-        );
+        let second = TimeEntry {
+            id: crate::model::EntryId::fresh(),
+            project: "Q".into(),
+            account: "A".into(),
+            start: "13:00".into(),
+            end_time: Some("17:00".into()),
+            break_mins: 0,
+            billable: true,
+            description: String::new(),
+            tags: Vec::new(),
+        };
+        let live_id = second.id;
+        let mut app = test_app_with_day(DATE, vec![sample_entry(), second]);
         app.toggle_live_tracking(DATE, 1);
         app.delete_entry_by_index(DATE, 0);
-        assert_eq!(app.live_entry, Some((DATE, 0)));
+        assert_eq!(app.live_entry, Some(live_id));
         app.undo_delete();
-        assert_eq!(app.live_entry, Some((DATE, 1)));
+        assert_eq!(app.live_entry, Some(live_id));
         assert_eq!(app.file.days[&DATE][0].project, "P");
     }
 
     #[test]
-    fn remove_entry_at_adjusts_live_index() {
-        let mut app = test_app_with_day(
-            DATE,
-            vec![sample_entry(), TimeEntry {
-                project: "Q".into(),
-                account: "A".into(),
-                start: "13:00".into(),
-                end_time: Some("17:00".into()),
-                break_mins: 0,
-                billable: true,
-                description: String::new(),
-                tags: Vec::new(),
-            }],
-        );
+    fn remove_entry_by_id_keeps_unrelated_live_entry() {
+        let first = sample_entry();
+        let other_id = first.id;
+        let second = TimeEntry {
+            id: crate::model::EntryId::fresh(),
+            project: "Q".into(),
+            account: "A".into(),
+            start: "13:00".into(),
+            end_time: Some("17:00".into()),
+            break_mins: 0,
+            billable: true,
+            description: String::new(),
+            tags: Vec::new(),
+        };
+        let live_id = second.id;
+        let mut app = test_app_with_day(DATE, vec![first, second]);
         app.toggle_live_tracking(DATE, 1);
-        app.remove_entry_at(DATE, 0);
-        assert_eq!(app.live_entry, Some((DATE, 0)));
+        app.remove_entry_by_id(other_id);
+        assert_eq!(app.live_entry, Some(live_id));
     }
 }

@@ -340,26 +340,19 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
             if edit.active {
                 if edit.focus == EditField::Tags {
                     // Tags accepts in-place and stays focused.
-                    if let Some(mut session) = app.edit.take() {
-                        session.move_focus(app, 0);
-                        app.edit = Some(session);
-                    }
+                    app.edit_move_focus(0);
                 } else {
-                // Accept the current value/selection and move on; move_focus
-                // syncs the widget into the draft and clears `active`.
-                    if let Some(mut session) = app.edit.take() {
-                        session.move_focus(app, 1);
-                        app.edit = Some(session);
-                    }
+                    // Accept the current value/selection and move on; move_focus
+                    // syncs the widget into the draft and clears `active`.
+                    app.edit_move_focus(1);
                 }
             } else if edit.widget.supports_activation() {
                 if let Some(edit) = &mut app.edit {
                     edit.active = true;
                 }
-            } else if let Some(mut session) = app.edit.take() {
+            } else {
                 // Date field: no activation concept, Enter just advances.
-                session.move_focus(app, 1);
-                app.edit = Some(session);
+                app.edit_move_focus(1);
             }
         }
         return;
@@ -377,17 +370,11 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
             } else {
                 1
             };
-            if let Some(mut session) = app.edit.take() {
-                session.move_focus(app, delta);
-                app.edit = Some(session);
-            }
+            app.edit_move_focus(delta);
             return;
         }
         KeyCode::BackTab => {
-            if let Some(mut session) = app.edit.take() {
-                session.move_focus(app, -1);
-                app.edit = Some(session);
-            }
+            app.edit_move_focus(-1);
             return;
         }
         KeyCode::Up | KeyCode::Down => {
@@ -399,10 +386,7 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
                 return;
             }
             let delta = if key.code == KeyCode::Up { -1 } else { 1 };
-            if let Some(mut session) = app.edit.take() {
-                session.move_focus(app, delta);
-                app.edit = Some(session);
-            }
+            app.edit_move_focus(delta);
             return;
         }
         _ => {}
@@ -455,6 +439,7 @@ mod edit_navigation_tests {
 
     fn sample_entry() -> TimeEntry {
         TimeEntry {
+            id: crate::model::EntryId::fresh(),
             project: "Alpha".into(),
             account: "A".into(),
             start: "09:00".into(),
