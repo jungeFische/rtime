@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-07-14
+
+### Fixed
+- order daily entries by start time in file and UI
+- prevent data loss when adding entries and saving live time
+- remap stale entry indices across every day re-sort
+
 ## [0.4.0] - 2026-07-13
 
 ### Added
