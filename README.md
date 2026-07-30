@@ -56,6 +56,8 @@ Agile planning templates (Epic, User Story, Task) are available in the **Choose 
 - [Release guide](docs/releasing.md) — versioning, changelog, CI releases
 - [Usage guide](docs/usage.md) — YAML format, TUI keys, entry creation flow, VS Code snippets
 - [Architecture](docs/architecture.md) — developer reference
+- [Pushing entries to PuzzleTime](docs/puzzletime-push.md) — upload a timesheet.yaml via `scripts/push_puzzletime.py`
+- [PuzzleTime dev setup](docs/puzzletime-dev-setup.md) — PuzzleTime internals and running a local test instance
 
 ## License
 
