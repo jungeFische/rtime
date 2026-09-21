@@ -19,12 +19,14 @@ pub(crate) mod draw;
 pub(crate) mod edit;
 pub(crate) mod input;
 pub(crate) mod state;
+pub(crate) mod theme;
 
 pub(crate) use edit::FieldWidget;
 pub(crate) use state::{
     App, AppMessageKind, DateFilter, DisplayRow, flatten_message_log, MESSAGES_PANEL_HEIGHT,
     MESSAGES_VIEWPORT_LINES, Panel,
 };
+pub(crate) use theme::{Theme, ThemeMode};
 
 impl App {
     pub(crate) fn new(
@@ -32,6 +34,7 @@ impl App {
         path: PathBuf,
         watch_enabled: bool,
         seeded: bool,
+        theme_mode: ThemeMode,
     ) -> Self {
         let (all_tags, all_projects, all_accounts, all_descriptions) =
             collect_entry_metadata(&file);
@@ -45,6 +48,7 @@ impl App {
             active_projects: all_projects.iter().cloned().collect(),
             show_billable: true,
             show_non_billable: true,
+            theme: Theme::new(theme_mode),
             focus: Panel::Entries,
             filter_cursor: 0,
             collapsed_table_state: TableState::default(),
@@ -91,14 +95,23 @@ impl App {
 // Entry point & event loop
 // ---------------------------------------------------------------------------
 
-pub fn run(file: TimesheetFile, path: PathBuf, watch: bool, seeded: bool) -> io::Result<()> {
+pub fn run(
+    file: TimesheetFile,
+    path: PathBuf,
+    watch: bool,
+    seeded: bool,
+    theme_mode: ThemeMode,
+) -> io::Result<()> {
     let mut terminal = ratatui::init();
     #[cfg(target_os = "macos")]
     let _ = execute!(
         std::io::stdout(),
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     );
-    let result = input::run_loop(&mut terminal, App::new(file, path, watch, seeded));
+    let result = input::run_loop(
+        &mut terminal,
+        App::new(file, path, watch, seeded, theme_mode),
+    );
     #[cfg(target_os = "macos")]
     let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     ratatui::restore();
@@ -123,7 +136,7 @@ mod tests {
 
         // Use a temp path: App::new persists the seed to disk.
         let path = std::env::temp_dir().join("rtime_seed_persist_test.yaml");
-        let app = App::new(file, path.clone(), false, true);
+        let app = App::new(file, path.clone(), false, true, ThemeMode::default());
         assert!(app.expanded_days.contains(&today));
         assert!(!app.display_rows.is_empty());
         assert!(!app.persist_failed);

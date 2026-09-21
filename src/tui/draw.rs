@@ -1,7 +1,7 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, Wrap},
 };
@@ -10,18 +10,10 @@ use crate::model::{format_hm, Note};
 use crate::tui::edit::{form_hints, render::draw_edit_form, EDIT_FORM_HEIGHT};
 
 use super::{
-    App, AppMessageKind, DisplayRow, Panel, flatten_message_log, MESSAGES_PANEL_HEIGHT,
+    App, DisplayRow, Panel, Theme, flatten_message_log, MESSAGES_PANEL_HEIGHT,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-fn message_kind_color(kind: AppMessageKind) -> Color {
-    match kind {
-        AppMessageKind::Error => Color::Red,
-        AppMessageKind::Warning | AppMessageKind::Validation => Color::Yellow,
-        AppMessageKind::Info => Color::Cyan,
-    }
-}
 
 pub(crate) fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
@@ -33,21 +25,18 @@ pub(crate) fn draw(f: &mut Frame, app: &mut App) {
     .split(area);
     let main = Layout::horizontal([Constraint::Length(22), Constraint::Min(1)]).split(outer[1]);
 
-    draw_title_bar(f, outer[0]);
+    draw_title_bar(f, &app.theme, outer[0]);
     draw_filters(f, app, main[0]);
     draw_right(f, app, main[1]);
     draw_summary(f, app, outer[2]);
 }
 
-fn draw_title_bar(f: &mut Frame, area: Rect) {
+fn draw_title_bar(f: &mut Frame, theme: &Theme, area: Rect) {
     let text = Line::from(vec![
-        Span::styled(" rtime ", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(VERSION, Style::default().fg(Color::DarkGray)),
+        Span::styled(" rtime ", theme.emphasis),
+        Span::styled(VERSION, theme.adapt(theme.bar, theme.muted)),
     ]);
-    f.render_widget(
-        Paragraph::new(text).style(Style::default().bg(Color::Black)),
-        area,
-    );
+    f.render_widget(Paragraph::new(text).style(theme.bar), area);
 }
 
 fn draw_filters(f: &mut Frame, app: &App, area: Rect) {
@@ -55,9 +44,9 @@ fn draw_filters(f: &mut Frame, app: &App, area: Rect) {
         .title(" Filters ")
         .borders(Borders::ALL)
         .border_style(if app.focus == Panel::Filters {
-            Style::default().fg(Color::Cyan)
+            app.theme.border_focused
         } else {
-            Style::default().fg(Color::DarkGray)
+            app.theme.border_idle
         });
 
     let items = app.build_filter_items();
@@ -70,14 +59,12 @@ fn draw_filters(f: &mut Frame, app: &App, area: Rect) {
             let is_cursor = app.focus == Panel::Filters
                 && selectable.get(app.filter_cursor).copied() == Some(i);
             let style = if is_cursor {
-                Style::default().bg(Color::DarkGray).fg(Color::White)
+                app.theme.selection
             } else if item.label.starts_with(' ')
                 && !item.label.starts_with("  ")
                 && !item.label.is_empty()
             {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
+                app.theme.heading
             } else {
                 Style::default()
             };
@@ -185,7 +172,14 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-fn description_cell(description: &str, tags: &[String]) -> Line<'static> {
+/// `base` is the style the row will be drawn over, so the muted tag suffix can be
+/// adapted when that row is the selected (reverse-video) one.
+fn description_cell(
+    theme: &Theme,
+    base: Style,
+    description: &str,
+    tags: &[String],
+) -> Line<'static> {
     let mut spans = vec![Span::raw(description.to_string())];
     if !tags.is_empty() {
         if !description.is_empty() {
@@ -193,7 +187,7 @@ fn description_cell(description: &str, tags: &[String]) -> Line<'static> {
         }
         spans.push(Span::styled(
             format!("[{}]", tags.join(",")),
-            Style::default().fg(Color::DarkGray),
+            theme.adapt(base, theme.muted),
         ));
     }
     Line::from(spans)
@@ -205,9 +199,9 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
         .title(format!(" Days{sort_hint} "))
         .borders(Borders::ALL)
         .border_style(if app.focus == Panel::Entries {
-            Style::default().fg(Color::Cyan)
+            app.theme.border_focused
         } else {
-            Style::default().fg(Color::DarkGray)
+            app.theme.border_idle
         });
 
     let header = Row::new(vec![
@@ -220,69 +214,81 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
         Cell::from("Account"),
         Cell::from("Description"),
     ])
-    .style(
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-    )
+    .style(app.theme.heading)
     .bottom_margin(1);
 
+    // Copied out so the row closure does not hold a borrow of `app` across the
+    // `&mut app.collapsed_table_state` below.
+    let theme = app.theme;
+    // The selected row is drawn in reverse video, which inverts any color a cell
+    // sets for itself. Cells on that row go through `theme.adapt` so their hue
+    // survives the inversion as text instead of becoming a colored block.
+    let selected = app.collapsed_table_state.selected();
     let rows: Vec<Row> = app
         .display_rows
         .iter()
-        .map(|dr| match dr {
-            DisplayRow::Day(si) => {
-                let s = &app.day_summaries[*si];
-                let expanded = app.expanded_days.contains(&s.date);
-                let marker = if expanded { "▼" } else { "▶" };
-                let date_label = format!(
-                    "{}  ({})",
-                    s.date.format("%a %d.%m"),
-                    s.entry_count
-                );
-                Row::new(vec![
-                    Cell::from(marker),
-                    Cell::from(date_label),
-                    Cell::from(format_hm(s.total_minutes)),
-                    Cell::from(format_hm(s.break_minutes)),
-                    Cell::from(format_hm(s.billable_minutes))
-                        .style(Style::default().fg(Color::Green)),
-                    Cell::from(s.projects.clone()),
-                    Cell::from(""),
-                    Cell::from(""),
-                ])
-                .style(Style::default().add_modifier(Modifier::BOLD))
-            }
-            DisplayRow::Entry(ri) => {
-                let row = &app.filtered_rows[*ri];
-                let bill = if row.billable { "✓" } else { "✗" };
-                let bill_style = if row.billable {
-                    Style::default().fg(Color::Green)
-                } else {
-                    Style::default().fg(Color::Red)
-                };
-                let row_style = if app.is_invalid_entry(row.date, row.entry_index) {
-                    Style::default().fg(Color::Red)
-                } else {
-                    Style::default().fg(Color::White)
-                };
-                let time_range = if app.is_live_entry(row.date, row.entry_index) {
-                    format!("  {} – live", row.start)
-                } else {
-                    format!("  {} – {}", row.start, row.end_time)
-                };
-                let desc = description_cell(&row.description, &row.tags);
-                Row::new(vec![
-                    Cell::from(""),
-                    Cell::from(time_range),
-                    Cell::from(format_hm(row.net_minutes)),
-                    Cell::from(format_hm(row.break_mins as i64)),
-                    Cell::from(bill).style(bill_style),
-                    Cell::from(row.project.clone()),
-                    Cell::from(row.account.clone()),
-                    Cell::from(desc),
-                ])
-                .style(row_style)
+        .enumerate()
+        .map(|(row_index, dr)| {
+            let base = if selected == Some(row_index) {
+                theme.selection
+            } else {
+                Style::default()
+            };
+            match dr {
+                DisplayRow::Day(si) => {
+                    let s = &app.day_summaries[*si];
+                    let expanded = app.expanded_days.contains(&s.date);
+                    let marker = if expanded { "▼" } else { "▶" };
+                    let date_label = format!(
+                        "{}  ({})",
+                        s.date.format("%a %d.%m"),
+                        s.entry_count
+                    );
+                    Row::new(vec![
+                        Cell::from(marker),
+                        Cell::from(date_label),
+                        Cell::from(format_hm(s.total_minutes)),
+                        Cell::from(format_hm(s.break_minutes)),
+                        Cell::from(format_hm(s.billable_minutes))
+                            .style(theme.adapt(base, theme.ok)),
+                        Cell::from(s.projects.clone()),
+                        Cell::from(""),
+                        Cell::from(""),
+                    ])
+                    .style(theme.emphasis)
+                }
+                DisplayRow::Entry(ri) => {
+                    let row = &app.filtered_rows[*ri];
+                    let bill = if row.billable { "✓" } else { "✗" };
+                    let bill_style = theme.adapt(
+                        base,
+                        if row.billable { theme.ok } else { theme.error },
+                    );
+                    // `text` carries no hue to preserve, so reverse video already does
+                    // the right thing with it; only the error tint needs adapting.
+                    let row_style = if app.is_invalid_entry(row.date, row.entry_index) {
+                        theme.adapt(base, theme.error)
+                    } else {
+                        theme.text
+                    };
+                    let time_range = if app.is_live_entry(row.date, row.entry_index) {
+                        format!("  {} – live", row.start)
+                    } else {
+                        format!("  {} – {}", row.start, row.end_time)
+                    };
+                    let desc = description_cell(&theme, base, &row.description, &row.tags);
+                    Row::new(vec![
+                        Cell::from(""),
+                        Cell::from(time_range),
+                        Cell::from(format_hm(row.net_minutes)),
+                        Cell::from(format_hm(row.break_mins as i64)),
+                        Cell::from(bill).style(bill_style),
+                        Cell::from(row.project.clone()),
+                        Cell::from(row.account.clone()),
+                        Cell::from(desc),
+                    ])
+                    .style(row_style)
+                }
             }
         })
         .collect();
@@ -301,11 +307,7 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
     let table = Table::new(rows, widths)
         .header(header)
         .block(block)
-        .row_highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        )
+        .row_highlight_style(theme.selection)
         .highlight_symbol("▶ ");
 
     f.render_stateful_widget(table, area, &mut app.collapsed_table_state);
@@ -316,11 +318,11 @@ fn draw_notes(f: &mut Frame, app: &App, area: Rect) {
     let editing = app.notes_editing;
 
     let border_style = if editing {
-        Style::default().fg(Color::Yellow)
+        app.theme.border_edit
     } else if focused {
-        Style::default().fg(Color::Cyan)
+        app.theme.border_focused
     } else {
-        Style::default().fg(Color::DarkGray)
+        app.theme.border_idle
     };
 
     let title = if editing {
@@ -341,7 +343,7 @@ fn draw_notes(f: &mut Frame, app: &App, area: Rect) {
             "  (no notes)"
         };
         let para = Paragraph::new(hint)
-            .style(Style::default().fg(Color::DarkGray))
+            .style(app.theme.muted)
             .block(block)
             .wrap(Wrap { trim: false });
         f.render_widget(para, area);
@@ -356,7 +358,7 @@ fn draw_notes(f: &mut Frame, app: &App, area: Rect) {
         .map(|(i, note)| {
             if editing && i == app.notes_cursor {
                 let buf = format!("  {} █", app.notes_edit_buffer);
-                ListItem::new(buf).style(Style::default().fg(Color::Yellow))
+                ListItem::new(buf).style(app.theme.warn)
             } else {
                 match note {
                     Note::Text(s) => {
@@ -370,7 +372,7 @@ fn draw_notes(f: &mut Frame, app: &App, area: Rect) {
                     Note::Todo { text, done } => {
                         let marker = if *done { "☑" } else { "☐" };
                         let base_style = if *done {
-                            Style::default().fg(Color::DarkGray)
+                            app.theme.muted
                         } else {
                             Style::default()
                         };
@@ -415,34 +417,30 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
         "q:Quit  Tab:Focus  ↑↓:Nav  Enter:Edit  n:New  p:Switch  u:Undo  x:Delete  s:Save  E:ExtEdit  L:Live  W:Watch  o:Sort  a/w/d:Date"
     };
 
+    let theme = &app.theme;
     let mut status_spans = vec![];
     if app.persist_failed {
-        status_spans.push(Span::styled(" ! ", Style::default().fg(Color::Red)));
+        status_spans.push(Span::styled(" ! ", theme.adapt(theme.bar, theme.error)));
     } else {
         status_spans.push(Span::raw("   "));
     }
     if app.watch.enabled() {
-        status_spans.push(Span::styled("W● ", Style::default().fg(Color::Cyan)));
+        status_spans.push(Span::styled("W● ", theme.adapt(theme.bar, theme.accent)));
     }
     if app.live_entry.is_some() {
-        status_spans.push(Span::styled("L● ", Style::default().fg(Color::Yellow)));
+        status_spans.push(Span::styled("L● ", theme.adapt(theme.bar, theme.warn)));
     }
     status_spans.extend([
         Span::raw(" Total: "),
-        Span::styled(
-            format_hm(total),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(format_hm(total), theme.emphasis),
         Span::raw("  │  Billable: "),
-        Span::styled(format_hm(billable), Style::default().fg(Color::Green)),
+        Span::styled(format_hm(billable), theme.adapt(theme.bar, theme.ok)),
         Span::raw("  │  Non-billable: "),
-        Span::styled(format_hm(non_billable), Style::default().fg(Color::Red)),
+        Span::styled(format_hm(non_billable), theme.adapt(theme.bar, theme.error)),
         Span::raw("  │  "),
         Span::styled(
             format!("{} entries", app.filtered_rows.len()),
-            Style::default().fg(Color::Gray),
+            theme.adapt(theme.bar, theme.muted),
         ),
     ]);
 
@@ -450,16 +448,16 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
         status_spans.push(Span::raw("  │  "));
         status_spans.push(Span::styled(
             format!("⚠ {summary}"),
-            Style::default().fg(Color::Yellow),
+            theme.adapt(theme.bar, theme.warn),
         ));
     }
 
     let line1 = Line::from(status_spans);
     let line2 = Line::from(vec![
         Span::raw("  "),
-        Span::styled(hints, Style::default().fg(Color::Gray)),
+        Span::styled(hints, theme.adapt(theme.bar, theme.muted)),
     ]);
-    let bar = Paragraph::new(vec![line1, line2]).style(Style::default().bg(Color::Black));
+    let bar = Paragraph::new(vec![line1, line2]).style(theme.bar);
     f.render_widget(bar, area);
 }
 
@@ -502,21 +500,205 @@ fn draw_messages_panel(f: &mut Frame, app: &mut App, area: Rect) {
         .title(title)
         .borders(Borders::ALL)
         .border_style(if app.focus == Panel::Messages {
-            Style::default().fg(Color::Cyan)
+            app.theme.border_focused
         } else {
-            Style::default().fg(Color::DarkGray)
+            app.theme.border_idle
         });
 
     let items: Vec<ListItem> = lines
         .iter()
         .skip(offset)
         .take(viewport)
-        .map(|line| {
-            ListItem::new(line.text.as_str())
-                .style(Style::default().fg(message_kind_color(line.kind)))
-        })
+        .map(|line| ListItem::new(line.text.as_str()).style(app.theme.message_kind(line.kind)))
         .collect();
 
     let list = List::new(items).block(block);
     f.render_widget(list, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, HashSet};
+    use std::time::Instant;
+
+    use chrono::NaiveDate;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+    use ratatui::widgets::TableState;
+
+    use crate::model::{EntryId, TimeEntry, TimesheetFile};
+    use crate::tui::state::{AppMessage, DateFilter};
+    use crate::tui::{AppMessageKind, MESSAGES_VIEWPORT_LINES, ThemeMode};
+    use crate::watcher::FileWatch;
+
+    use super::*;
+
+    const DATE: NaiveDate = match NaiveDate::from_ymd_opt(2026, 6, 24) {
+        Some(d) => d,
+        None => panic!("invalid test date"),
+    };
+
+    fn entry(start: &str, end: &str, billable: bool) -> TimeEntry {
+        TimeEntry {
+            id: EntryId::fresh(),
+            project: "Puzzle".into(),
+            account: "ACME".into(),
+            start: start.into(),
+            end_time: Some(end.into()),
+            break_mins: 30,
+            billable,
+            description: "Work".into(),
+            tags: vec!["ops".into()],
+        }
+    }
+
+    /// An app exercising as much of the palette as one frame can: a day with a
+    /// billable and a non-billable entry, overlapping entries (so the validation
+    /// indicator and an error message render), notes, and the messages panel.
+    fn sample_app(mode: ThemeMode) -> App {
+        let mut file = TimesheetFile {
+            notes: vec![
+                Note::Text("a plain note".into()),
+                Note::Todo {
+                    text: "a done todo".into(),
+                    done: true,
+                },
+            ],
+            days: Default::default(),
+        };
+        // A valid billable entry, a valid non-billable one, and a third that
+        // overlaps the second so the invalid-entry style renders too.
+        file.days.insert(
+            DATE,
+            vec![
+                entry("09:00", "12:00", true),
+                entry("13:00", "17:00", false),
+                entry("16:00", "18:00", true),
+            ],
+        );
+
+        let (all_tags, all_projects, all_accounts, all_descriptions) =
+            crate::edit::collect_entry_metadata(&file);
+        let mut app = App {
+            file,
+            path: std::env::temp_dir().join("rtime_draw_test.yaml"),
+            date_filter: DateFilter::All,
+            active_tags: all_tags.iter().cloned().collect(),
+            active_projects: all_projects.iter().cloned().collect(),
+            show_billable: true,
+            show_non_billable: true,
+            theme: Theme::new(mode),
+            focus: Panel::Entries,
+            filter_cursor: 0,
+            collapsed_table_state: TableState::default(),
+            expanded_days: BTreeSet::from([DATE]),
+            newest_first: true,
+            filtered_rows: Vec::new(),
+            day_summaries: Vec::new(),
+            display_rows: Vec::new(),
+            validation_issues: Vec::new(),
+            invalid_entries: HashSet::new(),
+            all_tags,
+            all_projects,
+            all_accounts,
+            all_descriptions,
+            notes_cursor: 0,
+            notes_editing: false,
+            notes_edit_buffer: String::new(),
+            edit: None,
+            undo_slot: None,
+            persist_failed: true,
+            message_log: vec![
+                AppMessage {
+                    kind: AppMessageKind::Info,
+                    text: "Saved".into(),
+                },
+                AppMessage {
+                    kind: AppMessageKind::Error,
+                    text: "Could not save".into(),
+                },
+            ],
+            message_scroll_offset: 0,
+            message_scroll_pending: false,
+            messages_panel_width: 80,
+            messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
+            validation_summary: None,
+            watch: FileWatch::new(&std::env::temp_dir().join("rtime_draw_test.yaml"), false),
+            live_entry: None,
+            last_auto_save: Instant::now(),
+        };
+        app.recompute();
+        app.collapsed_table_state.select(Some(1));
+        // Guard the fixture itself: if these stop holding, the tests below quietly
+        // stop covering the invalid-entry and validation-indicator styles.
+        assert!(
+            !app.invalid_entries.is_empty(),
+            "fixture should produce an overlap"
+        );
+        assert!(
+            app.validation_summary.is_some(),
+            "fixture should produce a validation summary"
+        );
+        app
+    }
+
+    fn render(app: &mut App) -> ratatui::buffer::Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("terminal");
+        terminal.draw(|f| draw(f, app)).expect("draw");
+        terminal.backend().buffer().clone()
+    }
+
+    /// The whole point of the `auto` and `light` presets: nothing may assume a dark
+    /// background. This is the regression guard against a hardcoded color creeping
+    /// back into a draw function.
+    #[test]
+    fn light_backgrounds_are_never_assumed_dark() {
+        for mode in [ThemeMode::Auto, ThemeMode::Light] {
+            let mut app = sample_app(mode);
+            for cell in render(&mut app).content() {
+                assert_ne!(cell.bg, Color::Black, "black background in {mode:?} theme");
+                assert_ne!(cell.fg, Color::White, "white foreground in {mode:?} theme");
+            }
+        }
+    }
+
+    /// Same guard with the entry edit form and its tag popup open, which is the
+    /// only other module that names styles.
+    #[test]
+    fn edit_form_respects_the_theme() {
+        for mode in [ThemeMode::Auto, ThemeMode::Light] {
+            let mut app = sample_app(mode);
+            app.start_edit_by_index(DATE, 0);
+            if let Some(mut session) = app.edit.take() {
+                session.focus = crate::tui::edit::EditField::Tags;
+                session.reload_widget(&app);
+                session.active = true;
+                app.edit = Some(session);
+            }
+            for cell in render(&mut app).content() {
+                assert_ne!(cell.bg, Color::Black, "black background in {mode:?} theme");
+                assert_ne!(cell.fg, Color::White, "white foreground in {mode:?} theme");
+            }
+        }
+    }
+
+
+    /// The `dark` preset is the escape hatch that keeps the original look, so it
+    /// still paints the bars black and the entry rows white. This doubles as proof
+    /// that the guard above is not vacuous: the same render path does produce both
+    /// of the things the other presets forbid.
+    #[test]
+    fn dark_preset_still_paints_the_bars() {
+        let mut app = sample_app(ThemeMode::Dark);
+        let buffer = render(&mut app);
+        assert!(
+            buffer.content().iter().any(|cell| cell.bg == Color::Black),
+            "dark preset should still paint a black bar"
+        );
+        assert!(
+            buffer.content().iter().any(|cell| cell.fg == Color::White),
+            "dark preset should still paint white entry text"
+        );
+    }
 }

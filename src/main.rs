@@ -16,6 +16,7 @@ use clap::Parser;
 
 use edit::seed_today_if_empty;
 use model::{sort_timesheet_by_start, TimesheetFile};
+use tui::ThemeMode;
 
 #[derive(Parser)]
 #[command(name = "rtime", version, about = "Evaluate YAML-based time tracking files")]
@@ -30,9 +31,14 @@ struct Cli {
     /// Watch the file for external changes and reload automatically
     #[arg(short, long)]
     watch: bool,
+
+    /// Color theme: auto adapts to any terminal background [env: RTIME_THEME]
+    #[arg(long, value_enum)]
+    theme: Option<ThemeMode>,
 }
 
 const FILE_ENV_VAR: &str = "RTIME_FILE";
+const THEME_ENV_VAR: &str = "RTIME_THEME";
 
 fn resolve_input_path(file: Option<PathBuf>, env_file: Option<OsString>) -> Result<PathBuf, String> {
     if let Some(path) = file {
@@ -49,6 +55,31 @@ fn resolve_input_path(file: Option<PathBuf>, env_file: Option<OsString>) -> Resu
         "No input file provided. Pass a filename argument or set {}.",
         FILE_ENV_VAR
     ))
+}
+
+/// `--theme` wins over `RTIME_THEME`, which wins over the default. An unrecognized
+/// env value is a warning rather than an error, so a stale export never blocks
+/// startup; an unrecognized `--theme` value is rejected by clap.
+fn resolve_theme(theme: Option<ThemeMode>, env_theme: Option<OsString>) -> ThemeMode {
+    if let Some(mode) = theme {
+        return mode;
+    }
+
+    let Some(value) = env_theme.filter(|v| !v.is_empty()) else {
+        return ThemeMode::default();
+    };
+
+    match value.to_str().and_then(ThemeMode::parse) {
+        Some(mode) => mode,
+        None => {
+            eprintln!(
+                "Ignoring {}={}: expected auto, dark, or light.",
+                THEME_ENV_VAR,
+                value.to_string_lossy()
+            );
+            ThemeMode::default()
+        }
+    }
 }
 
 fn main() {
@@ -74,10 +105,16 @@ fn main() {
     let seeded = seed_today_if_empty(&mut file, today, now);
 
     if cli.plain {
+        // Plain output has no color, so the theme is not resolved here at all —
+        // a stale RTIME_THEME should not produce a warning about something this
+        // run would ignore anyway.
         plain::evaluate(&file);
-    } else if let Err(e) = tui::run(file, path, cli.watch, seeded) {
-        eprintln!("TUI error: {}", e);
-        process::exit(1);
+    } else {
+        let theme = resolve_theme(cli.theme, env::var_os(THEME_ENV_VAR));
+        if let Err(e) = tui::run(file, path, cli.watch, seeded, theme) {
+            eprintln!("TUI error: {}", e);
+            process::exit(1);
+        }
     }
 }
 
@@ -86,7 +123,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    use super::resolve_input_path;
+    use super::{resolve_input_path, resolve_theme, ThemeMode};
 
     #[test]
     fn cli_file_takes_precedence_over_env() {
@@ -113,5 +150,32 @@ mod tests {
 
         assert!(err.contains("No input file provided"));
         assert!(err.contains("RTIME_FILE"));
+    }
+
+    #[test]
+    fn cli_theme_takes_precedence_over_env() {
+        let resolved = resolve_theme(Some(ThemeMode::Dark), Some(OsString::from("light")));
+
+        assert_eq!(resolved, ThemeMode::Dark);
+    }
+
+    #[test]
+    fn env_theme_is_used_when_cli_theme_is_missing() {
+        let resolved = resolve_theme(None, Some(OsString::from("light")));
+
+        assert_eq!(resolved, ThemeMode::Light);
+    }
+
+    #[test]
+    fn unknown_env_theme_falls_back_to_auto() {
+        let resolved = resolve_theme(None, Some(OsString::from("solarized")));
+
+        assert_eq!(resolved, ThemeMode::Auto);
+    }
+
+    #[test]
+    fn missing_cli_and_env_theme_is_auto() {
+        assert_eq!(resolve_theme(None, None), ThemeMode::Auto);
+        assert_eq!(resolve_theme(None, Some(OsString::new())), ThemeMode::Auto);
     }
 }

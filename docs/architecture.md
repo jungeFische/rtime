@@ -13,7 +13,8 @@ src/
 │   ├── mod.rs    Entry point (`run`), `App::new`
 │   ├── state.rs  App state, filters, editing, save/reload
 │   ├── input.rs  Event loop and key handling
-│   └── draw.rs   All rendering
+│   ├── draw.rs   All rendering
+│   └── theme.rs  Style roles and light/dark presets
 └── watcher.rs  File modification time polling for auto-reload
 ```
 
@@ -33,6 +34,7 @@ main.rs
           ├── state.rs  (App, filters, recompute)
           ├── input.rs  (run_loop, handle_edit_key)
           ├── draw.rs   (draw, draw_edit_form)
+          ├── theme.rs  (Theme, ThemeMode)
           └── watcher.rs (FileWatch, WatchEvent)
 ```
 
@@ -103,14 +105,15 @@ Shared utilities used by the TUI edit/creation overlay. Kept separate from `tui/
 
 ## `main.rs` -- CLI Dispatch
 
-Uses `clap` derive to parse a single positional `file` argument and an optional `--plain` flag. The flow:
+Uses `clap` derive to parse a single positional `file` argument plus the `--plain`, `--watch` and `--theme` flags. The flow:
 
 1. Parse CLI args
 2. Read YAML file to string
 3. Deserialize into `TimesheetFile`
 4. Call `edit::seed_today_if_empty(&mut file, today, now)` — when the file has no time entries, inserts one default entry for today (same helpers as the `n` creation flow)
 5. If `--plain`: call `plain::evaluate(&file)` (in-memory seed visible for that run only)
-6. Otherwise: call `tui::run(file, path, watch, seeded)` (takes ownership since TUI holds mutable state; path is passed for editor/reload support; `watch` enables file watcher at startup; `seeded` persists today's default entry and selects it)
+6. Resolve the theme with `resolve_theme(cli.theme, env::var_os("RTIME_THEME"))` — flag beats env var beats `ThemeMode::Auto`; an unparseable env value warns and falls back
+7. Otherwise: call `tui::run(file, path, watch, seeded, theme)` (takes ownership since TUI holds mutable state; path is passed for editor/reload support; `watch` enables file watcher at startup; `seeded` persists today's default entry and selects it)
 
 ---
 
@@ -122,13 +125,19 @@ Single public function `evaluate(file: &TimesheetFile)` that iterates days chron
 
 ## `tui/` -- Interactive Terminal UI
 
-The TUI is split across four modules following the standard ratatui pattern: **App state** (`state.rs`) + **event loop** (`input.rs`) + **draw functions** (`draw.rs`), with `mod.rs` as the entry point.
+The TUI is split across five modules following the standard ratatui pattern: **App state** (`state.rs`) + **event loop** (`input.rs`) + **draw functions** (`draw.rs`) + **styling** (`theme.rs`), with `mod.rs` as the entry point.
 
 ### Entry point
 
 ```rust
 // tui/mod.rs
-pub fn run(file: TimesheetFile, path: PathBuf, watch: bool, seeded: bool) -> io::Result<()>
+pub fn run(
+    file: TimesheetFile,
+    path: PathBuf,
+    watch: bool,
+    seeded: bool,
+    theme_mode: ThemeMode,
+) -> io::Result<()>
 ```
 
 Takes ownership of `TimesheetFile` and the file path. The path is stored in `App` so the TUI can re-read the file after editing. The `watch` flag initializes `FileWatch` enabled at startup. When `seeded` is true (startup inserted today's default entry), `App::new` expands today, selects the new row, and calls `persist()`. Initializes the terminal via `ratatui::init()`, runs the event loop in `input::run_loop`, then restores the terminal via `ratatui::restore()` (even on error, since it's called unconditionally after the loop returns).
@@ -148,6 +157,7 @@ struct App {
     show_non_billable: bool,
 
     // UI state
+    theme: Theme,                   // style roles, built once from ThemeMode
     focus: Panel,                   // which panel has keyboard focus
     filter_cursor: usize,           // cursor position within selectable filter items
     collapsed_table_state: TableState, // scroll/selection for the accordion table
@@ -308,12 +318,12 @@ draw()
   │           │
   │           └── Paragraph widget (single styled Line)
   │                 ├── Dirty * / Watch W● indicators
-  │                 ├── Total (bold white)
-  │                 ├── Billable (green)
-  │                 ├── Non-billable (red)
-  │                 ├── Entry count (dark gray)
-  │                 ├── Validation indicator (yellow, when overlaps exist)
-  │                 └── Key hints (context-sensitive, dark gray)
+  │                 ├── Total (theme.emphasis)
+  │                 ├── Billable (theme.ok)
+  │                 ├── Non-billable (theme.error)
+  │                 ├── Entry count (theme.muted)
+  │                 ├── Validation indicator (theme.warn, when overlaps exist)
+  │                 └── Key hints (context-sensitive, theme.muted)
 ```
 
 ### Visual Mapping -- Accordion Table
@@ -329,8 +339,8 @@ draw()
 |  ○ This week       |   Date   12 chars  (e.g. "Tue 24.06")     |
 |  ○ Today           |   Entries 9 chars                          |
 |                    |   Total   9 chars                          |
-| Tags               |   Billable 9 chars (green)                 |
-|  ☑ backend         |   Non-bill 9 chars (red)                   |
+| Tags               |   Billable 9 chars (theme.ok)              |
+|  ☑ backend         |   Non-bill 9 chars (theme.error)           |
 |  ☑ frontend        |   Projects remaining (Min 10)              |
 |                    |                                            |
 |                    | Expanded child rows (accordion):           |
@@ -371,9 +381,72 @@ There is no async runtime and no background threads. When watch mode is off, the
 
 `App::try_auto_reload()` skips reload while `app.edit.is_some()`.
 
+### Theming (`tui/theme.rs`)
+
+`theme.rs` is the only module in the codebase that names a color; `draw.rs` and
+`edit/render.rs` contain no `Color::` literals. A `Theme` is built once in
+`App::new` from a `ThemeMode` and stored on `App`, so every draw function reaches it
+through the `&App` it already receives. The three helpers in `edit/render.rs` that
+have no `App` (`draw_focused_field`, `draw_list_popup`, `draw_tag_popup`) take
+`&Theme` explicitly.
+
+Every role is a full `Style`, not a bare `Color`, so a theme controls modifiers as
+well as hue and call sites never rebuild styles by hand:
+
+| Role | Used for |
+|------|----------|
+| `text` | Normal body text (entry rows, time widget) |
+| `muted` | Hints, entry count, tag suffixes, done todos, unfocused labels |
+| `heading` | Section and table headers |
+| `emphasis` | Bold at the terminal's own color (day-summary rows, Total) |
+| `accent` | Focus and info (`W●`, info messages) |
+| `warn` / `error` / `ok` | Validation, errors, billable/non-billable |
+| `border_focused` / `border_idle` / `border_edit` | Panel and form borders |
+| `selection` | Selected table row, filter cursor, popup highlight |
+| `bar` | Title bar and summary bar backdrop |
+
+Three presets: `Auto` (default), `Dark` and `Light`. They differ **only in `bar`** —
+the one place rtime paints a background of its own. Everything else is shared,
+because the accents are the non-bright ANSI colors (`Color::Yellow` is ANSI 3, not
+11) that read on either background, and because `selection` uses reverse video.
+
+### Reverse video and `Theme::adapt`
+
+`selection` (all presets) and `Auto`'s `bar` use `Modifier::REVERSED`. Reverse video
+is the only construct that guarantees contrast without knowing the terminal
+background: a fixed background color cannot, because body text has no explicit
+foreground to contrast against it. That is also why `text` has no `fg` outside the
+`Dark` preset.
+
+The catch is that reverse video swaps foreground and background for every cell it
+covers, so anything drawn on top has to be prepared for the swap. That is
+`Theme::adapt(base, accent)`, and it is the rule for all three cases:
+
+| Accent on a reversed base | Result |
+|---------------------------|--------|
+| A hue (`ok`, `error`, `warn`, `accent`) | Pre-swapped onto `bg`, so the inversion lands the hue back on the glyphs as colored **text**, not a colored block |
+| `muted` | Replaced with `Modifier::DIM` — grey inverted lands grey-on-dark, which is exactly where grey stops being readable |
+| `text` | Not adapted at all: it carries no hue, so the plain inversion is already correct |
+
+On a non-reversed base (`Dark`'s black bar, `Light`'s grey bar, an ordinary row)
+`adapt` returns the accent untouched. `draw_collapsed_table` passes
+`theme.selection` as the base for whichever row is selected and `Style::default()`
+for the rest.
+
+Without this, two bugs appear — both were caught by inspecting a rendered buffer
+rather than by the assertions: billable/non-billable figures turn into colored
+blocks, and the dark-grey tag suffix on the selected row disappears entirely (the
+latter predates theming: the old code drew `fg(DarkGray)` tags on a
+`bg(DarkGray)` selection).
+
+`draw.rs` tests render a fixture app into a `TestBackend` and assert that no cell in
+the `Auto` or `Light` presets carries a black background or white foreground. The
+companion `Dark` test asserts the same render path *does* produce both, which keeps
+the guard from going vacuous.
+
 ### Focus System
 
-Three focusable panels when the messages panel is visible: `Panel::Filters`, `Panel::Entries`, and `Panel::Messages`. `Tab` / `Shift+Tab` cycles Filters → Entries → Messages → Filters. The focused panel gets a cyan border; unfocused panels get dark gray borders. When the message log is empty, Tab skips Messages.
+Three focusable panels when the messages panel is visible: `Panel::Filters`, `Panel::Entries`, and `Panel::Messages`. `Tab` / `Shift+Tab` cycles Filters → Entries → Messages → Filters. The focused panel is drawn with `theme.border_focused`; unfocused panels use `theme.border_idle`. When the message log is empty, Tab skips Messages.
 
 Navigation keys (`Up`/`Down`/`j`/`k`) act on whichever panel has focus:
 - **Filters**: moves `filter_cursor` through selectable items
@@ -462,3 +535,4 @@ See [usage.md](usage.md) for keybindings.
 2. Update the `Tab`/`BackTab` focus cycling logic in `run_loop()`
 3. Add a `draw_*()` function and wire it into `draw()` layout
 4. Handle navigation keys for the new panel in the key match
+5. Style it with roles off `app.theme` (`theme.border_focused` / `theme.border_idle`, `theme.muted`, …) rather than `Color::` literals — see below

@@ -428,6 +428,7 @@ mod edit_navigation_tests {
 
     use crate::model::{TimeEntry, TimesheetFile};
     use crate::tui::edit::{EditField, FieldWidget};
+    use crate::tui::theme::Theme;
     use crate::watcher::FileWatch;
 
     use super::*;
@@ -479,6 +480,7 @@ mod edit_navigation_tests {
             active_projects: all_projects.iter().cloned().collect(),
             show_billable: true,
             show_non_billable: true,
+            theme: Theme::default(),
             focus: Panel::Entries,
             filter_cursor: 0,
             collapsed_table_state: TableState::default(),
