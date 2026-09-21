@@ -2,7 +2,6 @@ use chrono::Timelike;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
 };
@@ -10,6 +9,7 @@ use tui_input::Input;
 
 use crate::edit::TimeSegment;
 use crate::tui::state::App;
+use crate::tui::theme::Theme;
 
 use super::field::EditField;
 use super::session::{all_fields, EditSession};
@@ -37,7 +37,7 @@ pub(crate) fn draw_edit_form(f: &mut Frame, app: &App, form_area: Rect, popup_an
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow));
+        .border_style(app.theme.border_edit);
 
     f.render_widget(Clear, form_area);
     let inner = block.inner(form_area);
@@ -63,12 +63,12 @@ pub(crate) fn draw_edit_form(f: &mut Frame, app: &App, form_area: Rect, popup_an
         let marker = if focused { "▶" } else { " " };
 
         if focused {
-            draw_focused_field(f, session, *field, row_area, marker, &label);
+            draw_focused_field(f, &app.theme, session, *field, row_area, marker, &label);
         } else {
             let value = session.field_display_value(*field, app);
             let line = Line::from(vec![
                 Span::raw(format!(" {marker} ")),
-                Span::styled(label, Style::default().fg(Color::DarkGray)),
+                Span::styled(label, app.theme.muted),
                 Span::raw(value),
             ]);
             f.render_widget(Paragraph::new(line), row_area);
@@ -77,26 +77,35 @@ pub(crate) fn draw_edit_form(f: &mut Frame, app: &App, form_area: Rect, popup_an
 
     let footer_area = rows[all_fields().len()];
     let overlap = session.overlap_warning(app);
-    let (footer, color) = if session.discard_pending {
-        ("Esc again to discard changes".to_string(), Color::DarkGray)
+    let (footer, style) = if session.discard_pending {
+        ("Esc again to discard changes".to_string(), app.theme.muted)
     } else if let Some(warning) = overlap {
-        (warning, Color::Red)
+        (warning, app.theme.error)
     } else {
-        ("Ctrl+S save · Esc discard".to_string(), Color::DarkGray)
+        ("Ctrl+S save · Esc discard".to_string(), app.theme.muted)
     };
-    let footer_line = Line::from(Span::styled(
-        format!(" {footer}"),
-        Style::default().fg(color),
-    ));
+    let footer_line = Line::from(Span::styled(format!(" {footer}"), style));
     f.render_widget(Paragraph::new(footer_line), footer_area);
 
     if session.active {
         match &session.widget {
             FieldWidget::ListSelect { .. } => {
-                draw_list_popup(f, popup_anchor, session.focus.label(), &session.widget);
+                draw_list_popup(
+                    f,
+                    &app.theme,
+                    popup_anchor,
+                    session.focus.label(),
+                    &session.widget,
+                );
             }
             FieldWidget::TagSelect { .. } => {
-                draw_tag_popup(f, popup_anchor, session.focus.label(), &session.widget);
+                draw_tag_popup(
+                    f,
+                    &app.theme,
+                    popup_anchor,
+                    session.focus.label(),
+                    &session.widget,
+                );
             }
             _ => {}
         }
@@ -105,21 +114,19 @@ pub(crate) fn draw_edit_form(f: &mut Frame, app: &App, form_area: Rect, popup_an
 
 fn draw_focused_field(
     f: &mut Frame,
+    theme: &Theme,
     session: &EditSession,
     _field: EditField,
     area: Rect,
     marker: &str,
     label: &str,
 ) {
-    let label_color = if session.active {
-        Color::Cyan
+    let label_style = if session.active {
+        theme.accent
     } else {
-        Color::Yellow
+        theme.warn
     };
-    let label_span = Span::styled(
-        format!(" {marker} {label}"),
-        Style::default().fg(label_color).add_modifier(Modifier::BOLD),
-    );
+    let label_span = Span::styled(format!(" {marker} {label}"), label_style.bold());
 
     match &session.widget {
         FieldWidget::DateInput { input } => draw_text_input(f, area, label_span, input),
@@ -130,10 +137,8 @@ fn draw_focused_field(
         } => {
             let h = format!("{:02}", time.hour());
             let m = format!("{:02}", time.minute());
-            let highlight = Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD);
-            let normal = Style::default().fg(Color::White);
+            let highlight = theme.warn.bold();
+            let normal = theme.text;
             let time_spans = match segment {
                 TimeSegment::Hour => vec![
                     Span::styled(format!("[{h}]"), highlight),
@@ -153,29 +158,20 @@ fn draw_focused_field(
         FieldWidget::BreakMinutes { minutes, .. } => {
             let line = Line::from(vec![
                 label_span,
-                Span::styled(
-                    format!("[{minutes}] min"),
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                Span::styled(format!("[{minutes}] min"), theme.warn.bold()),
             ]);
             f.render_widget(Paragraph::new(line), area);
         }
         FieldWidget::BillableToggle { billable } => {
             let yes_style = if *billable {
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD)
+                theme.ok.bold()
             } else {
-                Style::default().fg(Color::DarkGray)
+                theme.muted
             };
             let no_style = if *billable {
-                Style::default().fg(Color::DarkGray)
+                theme.muted
             } else {
-                Style::default()
-                    .fg(Color::Red)
-                    .add_modifier(Modifier::BOLD)
+                theme.error.bold()
             };
             let line = Line::from(vec![
                 label_span,
@@ -256,7 +252,13 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
 /// Popup shown while a `ListSelect` field is active. This is the single
 /// place ↑/↓ are ever ambiguous with field navigation: once the popup is
 /// open, it exclusively owns key input until `Enter`/`Esc` closes it.
-fn draw_list_popup(f: &mut Frame, area: Rect, title: &str, widget: &FieldWidget) {
+fn draw_list_popup(
+    f: &mut Frame,
+    theme: &Theme,
+    area: Rect,
+    title: &str,
+    widget: &FieldWidget,
+) {
     let FieldWidget::ListSelect {
         items,
         cursor,
@@ -285,7 +287,7 @@ fn draw_list_popup(f: &mut Frame, area: Rect, title: &str, widget: &FieldWidget)
     let block = Block::default()
         .title(format!(" Select {title} "))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan));
+        .border_style(theme.border_focused);
     let inner = block.inner(popup_area);
     f.render_widget(block, popup_area);
 
@@ -304,11 +306,7 @@ fn draw_list_popup(f: &mut Frame, area: Rect, title: &str, widget: &FieldWidget)
                 ListItem::new(format!("{prefix}{label}"))
             })
             .collect();
-        let list = List::new(list_items).highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        );
+        let list = List::new(list_items).highlight_style(theme.selection);
         let mut state = *list_state;
         state.select(Some(*cursor));
         f.render_stateful_widget(list, content_area, &mut state);
@@ -320,15 +318,18 @@ fn draw_list_popup(f: &mut Frame, area: Rect, title: &str, widget: &FieldWidget)
         "↑↓:Select  a:New  Enter:Accept  Esc:Cancel"
     };
     f.render_widget(
-        Paragraph::new(Span::styled(
-            footer_text,
-            Style::default().fg(Color::DarkGray),
-        )),
+        Paragraph::new(Span::styled(footer_text, theme.muted)),
         footer_area,
     );
 }
 
-fn draw_tag_popup(f: &mut Frame, area: Rect, title: &str, widget: &FieldWidget) {
+fn draw_tag_popup(
+    f: &mut Frame,
+    theme: &Theme,
+    area: Rect,
+    title: &str,
+    widget: &FieldWidget,
+) {
     let FieldWidget::TagSelect {
         items,
         selected,
@@ -355,7 +356,7 @@ fn draw_tag_popup(f: &mut Frame, area: Rect, title: &str, widget: &FieldWidget) 
     let block = Block::default()
         .title(format!(" Select {title} "))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan));
+        .border_style(theme.border_focused);
     let inner = block.inner(popup_area);
     f.render_widget(block, popup_area);
 
@@ -374,11 +375,7 @@ fn draw_tag_popup(f: &mut Frame, area: Rect, title: &str, widget: &FieldWidget) 
                 ListItem::new(format!("{prefix}{marker} {tag}"))
             })
             .collect();
-        let list = List::new(list_items).highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        );
+        let list = List::new(list_items).highlight_style(theme.selection);
         let mut state = *list_state;
         state.select(Some(*cursor));
         f.render_stateful_widget(list, content_area, &mut state);
@@ -390,10 +387,7 @@ fn draw_tag_popup(f: &mut Frame, area: Rect, title: &str, widget: &FieldWidget) 
         "↑↓:Select  Space:Toggle  a:New  Enter:Accept  Esc:Cancel"
     };
     f.render_widget(
-        Paragraph::new(Span::styled(
-            footer_text,
-            Style::default().fg(Color::DarkGray),
-        )),
+        Paragraph::new(Span::styled(footer_text, theme.muted)),
         footer_area,
     );
 }

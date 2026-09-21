@@ -22,7 +22,11 @@ A command-line tool for evaluating YAML-based time tracking files. rtime provide
 rtime examples/timesheet.yaml
 rtime --plain examples/timesheet.yaml
 rtime --watch examples/timesheet.yaml
+rtime --theme light examples/timesheet.yaml
 ```
+
+The TUI adapts to light and dark terminals on its own. Override with `--theme
+auto|dark|light` or `RTIME_THEME` — see [docs/usage.md](docs/usage.md#color-theme).
 
 ## Installation
 

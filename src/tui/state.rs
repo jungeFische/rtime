@@ -16,6 +16,7 @@ use crate::model::{
     EntryId, EntryValidation, TimeEntry, TimesheetFile, save_timesheet, validate_timesheet,
     validation_status_summary,
 };
+use crate::tui::theme::Theme;
 use crate::watcher::FileWatch;
 
 // ---------------------------------------------------------------------------
@@ -204,6 +205,7 @@ pub(crate) struct App {
     pub(crate) show_billable: bool,
     pub(crate) show_non_billable: bool,
     // UI
+    pub(crate) theme: Theme,
     pub(crate) focus: Panel,
     pub(crate) filter_cursor: usize,
     // Table
@@ -1531,6 +1533,7 @@ mod creation_flow_tests {
             active_projects: BTreeSet::new(),
             show_billable: true,
             show_non_billable: true,
+            theme: Theme::default(),
             focus: Panel::Entries,
             filter_cursor: 0,
             collapsed_table_state: TableState::default(),
@@ -1780,6 +1783,7 @@ mod edit_session_tests {
             active_projects: all_projects.iter().cloned().collect(),
             show_billable: true,
             show_non_billable: true,
+            theme: Theme::default(),
             focus: Panel::Entries,
             filter_cursor: 0,
             collapsed_table_state: TableState::default(),
@@ -1908,6 +1912,7 @@ mod quick_action_tests {
             active_projects: all_projects.iter().cloned().collect(),
             show_billable: true,
             show_non_billable: true,
+            theme: Theme::default(),
             focus: Panel::Entries,
             filter_cursor: 0,
             collapsed_table_state: TableState::default(),
@@ -2139,6 +2144,7 @@ mod sort_index_invariant_tests {
             active_projects: all_projects.iter().cloned().collect(),
             show_billable: true,
             show_non_billable: true,
+            theme: Theme::default(),
             focus: Panel::Entries,
             filter_cursor: 0,
             collapsed_table_state: TableState::default(),
@@ -2427,6 +2433,7 @@ mod accordion_tests {
             active_projects: all_projects.iter().cloned().collect(),
             show_billable: true,
             show_non_billable: true,
+            theme: Theme::default(),
             focus: Panel::Entries,
             filter_cursor: 0,
             collapsed_table_state: TableState::default(),

@@ -30,6 +30,9 @@ rtime --watch examples/timesheet.yaml
 # Plain text output
 rtime --plain examples/timesheet.yaml
 
+# Force a color theme (default: auto)
+rtime --theme light examples/timesheet.yaml
+
 # Help
 rtime --help
 ```
@@ -325,6 +328,34 @@ When watch mode is active, a `W●` indicator appears in the summary bar.
 - Reload is deferred while the entry form is open.
 - If the file changes externally while a reload is deferred, the next in-app save wins: the external change is overwritten and a warning appears in the messages panel.
 - Saving does not trigger a spurious reload.
+
+#### Color theme
+
+The TUI ships three themes, chosen with `--theme` or the `RTIME_THEME` environment
+variable (the flag wins):
+
+| Theme | Behavior |
+|-------|----------|
+| `auto` (default) | Draws with the terminal's own default foreground and the ANSI palette, and uses reverse video for the title and summary bars. Readable on light and dark terminals without being told which is which. |
+| `dark` | Black title and summary bars, white body text. |
+| `light` | Light gray title and summary bars. |
+
+The three differ only in those two bars — the one place rtime paints a background of
+its own. Everything else, including the selected row, is drawn so that it works on
+any background.
+
+```sh
+rtime --theme light timesheet.yaml
+export RTIME_THEME=dark
+```
+
+`auto` deliberately inherits your terminal's color scheme rather than overriding it,
+so rtime follows along when you switch terminal profiles. Pick `dark` or `light`
+explicitly if your terminal uses an unusual palette and the automatic result reads
+poorly. An unrecognized `RTIME_THEME` value prints a warning and falls back to
+`auto`; an unrecognized `--theme` value is an error.
+
+Plain text mode (`--plain`) emits no color and ignores the theme.
 
 #### External editor
 
