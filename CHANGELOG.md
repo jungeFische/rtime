@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-09-21
+
+### Added
+- add PuzzleTime push script and docs
+- add light/dark theme support
+
+### Fixed
+- increase account column width
+
+### ⚙️ Miscellaneous
+- implement cookie login
+
 ## [0.4.1] - 2026-07-14
 
 ### Fixed
