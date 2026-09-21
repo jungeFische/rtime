@@ -294,8 +294,8 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
         Constraint::Length(10),
         Constraint::Length(10),
         Constraint::Length(14),
-        Constraint::Length(10),
-        Constraint::Min(10),
+        Constraint::Length(14),
+        Constraint::Min(6),
     ];
 
     let table = Table::new(rows, widths)
