@@ -26,8 +26,53 @@ use crate::watcher::FileWatch;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DateFilter {
     All,
-    ThisWeek,
+    /// The month starting at `App::filter_month`.
+    Month,
+    /// The Monday-to-Sunday week starting at `App::filter_week`.
+    Week,
     Today,
+}
+
+/// First day of the month containing `date`.
+pub(crate) fn month_start(date: NaiveDate) -> NaiveDate {
+    date.with_day(1).expect("day 1 exists in every month")
+}
+
+/// Monday of the week containing `date`.
+pub(crate) fn week_start(date: NaiveDate) -> NaiveDate {
+    date - chrono::Duration::days(date.weekday().num_days_from_monday() as i64)
+}
+
+fn toggle_member(set: &mut BTreeSet<String>, name: String) {
+    if !set.remove(&name) {
+        set.insert(name);
+    }
+}
+
+/// Carry a section's active set over to a freshly collected name list:
+/// names not in `known` are enabled, names that disappeared are dropped.
+fn sync_active(active: &mut BTreeSet<String>, known: &[String], current: &[String]) {
+    for name in current.iter().filter(|n| !known.contains(n)) {
+        active.insert(name.clone());
+    }
+    active.retain(|n| current.contains(n));
+}
+
+fn active_count(active: &BTreeSet<String>, all: &[String]) -> usize {
+    all.iter().filter(|name| active.contains(*name)).count()
+}
+
+/// How a checkbox section narrows the view: `None` when every item is active,
+/// the item's name when exactly one is, otherwise `"2/5 accounts"`.
+fn set_restriction(active: &BTreeSet<String>, all: &[String], noun: &str) -> Option<String> {
+    let count = active_count(active, all);
+    if count == all.len() {
+        return None;
+    }
+    if count == 1 {
+        return all.iter().find(|name| active.contains(*name)).cloned();
+    }
+    Some(format!("{count}/{} {noun}", all.len()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,27 +116,54 @@ pub(crate) enum DisplayRow {
 pub(crate) struct FilterItem {
     pub(crate) label: String,
     pub(crate) kind: FilterKind,
+    /// Set on section headings whose section currently hides entries.
+    pub(crate) restricting: bool,
+}
+
+impl FilterItem {
+    fn label(label: impl Into<String>, restricting: bool) -> Self {
+        Self {
+            label: label.into(),
+            kind: FilterKind::Label,
+            restricting,
+        }
+    }
+
+    fn option(label: String, kind: FilterKind) -> Self {
+        Self {
+            label,
+            kind,
+            restricting: false,
+        }
+    }
 }
 
 #[derive(Clone)]
 pub(crate) enum FilterKind {
+    /// Section heading (non-empty label) or blank separator; never selectable.
+    Label,
     DateRadio(DateFilter),
-    Tag(String),
-    Project(String),
     BillableYes,
     BillableNo,
+    Account(String),
+    Project(String),
+    Tag(String),
 }
 
 use super::edit::{EditField, EditSession};
 
 struct ReloadContext {
     date_filter: DateFilter,
+    filter_month: NaiveDate,
+    filter_week: NaiveDate,
     active_tags: BTreeSet<String>,
     active_projects: BTreeSet<String>,
+    active_accounts: BTreeSet<String>,
     show_billable: bool,
     show_non_billable: bool,
     known_tags: BTreeSet<String>,
     known_projects: BTreeSet<String>,
+    known_accounts: BTreeSet<String>,
     expanded_days: BTreeSet<NaiveDate>,
     selected_date: Option<NaiveDate>,
     selected_entry_index: Option<usize>,
@@ -199,8 +271,13 @@ pub(crate) struct App {
     pub(crate) path: PathBuf,
     // Filters
     pub(crate) date_filter: DateFilter,
+    /// First day of the month shown by `DateFilter::Month`.
+    pub(crate) filter_month: NaiveDate,
+    /// Monday of the week shown by `DateFilter::Week`.
+    pub(crate) filter_week: NaiveDate,
     pub(crate) active_tags: BTreeSet<String>,
     pub(crate) active_projects: BTreeSet<String>,
+    pub(crate) active_accounts: BTreeSet<String>,
     pub(crate) show_billable: bool,
     pub(crate) show_non_billable: bool,
     // UI
@@ -259,24 +336,11 @@ impl App {
     pub(crate) fn recompute(&mut self) {
         self.normalize_entry_order();
         let today = Local::now().date_naive();
-        let week_start =
-            today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
-        let week_end = week_start + chrono::Duration::days(6);
 
         self.filtered_rows.clear();
         for (date, entries) in &self.file.days {
-            match self.date_filter {
-                DateFilter::All => {}
-                DateFilter::Today => {
-                    if *date != today {
-                        continue;
-                    }
-                }
-                DateFilter::ThisWeek => {
-                    if *date < week_start || *date > week_end {
-                        continue;
-                    }
-                }
+            if !self.date_matches_filter_on(*date, today) {
+                continue;
             }
             for (entry_index, entry) in entries.iter().enumerate() {
                 if !self.matches_entry(entry) {
@@ -568,6 +632,9 @@ impl App {
         if !entry.billable && !self.show_non_billable {
             return false;
         }
+        if !entry.account.is_empty() && !self.active_accounts.contains(&entry.account) {
+            return false;
+        }
         if !entry.project.is_empty() && !self.active_projects.contains(&entry.project) {
             return false;
         }
@@ -681,149 +748,147 @@ impl App {
     pub(crate) fn build_filter_items(&self) -> Vec<FilterItem> {
         let mut items = Vec::new();
 
-        items.push(FilterItem {
-            label: " Date Range".to_string(),
-            kind: FilterKind::DateRadio(DateFilter::All),
-        });
+        items.push(FilterItem::label(
+            " Date Range",
+            self.date_filter != DateFilter::All,
+        ));
+        let week_label = format!(
+            "KW {} ({})",
+            self.filter_week.iso_week().week(),
+            self.filter_week.format("%d.%m.")
+        );
         for (df, label) in [
-            (DateFilter::All, "All"),
-            (DateFilter::ThisWeek, "This week"),
-            (DateFilter::Today, "Today"),
+            (DateFilter::All, "All".to_string()),
+            (DateFilter::Month, self.filter_month.format("%b %Y").to_string()),
+            (DateFilter::Week, week_label),
+            (DateFilter::Today, "Today".to_string()),
         ] {
             let marker = if self.date_filter == df { "◉" } else { "○" };
-            items.push(FilterItem {
-                label: format!("  {marker} {label}"),
-                kind: FilterKind::DateRadio(df),
-            });
+            items.push(FilterItem::option(
+                format!("  {marker} {label}"),
+                FilterKind::DateRadio(df),
+            ));
         }
 
-        items.push(FilterItem {
-            label: String::new(),
-            kind: FilterKind::DateRadio(DateFilter::All),
-        });
-        items.push(FilterItem {
-            label: " Tags".to_string(),
-            kind: FilterKind::Tag(String::new()),
-        });
-        for tag in &self.all_tags {
-            let marker = if self.active_tags.contains(tag) { "☑" } else { "☐" };
-            items.push(FilterItem {
-                label: format!("  {marker} {tag}"),
-                kind: FilterKind::Tag(tag.clone()),
-            });
-        }
-
-        items.push(FilterItem {
-            label: String::new(),
-            kind: FilterKind::Project(String::new()),
-        });
-        items.push(FilterItem {
-            label: " Projects".to_string(),
-            kind: FilterKind::Project(String::new()),
-        });
-        for proj in &self.all_projects {
-            let marker = if self.active_projects.contains(proj) { "☑" } else { "☐" };
-            items.push(FilterItem {
-                label: format!("  {marker} {proj}"),
-                kind: FilterKind::Project(proj.clone()),
-            });
-        }
-
-        items.push(FilterItem {
-            label: String::new(),
-            kind: FilterKind::BillableYes,
-        });
-        items.push(FilterItem {
-            label: " Billable".to_string(),
-            kind: FilterKind::BillableYes,
-        });
+        items.push(FilterItem::label("", false));
+        items.push(FilterItem::label(
+            " Billable",
+            !(self.show_billable && self.show_non_billable),
+        ));
         let yes_marker = if self.show_billable { "☑" } else { "☐" };
-        items.push(FilterItem {
-            label: format!("  {yes_marker} Yes"),
-            kind: FilterKind::BillableYes,
-        });
+        items.push(FilterItem::option(
+            format!("  {yes_marker} Yes"),
+            FilterKind::BillableYes,
+        ));
         let no_marker = if self.show_non_billable { "☑" } else { "☐" };
-        items.push(FilterItem {
-            label: format!("  {no_marker} No"),
-            kind: FilterKind::BillableNo,
-        });
+        items.push(FilterItem::option(
+            format!("  {no_marker} No"),
+            FilterKind::BillableNo,
+        ));
+
+        for (title, active, all, kind) in [
+            (
+                "Accounts",
+                &self.active_accounts,
+                &self.all_accounts,
+                FilterKind::Account as fn(String) -> FilterKind,
+            ),
+            ("Projects", &self.active_projects, &self.all_projects, FilterKind::Project),
+            ("Tags", &self.active_tags, &self.all_tags, FilterKind::Tag),
+        ] {
+            let count = active_count(active, all);
+            let restricting = count < all.len();
+            let heading = if restricting {
+                format!(" {title} {count}/{}", all.len())
+            } else {
+                format!(" {title}")
+            };
+            items.push(FilterItem::label("", false));
+            items.push(FilterItem::label(heading, restricting));
+            for name in all {
+                let marker = if active.contains(name) { "☑" } else { "☐" };
+                items.push(FilterItem::option(
+                    format!("  {marker} {name}"),
+                    kind(name.clone()),
+                ));
+            }
+        }
 
         items
-    }
-
-    fn is_selectable_filter(item: &FilterItem) -> bool {
-        match &item.kind {
-            FilterKind::DateRadio(_) => item.label.contains('◉') || item.label.contains('○'),
-            FilterKind::Tag(t) => !t.is_empty(),
-            FilterKind::Project(p) => !p.is_empty(),
-            FilterKind::BillableYes => item.label.contains('☑') || item.label.contains('☐'),
-            FilterKind::BillableNo => true,
-        }
     }
 
     pub(crate) fn selectable_indices(&self) -> Vec<usize> {
         self.build_filter_items()
             .iter()
             .enumerate()
-            .filter(|(_, item)| Self::is_selectable_filter(item))
+            .filter(|(_, item)| !matches!(item.kind, FilterKind::Label))
             .map(|(i, _)| i)
             .collect()
     }
 
-    pub(crate) fn toggle_current_filter(&mut self) {
+    /// The filter item under the sidebar cursor, if any.
+    fn current_filter_kind(&self) -> Option<FilterKind> {
         let items = self.build_filter_items();
-        let selectable = self.selectable_indices();
-        if self.filter_cursor >= selectable.len() {
-            return;
+        let idx = *self.selectable_indices().get(self.filter_cursor)?;
+        Some(items[idx].kind.clone())
+    }
+
+    /// Sidebar ←/→: step the period when the cursor is on the month or week radio.
+    pub(crate) fn step_period_at_cursor(&mut self, delta: i32) {
+        if let Some(FilterKind::DateRadio(df @ (DateFilter::Month | DateFilter::Week))) =
+            self.current_filter_kind()
+        {
+            self.date_filter = df;
+            self.step_period(delta);
         }
-        let idx = selectable[self.filter_cursor];
-        let item = &items[idx];
-        match &item.kind {
-            FilterKind::DateRadio(df) => self.date_filter = *df,
-            FilterKind::Tag(tag) => {
-                if self.active_tags.contains(tag) {
-                    self.active_tags.remove(tag);
-                } else {
-                    self.active_tags.insert(tag.clone());
-                }
-            }
-            FilterKind::Project(proj) => {
-                if self.active_projects.contains(proj) {
-                    self.active_projects.remove(proj);
-                } else {
-                    self.active_projects.insert(proj.clone());
-                }
-            }
+    }
+
+    pub(crate) fn toggle_current_filter(&mut self) {
+        let Some(kind) = self.current_filter_kind() else {
+            return;
+        };
+        match kind {
+            FilterKind::Label => return,
+            FilterKind::DateRadio(df) => self.date_filter = df,
             FilterKind::BillableYes => self.show_billable = !self.show_billable,
             FilterKind::BillableNo => self.show_non_billable = !self.show_non_billable,
+            FilterKind::Account(name) => toggle_member(&mut self.active_accounts, name),
+            FilterKind::Project(name) => toggle_member(&mut self.active_projects, name),
+            FilterKind::Tag(name) => toggle_member(&mut self.active_tags, name),
         }
+        self.recompute();
+    }
+
+    /// Show only the account, project or tag under the cursor. If it already
+    /// is the only active one, re-enable the whole section instead.
+    pub(crate) fn isolate_current_filter(&mut self) {
+        let (active, all, name) = match self.current_filter_kind() {
+            Some(FilterKind::Account(name)) => (&mut self.active_accounts, &self.all_accounts, name),
+            Some(FilterKind::Project(name)) => (&mut self.active_projects, &self.all_projects, name),
+            Some(FilterKind::Tag(name)) => (&mut self.active_tags, &self.all_tags, name),
+            _ => return,
+        };
+        let only_this = active_count(active, all) == 1 && active.contains(&name);
+        *active = if only_this {
+            all.iter().cloned().collect()
+        } else {
+            BTreeSet::from([name])
+        };
         self.recompute();
     }
 
     pub(crate) fn refresh_metadata(&mut self) {
         let (all_tags, all_projects, all_accounts, all_descriptions) =
             collect_entry_metadata(&self.file);
-        let old_tags: BTreeSet<String> = self.all_tags.iter().cloned().collect();
-        let old_projects: BTreeSet<String> = self.all_projects.iter().cloned().collect();
+        // Only auto-enable names that are brand-new; preserve the user's filter
+        // choices, and drop active names that no longer exist.
+        sync_active(&mut self.active_tags, &self.all_tags, &all_tags);
+        sync_active(&mut self.active_projects, &self.all_projects, &all_projects);
+        sync_active(&mut self.active_accounts, &self.all_accounts, &all_accounts);
         self.all_tags = all_tags;
         self.all_projects = all_projects;
         self.all_accounts = all_accounts;
         self.all_descriptions = all_descriptions;
-        // Only auto-enable tags/projects that are brand-new; preserve user's filter choices.
-        for tag in self.all_tags.iter().filter(|t| !old_tags.contains(*t)) {
-            self.active_tags.insert(tag.clone());
-        }
-        for proj in self
-            .all_projects
-            .iter()
-            .filter(|p| !old_projects.contains(*p))
-        {
-            self.active_projects.insert(proj.clone());
-        }
-        // Drop active entries that no longer exist.
-        self.active_tags.retain(|t| self.all_tags.contains(t));
-        self.active_projects
-            .retain(|p| self.all_projects.contains(p));
     }
 
     pub(crate) fn cancel_edit(&mut self) {
@@ -1045,17 +1110,95 @@ impl App {
 
     /// Returns `true` when `date` is visible under the current `date_filter`.
     pub(crate) fn date_matches_filter(&self, date: NaiveDate) -> bool {
-        let today = Local::now().date_naive();
+        self.date_matches_filter_on(date, Local::now().date_naive())
+    }
+
+    fn date_matches_filter_on(&self, date: NaiveDate, today: NaiveDate) -> bool {
         match self.date_filter {
             DateFilter::All => true,
             DateFilter::Today => date == today,
-            DateFilter::ThisWeek => {
-                let week_start = today
-                    - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
-                let week_end = week_start + chrono::Duration::days(6);
-                date >= week_start && date <= week_end
+            DateFilter::Month => month_start(date) == self.filter_month,
+            DateFilter::Week => week_start(date) == self.filter_week,
+        }
+    }
+
+    // -- Date range and billable shortcuts -----------------------------------
+
+    pub(crate) fn set_month_filter(&mut self, date: NaiveDate) {
+        self.date_filter = DateFilter::Month;
+        self.filter_month = month_start(date);
+        self.recompute();
+    }
+
+    pub(crate) fn set_week_filter(&mut self, date: NaiveDate) {
+        self.date_filter = DateFilter::Week;
+        self.filter_week = week_start(date);
+        self.recompute();
+    }
+
+    /// Step the active week or month back (`delta < 0`) or forward. With no
+    /// steppable range active (All, Today) this switches to the month filter
+    /// and steps from the remembered month.
+    pub(crate) fn step_period(&mut self, delta: i32) {
+        if self.date_filter == DateFilter::Week {
+            self.set_week_filter(self.filter_week + chrono::Duration::weeks(delta as i64));
+            return;
+        }
+        let months = chrono::Months::new(delta.unsigned_abs());
+        let stepped = if delta < 0 {
+            self.filter_month.checked_sub_months(months)
+        } else {
+            self.filter_month.checked_add_months(months)
+        };
+        self.set_month_filter(stepped.unwrap_or(self.filter_month));
+    }
+
+    /// Cycle billable visibility: all → billable only → non-billable only → all.
+    pub(crate) fn cycle_billable(&mut self) {
+        let (label, next) = match (self.show_billable, self.show_non_billable) {
+            (true, true) => ("billable only", (true, false)),
+            (true, false) => ("non-billable only", (false, true)),
+            _ => ("all entries", (true, true)),
+        };
+        (self.show_billable, self.show_non_billable) = next;
+        self.recompute();
+        self.push_app_message(AppMessageKind::Info, format!("Billable filter: {label}"));
+    }
+
+    // -- Filter indication ---------------------------------------------------
+
+    /// Describes every filter that currently hides entries, e.g.
+    /// `Sep 2026 · billable · ACME`, or `None` when nothing is filtered.
+    pub(crate) fn filter_summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        match self.date_filter {
+            DateFilter::All => {}
+            DateFilter::Month => parts.push(self.filter_month.format("%b %Y").to_string()),
+            DateFilter::Week => parts.push(format!("KW {}", self.filter_week.iso_week().week())),
+            DateFilter::Today => parts.push("Today".to_string()),
+        }
+        match (self.show_billable, self.show_non_billable) {
+            (true, true) => {}
+            (true, false) => parts.push("billable".to_string()),
+            (false, true) => parts.push("non-billable".to_string()),
+            (false, false) => parts.push("no billable state".to_string()),
+        }
+        for (active, all, noun) in [
+            (&self.active_accounts, &self.all_accounts, "accounts"),
+            (&self.active_projects, &self.all_projects, "projects"),
+            (&self.active_tags, &self.all_tags, "tags"),
+        ] {
+            if let Some(part) = set_restriction(active, all, noun) {
+                parts.push(part);
             }
         }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// Number of entries in the file that the current filters hide.
+    pub(crate) fn hidden_entry_count(&self) -> usize {
+        let total: usize = self.file.days.values().map(Vec::len).sum();
+        total.saturating_sub(self.filtered_rows.len())
     }
 
     fn snapshot_reload_context(&self) -> ReloadContext {
@@ -1086,12 +1229,16 @@ impl App {
     ) -> ReloadContext {
         ReloadContext {
             date_filter: self.date_filter,
+            filter_month: self.filter_month,
+            filter_week: self.filter_week,
             active_tags: self.active_tags.clone(),
             active_projects: self.active_projects.clone(),
+            active_accounts: self.active_accounts.clone(),
             show_billable: self.show_billable,
             show_non_billable: self.show_non_billable,
             known_tags: self.all_tags.iter().cloned().collect(),
             known_projects: self.all_projects.iter().cloned().collect(),
+            known_accounts: self.all_accounts.iter().cloned().collect(),
             expanded_days: self.expanded_days.clone(),
             selected_date,
             selected_entry_index,
@@ -1100,6 +1247,8 @@ impl App {
 
     fn restore_reload_context(&mut self, ctx: ReloadContext) {
         self.date_filter = ctx.date_filter;
+        self.filter_month = ctx.filter_month;
+        self.filter_week = ctx.filter_week;
         self.show_billable = ctx.show_billable;
         self.show_non_billable = ctx.show_non_billable;
 
@@ -1114,6 +1263,13 @@ impl App {
         for project in &self.all_projects {
             if !ctx.known_projects.contains(project) {
                 self.active_projects.insert(project.clone());
+            }
+        }
+
+        self.active_accounts = ctx.active_accounts;
+        for account in &self.all_accounts {
+            if !ctx.known_accounts.contains(account) {
+                self.active_accounts.insert(account.clone());
             }
         }
 
@@ -1462,8 +1618,11 @@ mod creation_flow_tests {
             },
             path: std::env::temp_dir().join("rtime_tui_test.yaml"),
             date_filter: DateFilter::All,
+            filter_month: chrono::NaiveDate::default(),
+            filter_week: crate::tui::state::week_start(chrono::NaiveDate::default()),
             active_tags: BTreeSet::new(),
             active_projects: BTreeSet::new(),
+            active_accounts: BTreeSet::new(),
             show_billable: true,
             show_non_billable: true,
             theme: Theme::default(),
@@ -1745,8 +1904,11 @@ mod edit_session_tests {
             file,
             path: std::env::temp_dir().join("rtime_tui_test.yaml"),
             date_filter: DateFilter::All,
+            filter_month: chrono::NaiveDate::default(),
+            filter_week: crate::tui::state::week_start(chrono::NaiveDate::default()),
             active_tags: all_tags.iter().cloned().collect(),
             active_projects: all_projects.iter().cloned().collect(),
+            active_accounts: all_accounts.iter().cloned().collect(),
             show_billable: true,
             show_non_billable: true,
             theme: Theme::default(),
@@ -1870,8 +2032,11 @@ mod quick_action_tests {
             file,
             path: std::env::temp_dir().join("rtime_tui_test.yaml"),
             date_filter: DateFilter::All,
+            filter_month: chrono::NaiveDate::default(),
+            filter_week: crate::tui::state::week_start(chrono::NaiveDate::default()),
             active_tags: all_tags.iter().cloned().collect(),
             active_projects: all_projects.iter().cloned().collect(),
+            active_accounts: all_accounts.iter().cloned().collect(),
             show_billable: true,
             show_non_billable: true,
             theme: Theme::default(),
@@ -2084,7 +2249,7 @@ mod sort_index_invariant_tests {
         }
     }
 
-    fn app_with_days(days: Vec<(NaiveDate, Vec<TimeEntry>)>) -> App {
+    pub(super) fn app_with_days(days: Vec<(NaiveDate, Vec<TimeEntry>)>) -> App {
         let mut file = TimesheetFile {
             days: Default::default(),
         };
@@ -2098,8 +2263,11 @@ mod sort_index_invariant_tests {
             file,
             path: path.clone(),
             date_filter: DateFilter::All,
+            filter_month: chrono::NaiveDate::default(),
+            filter_week: crate::tui::state::week_start(chrono::NaiveDate::default()),
             active_tags: all_tags.iter().cloned().collect(),
             active_projects: all_projects.iter().cloned().collect(),
+            active_accounts: all_accounts.iter().cloned().collect(),
             show_billable: true,
             show_non_billable: true,
             theme: Theme::default(),
@@ -2383,8 +2551,11 @@ mod accordion_tests {
             file,
             path: std::env::temp_dir().join("rtime_tui_test.yaml"),
             date_filter: DateFilter::All,
+            filter_month: chrono::NaiveDate::default(),
+            filter_week: crate::tui::state::week_start(chrono::NaiveDate::default()),
             active_tags: all_tags.iter().cloned().collect(),
             active_projects: all_projects.iter().cloned().collect(),
+            active_accounts: all_accounts.iter().cloned().collect(),
             show_billable: true,
             show_non_billable: true,
             theme: Theme::default(),
@@ -2716,5 +2887,230 @@ mod accordion_tests {
         app.toggle_live_tracking(DATE, 1);
         app.remove_entry_by_id(other_id);
         assert_eq!(app.live_entry, Some(live_id));
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use chrono::NaiveDate;
+
+    use crate::model::{EntryId, TimeEntry};
+
+    use super::sort_index_invariant_tests::app_with_days;
+    use super::*;
+
+    fn date(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    fn entry(account: &str, start: &str, end: &str, billable: bool) -> TimeEntry {
+        TimeEntry {
+            id: EntryId::fresh(),
+            project: "P".into(),
+            account: account.into(),
+            start: start.into(),
+            end_time: Some(end.into()),
+            break_mins: 0,
+            billable,
+            description: String::new(),
+            tags: Vec::new(),
+        }
+    }
+
+    /// Sep and Oct 2026, two accounts, billable and non-billable time.
+    fn billing_app() -> App {
+        app_with_days(vec![
+            (
+                date(2026, 9, 7),
+                vec![
+                    entry("ACME", "08:00", "10:00", true),
+                    entry("INT", "10:00", "11:00", false),
+                ],
+            ),
+            (date(2026, 9, 13), vec![entry("ACME", "09:00", "10:30", true)]),
+            (date(2026, 9, 14), vec![entry("OTHER", "09:00", "09:30", true)]),
+            (date(2026, 10, 1), vec![entry("ACME", "08:00", "12:00", true)]),
+        ])
+    }
+
+    fn visible_dates(app: &App) -> Vec<NaiveDate> {
+        let mut dates: Vec<_> = app.filtered_rows.iter().map(|r| r.date).collect();
+        dates.dedup();
+        dates.sort();
+        dates
+    }
+
+    /// Move the sidebar cursor onto the item with the given label text.
+    fn put_cursor_on(app: &mut App, needle: &str) {
+        let items = app.build_filter_items();
+        app.filter_cursor = app
+            .selectable_indices()
+            .iter()
+            .position(|&i| items[i].label.ends_with(needle))
+            .unwrap_or_else(|| panic!("no filter item ending in {needle:?}"));
+    }
+
+    #[test]
+    fn month_filter_keeps_only_that_month() {
+        let mut app = billing_app();
+        app.set_month_filter(date(2026, 9, 20));
+        assert_eq!(app.filter_month, date(2026, 9, 1));
+        assert_eq!(
+            visible_dates(&app),
+            vec![date(2026, 9, 7), date(2026, 9, 13), date(2026, 9, 14)]
+        );
+    }
+
+    #[test]
+    fn step_period_crosses_year_boundary() {
+        let mut app = billing_app();
+        app.set_month_filter(date(2026, 12, 5));
+        app.step_period(1);
+        assert_eq!(app.filter_month, date(2027, 1, 1));
+        app.step_period(-1);
+        assert_eq!(app.filter_month, date(2026, 12, 1));
+    }
+
+    #[test]
+    fn step_period_from_all_switches_to_month() {
+        let mut app = billing_app();
+        app.filter_month = date(2026, 10, 1);
+        app.step_period(-1);
+        assert_eq!(app.date_filter, DateFilter::Month);
+        assert_eq!(app.filter_month, date(2026, 9, 1));
+    }
+
+    #[test]
+    fn week_filter_runs_monday_to_sunday() {
+        let mut app = billing_app();
+        // Thursday 17.09. lies in the week after 07.–13.09.
+        app.set_week_filter(date(2026, 9, 17));
+        assert_eq!(app.filter_week, date(2026, 9, 14));
+        app.step_period(-1);
+        assert_eq!(app.filter_week, date(2026, 9, 7));
+        // Sunday 13.09. still belongs to that week, Monday 14.09. does not.
+        assert_eq!(visible_dates(&app), vec![date(2026, 9, 7), date(2026, 9, 13)]);
+    }
+
+    #[test]
+    fn cycle_billable_walks_all_billable_non_billable() {
+        let mut app = billing_app();
+        app.cycle_billable();
+        assert_eq!((app.show_billable, app.show_non_billable), (true, false));
+        app.cycle_billable();
+        assert_eq!((app.show_billable, app.show_non_billable), (false, true));
+        app.cycle_billable();
+        assert_eq!((app.show_billable, app.show_non_billable), (true, true));
+
+        app.show_billable = false;
+        app.show_non_billable = false;
+        app.cycle_billable();
+        assert_eq!((app.show_billable, app.show_non_billable), (true, true));
+    }
+
+    #[test]
+    fn month_billable_and_account_combine_in_totals() {
+        let mut app = billing_app();
+        app.set_month_filter(date(2026, 9, 1));
+        app.cycle_billable();
+        put_cursor_on(&mut app, "ACME");
+        app.isolate_current_filter();
+
+        // 2h on 07.09. plus 1h30 on 13.09.; INT is non-billable, OTHER is filtered.
+        let (total, billable, non_billable) = app.summary();
+        assert_eq!((total, billable, non_billable), (210, 210, 0));
+    }
+
+    #[test]
+    fn account_filter_hides_unchecked_accounts_but_not_blank_ones() {
+        let mut app = billing_app();
+        app.file
+            .days
+            .get_mut(&date(2026, 10, 1))
+            .unwrap()
+            .push(entry("", "13:00", "14:00", true));
+        app.refresh_metadata();
+        put_cursor_on(&mut app, "ACME");
+        app.toggle_current_filter();
+
+        assert!(app.filtered_rows.iter().all(|r| r.account != "ACME"));
+        assert!(app.filtered_rows.iter().any(|r| r.account.is_empty()));
+    }
+
+    #[test]
+    fn isolate_toggles_between_one_and_all() {
+        let mut app = billing_app();
+        put_cursor_on(&mut app, "INT");
+        app.isolate_current_filter();
+        assert_eq!(app.active_accounts, BTreeSet::from(["INT".to_string()]));
+        app.isolate_current_filter();
+        assert_eq!(app.active_accounts.len(), app.all_accounts.len());
+    }
+
+    #[test]
+    fn filter_summary_lists_only_restricting_filters() {
+        let mut app = billing_app();
+        assert_eq!(app.filter_summary(), None);
+        assert_eq!(app.hidden_entry_count(), 0);
+
+        app.set_month_filter(date(2026, 9, 1));
+        app.cycle_billable();
+        put_cursor_on(&mut app, "ACME");
+        app.isolate_current_filter();
+        assert_eq!(
+            app.filter_summary().as_deref(),
+            Some("Sep 2026 · billable · ACME")
+        );
+        assert_eq!(app.hidden_entry_count(), 3);
+
+        put_cursor_on(&mut app, "INT");
+        app.toggle_current_filter();
+        assert_eq!(
+            app.filter_summary().as_deref(),
+            Some("Sep 2026 · billable · 2/3 accounts")
+        );
+    }
+
+    #[test]
+    fn sidebar_sections_are_ordered_and_headings_not_selectable() {
+        let app = billing_app();
+        let items = app.build_filter_items();
+        let headings: Vec<&str> = items
+            .iter()
+            .filter(|i| matches!(i.kind, FilterKind::Label) && !i.label.is_empty())
+            .map(|i| i.label.trim())
+            .collect();
+        assert_eq!(headings, ["Date Range", "Billable", "Accounts", "Projects", "Tags"]);
+        for idx in app.selectable_indices() {
+            assert!(!matches!(items[idx].kind, FilterKind::Label));
+        }
+    }
+
+    #[test]
+    fn restricting_section_heading_shows_count() {
+        let mut app = billing_app();
+        put_cursor_on(&mut app, "ACME");
+        app.isolate_current_filter();
+        let heading = app
+            .build_filter_items()
+            .into_iter()
+            .find(|i| i.label.starts_with(" Accounts"))
+            .unwrap();
+        assert_eq!(heading.label, " Accounts 1/3");
+        assert!(heading.restricting);
+    }
+
+    #[test]
+    fn arrow_keys_step_only_on_period_radios() {
+        let mut app = billing_app();
+        app.filter_month = date(2026, 10, 1);
+        put_cursor_on(&mut app, "Oct 2026");
+        app.step_period_at_cursor(-1);
+        assert_eq!(app.date_filter, DateFilter::Month);
+        assert_eq!(app.filter_month, date(2026, 9, 1));
+
+        put_cursor_on(&mut app, "ACME");
+        app.step_period_at_cursor(-1);
+        assert_eq!(app.filter_month, date(2026, 9, 1));
     }
 }

@@ -141,9 +141,12 @@ struct App {
     path: PathBuf,                  // file path for editor and reload
 
     // Filter state
-    date_filter: DateFilter,        // All | ThisWeek | Today
+    date_filter: DateFilter,        // All | Month | Week | Today
+    filter_month: NaiveDate,        // first day of the month shown by Month
+    filter_week: NaiveDate,         // Monday of the week shown by Week
     active_tags: BTreeSet<String>,
     active_projects: BTreeSet<String>,
+    active_accounts: BTreeSet<String>,
     show_billable: bool,
     show_non_billable: bool,
 
@@ -203,7 +206,8 @@ enum DisplayRow {
 User toggles filter / changes date range
         │
         v
-toggle_current_filter() or direct date_filter assignment
+toggle_current_filter(), isolate_current_filter(), set_month_filter() /
+set_week_filter() / step_period(), cycle_billable(), or direct date_filter assignment
         │
         v
 recompute()
@@ -212,10 +216,11 @@ recompute()
    │
    ├── Build filtered_rows:
    │     For each (date, entries) in file.days:
-   │       ├── Apply date_filter (All / ThisWeek / Today)
+   │       ├── date_matches_filter() (All / Month / Week / Today)
    │       └── For each entry: matches_entry() checks:
    │             ├── billable vs show_billable / show_non_billable
-   │             ├── project in active_projects?
+   │             ├── account in active_accounts? (empty account always passes)
+   │             ├── project in active_projects? (empty project always passes)
    │             └── any tag in active_tags? (entries with no tags always pass)
    │
    ├── rebuild_day_summaries():
@@ -239,22 +244,26 @@ recompute()
 
 `matches_entry()` tag logic: entries without tags are always shown (they can't be filtered by tag). Entries with tags must have at least one tag in `active_tags`.
 
+All sections are ANDed; within a checkbox section the active values are ORed. Every derived view (day summaries, summary bar totals, validation "hidden" count) reads `filtered_rows`, so the totals always match what the filters show.
+
+`filter_summary()` describes every restricting filter (`Sep 2026 · billable · ACME`) or returns `None`; `hidden_entry_count()` is all entries minus `filtered_rows`. `draw_collapsed_table()` renders both as a `theme.filtered` badge in the "Days" title, and `draw_summary()` prefixes the totals with `FILTERED`, so a partial view is never mistaken for the whole file.
+
 ### Filter Sidebar Rendering
 
-The filter sidebar is a single `List` widget built from `Vec<FilterItem>`. Each item has a `label` (display string) and a `kind` (which filter it controls). The list includes:
+The filter sidebar is a single `List` widget built from `Vec<FilterItem>`. Each item has a `label` (display string), a `kind` (which filter it controls) and `restricting` (set on headings whose section currently hides entries). Sections, top to bottom: Date Range, Billable, Accounts, Projects, Tags. The list includes:
 
-- **Section headers** (e.g. "Date Range", "Tags") -- rendered bold+yellow, not selectable
-- **Separator lines** (empty label) -- not selectable
-- **Radio buttons** for date range -- `◉`/`○` markers
-- **Checkboxes** for tags, projects, billable -- `☑`/`☐` markers
+- **Section headers** (`FilterKind::Label`, non-empty) -- bold+yellow; magenta (`theme.filtered`) with an `n/m` count when `restricting`; not selectable
+- **Separator lines** (`FilterKind::Label`, empty) -- not selectable
+- **Radio buttons** for date range -- `◉`/`○` markers; the Month and Week labels show `filter_month` / `filter_week`
+- **Checkboxes** for billable, accounts, projects, tags -- `☑`/`☐` markers
 
-`is_selectable_filter()` determines which items the cursor can land on. `selectable_indices()` maps the logical cursor position to the actual item index in the list.
+Everything except `FilterKind::Label` is selectable. `selectable_indices()` maps the logical cursor position to the actual item index in the list. The list is rendered with a throwaway `ListState` selecting the cursor row, so the sidebar scrolls to keep the cursor visible.
 
 ### TUI Layout Tree
 
 The TUI is composed of four named panels:
 
-- **Filter Sidebar** (left, 22 cols fixed): Date range radios, tag/project/billable checkboxes.
+- **Filter Sidebar** (left, 22 cols fixed, scrolls with the cursor): Date range radios, billable/account/project/tag checkboxes.
 - **Entries Table** (right top, fills remaining space): Accordion day summaries with inline entry rows.
 - **Messages Panel** (right bottom, 5 rows): Session log and overlap details. Hidden when empty.
 - **Summary Bar** (bottom, 1 row): Live totals + context-sensitive key binding hints.
@@ -315,26 +324,27 @@ draw()
 +--------------------+--------------------------------------------+
 | FILTER SIDEBAR     | DAYS TABLE (accordion)                     |
 | draw_filters()     | draw_collapsed_table()                     |
-| 22 cols fixed      | Uses collapsed_table_state                 |
+| 22 cols, scrolls   | Uses collapsed_table_state                 |
 |                    |                                            |
 | Date Range         | Columns:                                   |
 |  ◉ All             |   marker  1 char   (▶ collapsed / ▼ expanded)
-|  ○ This week       |   Date   12 chars  (e.g. "Tue 24.06")     |
-|  ○ Today           |   Entries 9 chars                          |
-|                    |   Total   9 chars                          |
-| Tags               |   Billable 9 chars (theme.ok)              |
-|  ☑ backend         |   Non-bill 9 chars (theme.error)           |
-|  ☑ frontend        |   Projects remaining (Min 10)              |
-|                    |                                            |
-|                    | Expanded child rows (accordion):           |
-|                    |   indented start-end, net, $, project, desc|
-|                    +--------------------------------------------+
-| Projects           | MESSAGES PANEL (hidden when empty)         |
-|  ☑ Alpha           | draw_messages_panel()                      |
-|  ☑ Beta            |                                            |
-| Billable           |                                            |
-|  ☑ Yes             |                                            |
+|  ○ Sep 2026        |   Date   12 chars  (e.g. "Tue 24.06")     |
+|  ○ KW 37 (07.09.)  |   Entries 9 chars                          |
+|  ○ Today           |   Total   9 chars                          |
+|                    |   Billable 9 chars (theme.ok)              |
+| Billable           |   Non-bill 9 chars (theme.error)           |
+|  ☑ Yes             |   Projects remaining (Min 10)              |
 |  ☑ No              |                                            |
+|                    | Expanded child rows (accordion):           |
+| Accounts           |   indented start-end, net, $, project, desc|
+|  ☑ ACME            +--------------------------------------------+
+|                    | MESSAGES PANEL (hidden when empty)         |
+| Projects           | draw_messages_panel()                      |
+|  ☑ Alpha           |                                            |
+|  ☑ Beta            |                                            |
+|                    |                                            |
+| Tags               |                                            |
+|  ☑ backend         |                                            |
 +--------------------+--------------------------------------------+
 | SUMMARY BAR                                                     |
 | Total | Billable | Non-billable | N entries | key hints         |
@@ -384,6 +394,7 @@ well as hue and call sites never rebuild styles by hand:
 | `emphasis` | Bold at the terminal's own color (day-summary rows, Total) |
 | `accent` | Focus and info (`W●`, info messages) |
 | `warn` / `error` / `ok` | Validation, errors, billable/non-billable |
+| `filtered` | Active-filter badge, `FILTERED` marker, restricting sidebar headings (magenta) |
 | `border_focused` / `border_idle` / `border_edit` | Panel and form borders |
 | `selection` | Selected table row, filter cursor, popup highlight |
 | `bar` | Title bar and summary bar backdrop |
@@ -453,13 +464,18 @@ Navigation keys (`Up`/`Down`/`j`/`k`) act on whichever panel has focus:
 | `W` | Toggle file watch | Toggle file watch |
 | `↑`/`↓`/`j`/`k` | Navigate display rows | Navigate filters |
 
-### Date Filter Hotkeys
+### Filter Hotkeys
 
-`a`/`w`/`d` set the date filter directly regardless of focus or view. They call `recompute()` immediately.
+These work regardless of focus (outside the edit form) and call `recompute()` immediately.
 
 - `a` = All (no date filtering)
-- `w` = This week (Monday through Sunday of the current ISO week)
+- `m` = current month (`set_month_filter`)
+- `w` = current week, Monday through Sunday (`set_week_filter`)
 - `d` = Today only
+- `<` / `>` = previous / next week or month (`step_period`); from All or Today it switches to the remembered month and steps from there
+- `b` = cycle billable: all → billable only → non-billable only → all (`cycle_billable`)
+
+With the sidebar focused, `←` / `→` step the period when the cursor is on the Month or Week radio (`step_period_at_cursor`), and `i` shows only the account/project/tag under the cursor, or re-enables the whole section if it already is the only one (`isolate_current_filter`).
 
 ### Editor Integration
 
@@ -476,7 +492,7 @@ The `E` key binding uses `src/editor.rs` to resolve and launch the external edit
 
 1. Snapshots filters, expanded days, and selection via `snapshot_reload_context()`
 2. Re-parses the file with `serde_saphyr` and refreshes tag/project metadata
-3. Restores prior filter state; newly discovered tags/projects are enabled by default
+3. Restores prior filter state (date range including month/week, billable, accounts, projects, tags); newly discovered accounts/projects/tags are enabled by default
 4. Restores expanded days and selection where still valid
 5. Calls `recompute()` to rebuild derived rows and summaries
 
@@ -507,10 +523,12 @@ See [usage.md](usage.md) for keybindings.
 ### Adding a new filter
 
 1. Add a variant to `FilterKind` enum in `state.rs`
-2. Add state fields to `App` struct
-3. Add items in `build_filter_items()`
-4. Handle the new kind in `is_selectable_filter()` and `toggle_current_filter()`
-5. Add the filter check in `matches_entry()`
+2. Add state fields to `App` struct (and to every `App { … }` test fixture)
+3. Add items in `build_filter_items()`, with a `restricting` heading when the section narrows the view
+4. Handle the new kind in `toggle_current_filter()` (and `isolate_current_filter()` for checkbox sections)
+5. Add the filter check in `matches_entry()` (or `date_matches_filter()` for date ranges)
+6. Describe it in `filter_summary()` so the filtered badge and `FILTERED` marker pick it up
+7. Carry it through `ReloadContext` and, for name lists, `refresh_metadata()`
 
 ### Adding a new panel
 

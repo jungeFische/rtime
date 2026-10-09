@@ -25,6 +25,7 @@ pub(crate) use edit::FieldWidget;
 pub(crate) use state::{
     App, AppMessageKind, DateFilter, DisplayRow, flatten_message_log, MESSAGES_PANEL_HEIGHT,
     MESSAGES_VIEWPORT_LINES, Panel,
+    month_start, week_start,
 };
 pub(crate) use theme::{Theme, ThemeMode};
 
@@ -39,13 +40,17 @@ impl App {
         let (all_tags, all_projects, all_accounts, all_descriptions) =
             collect_entry_metadata(&file);
         let watch = FileWatch::new(&path, watch_enabled);
+        let today = Local::now().date_naive();
 
         let mut app = App {
             file,
             path,
             date_filter: DateFilter::All,
+            filter_month: month_start(today),
+            filter_week: week_start(today),
             active_tags: all_tags.iter().cloned().collect(),
             active_projects: all_projects.iter().cloned().collect(),
+            active_accounts: all_accounts.iter().cloned().collect(),
             show_billable: true,
             show_non_billable: true,
             theme: Theme::new(theme_mode),

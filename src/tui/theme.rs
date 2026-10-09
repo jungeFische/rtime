@@ -55,6 +55,8 @@ pub(crate) struct Theme {
     pub(crate) warn: Style,
     pub(crate) error: Style,
     pub(crate) ok: Style,
+    /// Marks views that hide entries because a filter is active.
+    pub(crate) filtered: Style,
     pub(crate) border_focused: Style,
     pub(crate) border_idle: Style,
     /// Border of the entry edit form.
@@ -86,6 +88,7 @@ impl Theme {
             warn: Style::default().fg(Color::Yellow),
             error: Style::default().fg(Color::Red),
             ok: Style::default().fg(Color::Green),
+            filtered: Style::default().fg(Color::Magenta),
             border_focused: Style::default().fg(Color::Cyan),
             border_idle: Style::default().fg(Color::DarkGray),
             border_edit: Style::default().fg(Color::Yellow),
