@@ -113,10 +113,10 @@ mod tests {
     #[test]
     fn disabled_watcher_never_reports_changed() {
         let path = temp_yaml("rtime_watch_disabled.yaml");
-        fs::write(&path, "notes: []\n").unwrap();
+        fs::write(&path, "{}\n").unwrap();
 
         let mut watch = FileWatch::new(&path, false);
-        fs::write(&path, "notes: [\"updated\"]\n").unwrap();
+        fs::write(&path, "# updated\n").unwrap();
         assert_eq!(watch.poll(&path), WatchEvent::None);
 
         let _ = fs::remove_file(&path);
@@ -125,10 +125,10 @@ mod tests {
     #[test]
     fn note_write_prevents_immediate_changed() {
         let path = temp_yaml("rtime_watch_note_write.yaml");
-        fs::write(&path, "notes: []\n").unwrap();
+        fs::write(&path, "{}\n").unwrap();
 
         let mut watch = FileWatch::new(&path, true);
-        fs::write(&path, "notes: [\"first\"]\n").unwrap();
+        fs::write(&path, "# first\n").unwrap();
         watch.note_write(&path);
 
         assert_eq!(watch.poll(&path), WatchEvent::Unchanged);
@@ -139,14 +139,14 @@ mod tests {
     #[test]
     fn debounce_emits_single_changed_after_stable_mtime() {
         let path = temp_yaml("rtime_watch_debounce.yaml");
-        fs::write(&path, "notes: []\n").unwrap();
+        fs::write(&path, "{}\n").unwrap();
         wait_for_mtime_tick();
 
         let mut watch = FileWatch::new(&path, true);
-        fs::write(&path, "notes: [\"v1\"]\n").unwrap();
+        fs::write(&path, "# v1\n").unwrap();
         assert_eq!(watch.poll(&path), WatchEvent::Unchanged);
 
-        fs::write(&path, "notes: [\"v2\"]\n").unwrap();
+        fs::write(&path, "# v2\n").unwrap();
         assert_eq!(watch.poll(&path), WatchEvent::Unchanged);
 
         thread::sleep(DEBOUNCE + Duration::from_millis(50));
@@ -159,11 +159,11 @@ mod tests {
     #[test]
     fn detects_external_change_after_debounce() {
         let path = temp_yaml("rtime_watch_external.yaml");
-        fs::write(&path, "notes: []\n").unwrap();
+        fs::write(&path, "{}\n").unwrap();
         wait_for_mtime_tick();
 
         let mut watch = FileWatch::new(&path, true);
-        fs::write(&path, "notes: [\"external\"]\n").unwrap();
+        fs::write(&path, "# external\n").unwrap();
         assert_eq!(watch.poll(&path), WatchEvent::Unchanged);
 
         thread::sleep(DEBOUNCE + Duration::from_millis(50));
@@ -175,11 +175,11 @@ mod tests {
     #[test]
     fn changed_is_not_acknowledged_until_note_write() {
         let path = temp_yaml("rtime_watch_ack.yaml");
-        fs::write(&path, "notes: []\n").unwrap();
+        fs::write(&path, "{}\n").unwrap();
         wait_for_mtime_tick();
 
         let mut watch = FileWatch::new(&path, true);
-        fs::write(&path, "notes: [\"pending\"]\n").unwrap();
+        fs::write(&path, "# pending\n").unwrap();
         assert_eq!(watch.poll(&path), WatchEvent::Unchanged);
 
         thread::sleep(DEBOUNCE + Duration::from_millis(50));

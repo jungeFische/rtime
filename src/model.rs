@@ -47,20 +47,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Note {
-    Text(String),
-    Todo {
-        text: String,
-        #[serde(default)]
-        done: bool,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimesheetFile {
-    #[serde(default)]
-    pub notes: Vec<Note>,
     #[serde(flatten)]
     pub days: BTreeMap<NaiveDate, Vec<TimeEntry>>,
 }
@@ -420,7 +407,6 @@ mod tests {
         );
         let file = TimesheetFile {
             days,
-            notes: Vec::new(),
         };
         let warnings = collect_overlap_warnings(&file);
         assert_eq!(warnings.len(), 1);
@@ -473,7 +459,6 @@ mod tests {
         );
         let file = TimesheetFile {
             days,
-            notes: Vec::new(),
         };
         let yaml = serde_saphyr::to_string(&file).unwrap();
         assert!(!yaml.contains("end:"));
@@ -497,7 +482,6 @@ mod tests {
     #[test]
     fn has_time_entries_false_when_days_empty() {
         let file = TimesheetFile {
-            notes: vec![],
             days: BTreeMap::new(),
         };
         assert!(!has_time_entries(&file));
@@ -508,7 +492,6 @@ mod tests {
         let mut days = BTreeMap::new();
         days.insert(NaiveDate::from_ymd_opt(2026, 6, 24).unwrap(), vec![]);
         let file = TimesheetFile {
-            notes: vec![],
             days,
         };
         assert!(!has_time_entries(&file));
@@ -522,7 +505,6 @@ mod tests {
             vec![entry("09:00", "17:00")],
         );
         let file = TimesheetFile {
-            notes: vec![],
             days,
         };
         assert!(has_time_entries(&file));
@@ -582,7 +564,6 @@ mod tests {
         );
         let mut file = TimesheetFile {
             days,
-            notes: Vec::new(),
         };
         let mut path = std::env::temp_dir();
         path.push("rtime_sort_save_test.yaml");

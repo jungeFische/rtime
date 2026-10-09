@@ -22,14 +22,14 @@ src/
 
 ```
 main.rs
-  ├── model.rs    (TimesheetFile, TimeEntry, Note)
+  ├── model.rs    (TimesheetFile, TimeEntry)
   ├── plain.rs    (evaluate)
   ├── watcher.rs  (FileWatch)
   └── tui/mod.rs  (run)
           │
           ├── edit.rs   (EditWidget helpers, last_entry_defaults, collect_entry_metadata)
           ├── editor.rs (spawn_editor, entry_line_in_file)
-          ├── model.rs  (TimesheetFile, TimeEntry, Note, format_hm)
+          ├── model.rs  (TimesheetFile, TimeEntry, format_hm)
           ├── edit/     (EditSession, FieldWidget, form render)
           ├── state.rs  (App, filters, recompute)
           ├── input.rs  (run_loop, handle_edit_key)
@@ -46,11 +46,10 @@ main.rs
 
 ### `TimesheetFile`
 
-Root deserialization target. Uses `#[serde(flatten)]` so that date keys and the `notes` key coexist at the same YAML root level without needing a wrapper object. All types also derive `Serialize` for write-back via `save_timesheet()`.
+Root deserialization target. Uses `#[serde(flatten)]` so that the date keys sit directly at the YAML root without needing a wrapper object. All types also derive `Serialize` for write-back via `save_timesheet()`.
 
 ```rust
 struct TimesheetFile {
-    notes: Vec<Note>,           // #[serde(default)] -- optional
     days: BTreeMap<NaiveDate, Vec<TimeEntry>>,  // #[serde(flatten)]
 }
 ```
@@ -67,14 +66,6 @@ One row of tracked time. Two fields use `#[serde(rename)]` because their natural
 | `break_mins`  | `break`       | `break` is a Rust keyword  |
 
 `billable` defaults to `true` via a custom default function (`default_true`), not `Default::default()` which would give `false`.
-
-### `Note`
-
-An `#[serde(untagged)]` enum that deserializes as either:
-- A bare YAML string -> `Note::Text(String)`
-- A YAML map with `text` + optional `done` -> `Note::Todo { text, done }`
-
-Serde tries variants top-to-bottom, so `Text` is listed first (plain strings are more common).
 
 ### `format_hm(minutes) -> String`
 
@@ -265,7 +256,7 @@ The TUI is composed of four named panels:
 
 - **Filter Sidebar** (left, 22 cols fixed): Date range radios, tag/project/billable checkboxes.
 - **Entries Table** (right top, fills remaining space): Accordion day summaries with inline entry rows.
-- **Notes Panel** (right bottom, variable height): Read-only list of notes/todos. Hidden when no notes exist.
+- **Messages Panel** (right bottom, 5 rows): Session log and overlap details. Hidden when empty.
 - **Summary Bar** (bottom, 1 row): Live totals + context-sensitive key binding hints.
 
 ```
@@ -298,15 +289,7 @@ draw()
   │     │     │           │     │             ├── DisplayRow::Day  (bold, ▶/▼ marker)
   │     │     │           │     │             └── DisplayRow::Entry (indented, if expanded)
   │     │     │           │     │
-  │     │     │           │     └── chunks[1]: Length(N) ── NOTES PANEL
-  │     │     │           │           │                     draw_notes()
-  │     │     │           │           │  (N = min(notes.len + 2, 8), or 0 if no notes)
-  │     │     │           │           │
-  │     │     │           │           └── List widget (Block: "Notes")
-  │     │     │           │                 ├── "• text" for Note::Text
-  │     │     │           │                 └── "☑/☐ text" for Note::Todo
-  │     │     │           │
-  │     │     │           │     └── chunks[2]: Length(5) or 0 ── MESSAGES PANEL
+  │     │     │           │     └── chunks[1]: Length(5) or 0 ── MESSAGES PANEL
   │     │     │           │           │                     draw_messages_panel()
   │     │     │           │           │  (5 = 3 content lines + border/title, or 0 if log empty)
   │     │     │           │           │
@@ -346,8 +329,8 @@ draw()
 |                    | Expanded child rows (accordion):           |
 |                    |   indented start-end, net, $, project, desc|
 |                    +--------------------------------------------+
-| Projects           | NOTES PANEL                                |
-|  ☑ Alpha           | draw_notes()                               |
+| Projects           | MESSAGES PANEL (hidden when empty)         |
+|  ☑ Alpha           | draw_messages_panel()                      |
 |  ☑ Beta            |                                            |
 | Billable           |                                            |
 |  ☑ Yes             |                                            |
@@ -396,7 +379,7 @@ well as hue and call sites never rebuild styles by hand:
 | Role | Used for |
 |------|----------|
 | `text` | Normal body text (entry rows, time widget) |
-| `muted` | Hints, entry count, tag suffixes, done todos, unfocused labels |
+| `muted` | Hints, entry count, tag suffixes, unfocused labels |
 | `heading` | Section and table headers |
 | `emphasis` | Bold at the terminal's own color (day-summary rows, Total) |
 | `accent` | Focus and info (`W●`, info messages) |

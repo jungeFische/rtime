@@ -312,7 +312,6 @@ mod tests {
             }],
         );
         let file = TimesheetFile {
-            notes: vec![],
             days,
         };
         let (tags, projects, accounts, descriptions) = collect_entry_metadata(&file);
@@ -399,7 +398,6 @@ mod tests {
     #[test]
     fn last_entry_defaults_returns_empty_sheet_fallback() {
         let file = TimesheetFile {
-            notes: vec![],
             days: BTreeMap::new(),
         };
         let d = last_entry_defaults(&file);
@@ -443,7 +441,6 @@ mod tests {
             ],
         );
         let file = TimesheetFile {
-            notes: vec![],
             days,
         };
         let d = last_entry_defaults(&file);
@@ -457,7 +454,6 @@ mod tests {
     #[test]
     fn default_new_entry_uses_empty_sheet_fallback() {
         let file = TimesheetFile {
-            notes: vec![],
             days: BTreeMap::new(),
         };
         let now = NaiveTime::from_hms_opt(10, 8, 0).unwrap();
@@ -473,7 +469,6 @@ mod tests {
     #[test]
     fn seed_today_if_empty_inserts_entry_on_today() {
         let mut file = TimesheetFile {
-            notes: vec![],
             days: BTreeMap::new(),
         };
         let today = NaiveDate::from_ymd_opt(2026, 6, 28).unwrap();
@@ -491,7 +486,6 @@ mod tests {
             vec![sample_entry()],
         );
         let mut file = TimesheetFile {
-            notes: vec![],
             days,
         };
         let today = NaiveDate::from_ymd_opt(2026, 6, 28).unwrap();

@@ -41,10 +41,3 @@
     billable: false
     description: "Rust Workshop"
     tags: [lernen]
-
-notes:
-  - "Meeting mit Kunde B auf nächste Woche verschoben"
-  - text: "Rechnung an Kunde A senden"
-    done: false
-  - text: "Deploy am Freitag planen"
-    done: true

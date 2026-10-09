@@ -27,47 +27,6 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                     continue;
                 }
 
-                if app.notes_editing {
-                    handle_notes_edit_key(&mut app, key.code);
-                    continue;
-                }
-
-                if app.focus == Panel::Notes {
-                    match key.code {
-                        KeyCode::Up | KeyCode::Char('k') => {
-                            if app.notes_cursor > 0 {
-                                app.notes_cursor -= 1;
-                            }
-                        }
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            let max = app.file.notes.len().saturating_sub(1);
-                            if app.notes_cursor < max {
-                                app.notes_cursor += 1;
-                            }
-                        }
-                        KeyCode::Char('i') | KeyCode::Enter => {
-                            app.start_notes_edit();
-                        }
-                        KeyCode::Char('a') => {
-                            app.notes_cursor = app.file.notes.len();
-                            app.start_notes_edit();
-                        }
-                        _ => {}
-                    }
-                    if matches!(
-                        key.code,
-                        KeyCode::Up
-                            | KeyCode::Down
-                            | KeyCode::Char('k')
-                            | KeyCode::Char('j')
-                            | KeyCode::Char('i')
-                            | KeyCode::Enter
-                            | KeyCode::Char('a')
-                    ) {
-                        continue;
-                    }
-                }
-
                 if app.focus == Panel::Messages && !app.message_log.is_empty() {
                     match key.code {
                         KeyCode::Char('[') | KeyCode::PageUp | KeyCode::Up | KeyCode::Char('k') => {
@@ -116,7 +75,6 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                     Panel::Messages => {
                         app.scroll_messages_panel(-1);
                     }
-                    Panel::Notes => {}
                 },
 
                 KeyCode::Down | KeyCode::Char('j') => match app.focus {
@@ -135,7 +93,6 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                     Panel::Messages => {
                         app.scroll_messages_panel(1);
                     }
-                    Panel::Notes => {}
                 },
 
                 KeyCode::Enter => match app.focus {
@@ -154,7 +111,7 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                             None => {}
                         }
                     }
-                    Panel::Messages | Panel::Notes => {}
+                    Panel::Messages => {}
                 },
 
                 KeyCode::Char(' ') => match app.focus {
@@ -164,7 +121,7 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                             app.toggle_day_expansion(date);
                         }
                     }
-                    Panel::Messages | Panel::Notes => {}
+                    Panel::Messages => {}
                 },
 
                 KeyCode::Char('a') => {
@@ -400,24 +357,6 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
     }
 }
 
-fn handle_notes_edit_key(app: &mut App, code: KeyCode) {
-    match code {
-        KeyCode::Char(c) => {
-            app.notes_edit_buffer.push(c);
-        }
-        KeyCode::Backspace => {
-            app.notes_edit_buffer.pop();
-        }
-        KeyCode::Enter => {
-            app.commit_notes_edit();
-        }
-        KeyCode::Esc => {
-            app.cancel_notes_edit();
-        }
-        _ => {}
-    }
-}
-
 #[cfg(test)]
 mod edit_navigation_tests {
     use std::collections::{BTreeSet, HashSet};
@@ -454,7 +393,6 @@ mod edit_navigation_tests {
 
     fn app_with_entry() -> App {
         let mut file = TimesheetFile {
-            notes: vec![],
             days: Default::default(),
         };
         file.days.insert(DATE, vec![sample_entry()]);
@@ -495,9 +433,6 @@ mod edit_navigation_tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            notes_cursor: 0,
-            notes_editing: false,
-            notes_edit_buffer: String::new(),
             edit: None,
             undo_slot: None,
             persist_failed: false,

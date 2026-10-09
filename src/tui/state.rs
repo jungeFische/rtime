@@ -34,7 +34,6 @@ pub(crate) enum DateFilter {
 pub(crate) enum Panel {
     Filters,
     Entries,
-    Notes,
     Messages,
 }
 
@@ -223,10 +222,6 @@ pub(crate) struct App {
     pub(crate) all_projects: Vec<String>,
     pub(crate) all_accounts: Vec<String>,
     pub(crate) all_descriptions: Vec<String>,
-    // Notes editing
-    pub(crate) notes_cursor: usize,
-    pub(crate) notes_editing: bool,
-    pub(crate) notes_edit_buffer: String,
     // Editing
     pub(crate) edit: Option<EditSession>,
     pub(crate) undo_slot: Option<(NaiveDate, TimeEntry)>,
@@ -360,91 +355,30 @@ impl App {
         !self.message_log.is_empty()
     }
 
-    /// Notes panel is visible when there are notes, or when the user has
-    /// focused it (so an empty panel can be used to create the first note).
-    pub(crate) fn notes_panel_visible(&self) -> bool {
-        !self.file.notes.is_empty() || self.focus == Panel::Notes
-    }
-
     fn clamp_messages_focus(&mut self) {
         if self.focus == Panel::Messages && !self.messages_panel_visible() {
             self.focus = Panel::Entries;
         }
     }
 
-    /// Enter inline edit mode for the note at `notes_cursor`.  If the notes
-    /// list is empty the cursor is implicitly pointing at a new (empty) note.
-    pub(crate) fn start_notes_edit(&mut self) {
-        use crate::model::Note;
-        let text = self.file.notes.get(self.notes_cursor).map(|n| match n {
-            Note::Text(s) => s.clone(),
-            Note::Todo { text, .. } => text.clone(),
-        }).unwrap_or_default();
-        self.notes_edit_buffer = text;
-        self.notes_editing = true;
-    }
-
-    /// Commit the current `notes_edit_buffer` back into the notes list and persist.
-    pub(crate) fn commit_notes_edit(&mut self) {
-        use crate::model::Note;
-        let buf = self.notes_edit_buffer.clone();
-        if self.notes_cursor < self.file.notes.len() {
-            match &mut self.file.notes[self.notes_cursor] {
-                Note::Text(s) => *s = buf,
-                Note::Todo { text, .. } => *text = buf,
-            }
-        } else {
-            self.file.notes.push(Note::Text(buf));
-            self.notes_cursor = self.file.notes.len().saturating_sub(1);
-        }
-        self.notes_editing = false;
-        self.notes_edit_buffer.clear();
-        self.persist_and_report();
-    }
-
-    /// Discard any in-progress notes edit without mutating the notes list.
-    pub(crate) fn cancel_notes_edit(&mut self) {
-        self.notes_editing = false;
-        self.notes_edit_buffer.clear();
-    }
-
     pub(crate) fn next_focus(&self, reverse: bool) -> Panel {
-        let has_notes = !self.file.notes.is_empty();
         let has_messages = self.messages_panel_visible();
         if reverse {
             match self.focus {
                 Panel::Filters => {
                     if has_messages {
                         Panel::Messages
-                    } else if has_notes {
-                        Panel::Notes
                     } else {
                         Panel::Entries
                     }
                 }
                 Panel::Entries => Panel::Filters,
-                Panel::Notes => Panel::Entries,
-                Panel::Messages => {
-                    if has_notes {
-                        Panel::Notes
-                    } else {
-                        Panel::Entries
-                    }
-                }
+                Panel::Messages => Panel::Entries,
             }
         } else {
             match self.focus {
                 Panel::Filters => Panel::Entries,
                 Panel::Entries => {
-                    if has_notes {
-                        Panel::Notes
-                    } else if has_messages {
-                        Panel::Messages
-                    } else {
-                        Panel::Filters
-                    }
-                }
-                Panel::Notes => {
                     if has_messages {
                         Panel::Messages
                     } else {
@@ -1524,7 +1458,6 @@ mod creation_flow_tests {
     fn test_app() -> App {
         App {
             file: TimesheetFile {
-                notes: vec![],
                 days: Default::default(),
             },
             path: std::env::temp_dir().join("rtime_tui_test.yaml"),
@@ -1548,9 +1481,6 @@ mod creation_flow_tests {
             all_projects: Vec::new(),
             all_accounts: Vec::new(),
             all_descriptions: Vec::new(),
-            notes_cursor: 0,
-            notes_editing: false,
-            notes_edit_buffer: String::new(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -1737,6 +1667,43 @@ mod creation_flow_tests {
         });
         assert!(has_filter_warning, "expected a filter-mismatch warning");
     }
+
+    fn focus_cycle(app: &mut App, reverse: bool) -> Vec<Panel> {
+        app.focus = Panel::Filters;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            app.focus = app.next_focus(reverse);
+            seen.push(app.focus);
+        }
+        seen
+    }
+
+    #[test]
+    fn tab_skips_messages_panel_when_hidden() {
+        let mut app = test_app();
+        assert_eq!(
+            focus_cycle(&mut app, false),
+            vec![Panel::Entries, Panel::Filters, Panel::Entries]
+        );
+        assert_eq!(
+            focus_cycle(&mut app, true),
+            vec![Panel::Entries, Panel::Filters, Panel::Entries]
+        );
+    }
+
+    #[test]
+    fn tab_includes_messages_panel_when_visible() {
+        let mut app = test_app();
+        app.push_app_message(AppMessageKind::Info, "hello");
+        assert_eq!(
+            focus_cycle(&mut app, false),
+            vec![Panel::Entries, Panel::Messages, Panel::Filters]
+        );
+        assert_eq!(
+            focus_cycle(&mut app, true),
+            vec![Panel::Messages, Panel::Entries, Panel::Filters]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1769,7 +1736,6 @@ mod edit_session_tests {
 
     fn app_with_entry() -> App {
         let mut file = TimesheetFile {
-            notes: vec![],
             days: Default::default(),
         };
         file.days.insert(DATE, vec![sample_entry()]);
@@ -1798,9 +1764,6 @@ mod edit_session_tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            notes_cursor: 0,
-            notes_editing: false,
-            notes_edit_buffer: String::new(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -1898,7 +1861,6 @@ mod quick_action_tests {
 
     fn app_with_day(entries: Vec<TimeEntry>) -> App {
         let mut file = TimesheetFile {
-            notes: vec![],
             days: Default::default(),
         };
         file.days.insert(DATE, entries);
@@ -1927,9 +1889,6 @@ mod quick_action_tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            notes_cursor: 0,
-            notes_editing: false,
-            notes_edit_buffer: String::new(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -2127,7 +2086,6 @@ mod sort_index_invariant_tests {
 
     fn app_with_days(days: Vec<(NaiveDate, Vec<TimeEntry>)>) -> App {
         let mut file = TimesheetFile {
-            notes: vec![],
             days: Default::default(),
         };
         for (date, entries) in days {
@@ -2159,9 +2117,6 @@ mod sort_index_invariant_tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            notes_cursor: 0,
-            notes_editing: false,
-            notes_edit_buffer: String::new(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -2418,7 +2373,6 @@ mod accordion_tests {
 
     fn test_app_with_day(date: NaiveDate, entries: Vec<TimeEntry>) -> App {
         let mut file = TimesheetFile {
-            notes: vec![],
             days: Default::default(),
         };
         file.days.insert(date, entries);
@@ -2448,9 +2402,6 @@ mod accordion_tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            notes_cursor: 0,
-            notes_editing: false,
-            notes_edit_buffer: String::new(),
             edit: None,
             undo_slot: None,
             persist_failed: false,

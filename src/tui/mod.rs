@@ -63,9 +63,6 @@ impl App {
             all_projects,
             all_accounts,
             all_descriptions,
-            notes_cursor: 0,
-            notes_editing: false,
-            notes_edit_buffer: String::new(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -128,7 +125,6 @@ mod tests {
     fn app_new_with_seeded_persists_and_shows_today() {
         let today = Local::now().date_naive();
         let mut file = TimesheetFile {
-            notes: vec![],
             days: Default::default(),
         };
         let now = Local::now().time();

@@ -1,12 +1,12 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Modifier, Style},
+    style::Style,
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, Wrap},
+    widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Table},
 };
 
-use crate::model::{format_hm, Note};
+use crate::model::format_hm;
 use crate::tui::edit::{form_hints, render::draw_edit_form, EDIT_FORM_HEIGHT};
 
 use super::{
@@ -89,7 +89,6 @@ fn popup_anchor(table_area: Option<Rect>, form_area: Rect) -> Rect {
 }
 
 fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
-    let has_notes = app.notes_panel_visible();
     let has_messages = app.messages_panel_visible();
     let edit_open = app.edit.is_some();
 
@@ -98,26 +97,8 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         0
     };
-    let mut notes_height = if has_notes {
-        (app.file.notes.len() as u16 + 2).min(8)
-    } else {
-        0
-    };
 
-    let form_reserve = if edit_open { EDIT_FORM_HEIGHT } else { 0 };
-    if notes_height > 0 && messages_height > 0 {
-        notes_height = notes_height.min(
-            area.height
-                .saturating_sub(messages_height + form_reserve + 1),
-        );
-    } else if notes_height > 0 && edit_open {
-        notes_height = notes_height.min(area.height.saturating_sub(form_reserve + 1));
-    }
-
-    let middle_height = area
-        .height
-        .saturating_sub(notes_height)
-        .saturating_sub(messages_height);
+    let middle_height = area.height.saturating_sub(messages_height);
     let form_replaces_table = edit_open && middle_height < EDIT_FORM_HEIGHT + 4;
 
     let mut constraints = Vec::new();
@@ -130,9 +111,6 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
         }
     } else {
         constraints.push(Constraint::Min(1));
-    }
-    if notes_height > 0 {
-        constraints.push(Constraint::Length(notes_height));
     }
     if messages_height > 0 {
         constraints.push(Constraint::Length(messages_height));
@@ -163,10 +141,6 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
         draw_edit_form(f, app, form_area, popup_anchor(table_area, form_area));
     }
 
-    if notes_height > 0 {
-        draw_notes(f, app, chunks[idx]);
-        idx += 1;
-    }
     if messages_height > 0 {
         draw_messages_panel(f, app, chunks[idx]);
     }
@@ -313,106 +287,12 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_stateful_widget(table, area, &mut app.collapsed_table_state);
 }
 
-fn draw_notes(f: &mut Frame, app: &App, area: Rect) {
-    let focused = app.focus == Panel::Notes;
-    let editing = app.notes_editing;
-
-    let border_style = if editing {
-        app.theme.border_edit
-    } else if focused {
-        app.theme.border_focused
-    } else {
-        app.theme.border_idle
-    };
-
-    let title = if editing {
-        " Notes [editing] "
-    } else {
-        " Notes "
-    };
-
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(border_style);
-
-    if app.file.notes.is_empty() {
-        let hint = if focused || editing {
-            "  press i to add a note"
-        } else {
-            "  (no notes)"
-        };
-        let para = Paragraph::new(hint)
-            .style(app.theme.muted)
-            .block(block)
-            .wrap(Wrap { trim: false });
-        f.render_widget(para, area);
-        return;
-    }
-
-    let items: Vec<ListItem> = app
-        .file
-        .notes
-        .iter()
-        .enumerate()
-        .map(|(i, note)| {
-            if editing && i == app.notes_cursor {
-                let buf = format!("  {} █", app.notes_edit_buffer);
-                ListItem::new(buf).style(app.theme.warn)
-            } else {
-                match note {
-                    Note::Text(s) => {
-                        let style = if focused && i == app.notes_cursor {
-                            Style::default().add_modifier(Modifier::REVERSED)
-                        } else {
-                            Style::default()
-                        };
-                        ListItem::new(format!("  • {s}")).style(style)
-                    }
-                    Note::Todo { text, done } => {
-                        let marker = if *done { "☑" } else { "☐" };
-                        let base_style = if *done {
-                            app.theme.muted
-                        } else {
-                            Style::default()
-                        };
-                        let style = if focused && i == app.notes_cursor {
-                            base_style.add_modifier(Modifier::REVERSED)
-                        } else {
-                            base_style
-                        };
-                        ListItem::new(format!("  {marker} {text}")).style(style)
-                    }
-                }
-            }
-        })
-        .collect();
-
-    let mut list_state = ListState::default();
-    if focused || editing {
-        list_state.select(Some(app.notes_cursor));
-    }
-
-    let list = List::new(items).block(block);
-    f.render_stateful_widget(list, area, &mut list_state);
-}
-
 fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
     let (total, billable, non_billable) = app.summary();
 
     let edit_hints = app.edit.as_ref().map(form_hints);
-    let notes_hints;
     let hints = if let Some(h) = &edit_hints {
         h.as_str()
-    } else if app.notes_editing {
-        "Esc/Enter:Done  Backspace:Delete char  (typing appends to note)"
-    } else if app.focus == Panel::Notes {
-        notes_hints = format!(
-            "Tab:Focus  ↑↓:Nav  i/Enter:Edit  a:New Note  s:Save  q:Quit  ({} note{})",
-            app.file.notes.len(),
-            if app.file.notes.len() == 1 { "" } else { "s" }
-        );
-        notes_hints.as_str()
     } else {
         "q:Quit  Tab:Focus  ↑↓:Nav  Enter:Edit  n:New  p:Switch  u:Undo  x:Delete  s:Save  E:ExtEdit  L:Live  W:Watch  o:Sort  a/w/d:Date"
     };
@@ -555,16 +435,9 @@ mod tests {
 
     /// An app exercising as much of the palette as one frame can: a day with a
     /// billable and a non-billable entry, overlapping entries (so the validation
-    /// indicator and an error message render), notes, and the messages panel.
+    /// indicator and an error message render), and the messages panel.
     fn sample_app(mode: ThemeMode) -> App {
         let mut file = TimesheetFile {
-            notes: vec![
-                Note::Text("a plain note".into()),
-                Note::Todo {
-                    text: "a done todo".into(),
-                    done: true,
-                },
-            ],
             days: Default::default(),
         };
         // A valid billable entry, a valid non-billable one, and a third that
@@ -603,9 +476,6 @@ mod tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            notes_cursor: 0,
-            notes_editing: false,
-            notes_edit_buffer: String::new(),
             edit: None,
             undo_slot: None,
             persist_failed: true,
