@@ -1,43 +1,359 @@
----
-2026-06-24:
-  - project: "Projekt Alpha"
-    account: "PRJ-2026-ALPHA"
-    start: "08:00"
-    end: "12:30"
-    break: 30
-    billable: true
-    description: "API Refactoring"
-    tags: [backend]
-  - project: "Intern"
-    account: "INT-ORGA"
-    start: "13:00"
-    end: "14:15"
-    break: 0
-    billable: false
-    description: "Daily Standup"
-  - project: "Projekt Beta"
-    account: "PRJ-2026-BETA"
-    start: "14:30"
-    end: "17:00"
-    break: 0
-    billable: true
-    description: "Frontend Feature implementiert"
-    tags: [frontend, react]
-
-2026-06-23:
-  - project: "Projekt Alpha"
-    account: "PRJ-2026-ALPHA"
-    start: "09:00"
-    end: "12:00"
-    break: 0
-    billable: true
-    description: "Code Review"
-    tags: [backend]
-  - project: "Weiterbildung"
-    account: "INT-HR"
-    start: "13:00"
-    end: "15:30"
-    break: 0
-    billable: false
-    description: "Rust Workshop"
-    tags: [lernen]
+2025-12-31:
+- project: Projekt Alpha
+  account: PRJ-ALPHA
+  start: 09:00
+  end: 12:00
+  break: 0
+  billable: true
+  description: Jahresabschluss Deployment
+  tags:
+  - backend
+2026-01-02:
+- project: Projekt Alpha
+  account: PRJ-ALPHA
+  start: 09:00
+  end: 11:30
+  break: 0
+  billable: true
+  description: Monitoring nach Release
+  tags:
+  - support
+- project: Intern
+  account: INT-ORGA
+  start: 13:00
+  end: 14:00
+  break: 0
+  billable: false
+  description: Jahresplanung
+  tags:
+  - meeting
+2026-08-24:
+- project: Projekt Alpha
+  account: PRJ-ALPHA
+  start: 08:30
+  end: 12:00
+  break: 0
+  billable: true
+  description: Sprint Planning
+  tags:
+  - meeting
+- project: Projekt Alpha
+  account: PRJ-ALPHA
+  start: 13:00
+  end: 17:00
+  break: 15
+  billable: true
+  description: API-Endpunkte
+  tags:
+  - backend
+2026-08-25:
+- project: Projekt Beta
+  account: PRJ-BETA
+  start: 09:00
+  end: 12:30
+  break: 0
+  billable: true
+  description: Komponenten-Bibliothek
+  tags:
+  - frontend
+- project: Weiterbildung
+  account: INT-HR
+  start: 13:30
+  end: 16:00
+  break: 0
+  billable: false
+  description: Rust Workshop
+  tags:
+  - lernen
+2026-08-28:
+- project: ACME Wartung
+  account: ACME-WARTUNGSVERTRAG-2026
+  start: 08:00
+  end: 10:00
+  break: 0
+  billable: true
+  description: Ticket 4711 analysiert
+  tags:
+  - support
+- project: Intern
+  account: INT-ORGA
+  start: 10:00
+  end: 10:30
+  break: 0
+  billable: false
+  description: Weekly
+  tags:
+  - meeting
+2026-09-01:
+- project: Projekt Alpha
+  account: PRJ-ALPHA
+  start: 08:00
+  end: 12:00
+  break: 0
+  billable: true
+  description: Datenmigration
+  tags:
+  - backend
+- project: Projekt Alpha
+  account: PRJ-ALPHA
+  start: 13:00
+  end: 15:00
+  break: 0
+  billable: false
+  description: Angebot Phase 2 (Kulanz)
+  tags: []
+- project: Intern
+  account: INT-ORGA
+  start: 15:00
+  end: 15:30
+  break: 0
+  billable: false
+  description: Daily
+  tags:
+  - meeting
+2026-09-03:
+- project: Projekt Beta
+  account: PRJ-BETA
+  start: 09:00
+  end: 12:00
+  break: 0
+  billable: true
+  description: Login-Seite
+  tags:
+  - frontend
+- project: Projekt Beta
+  account: PRJ-BETA
+  start: 13:00
+  end: 16:30
+  break: 30
+  billable: true
+  description: Code Review
+  tags:
+  - frontend
+  - review
+2026-09-07:
+- project: ACME Wartung
+  account: ACME-WARTUNGSVERTRAG-2026
+  start: 08:00
+  end: 11:00
+  break: 0
+  billable: true
+  description: Wartungsfenster
+  tags:
+  - support
+- project: ""
+  account: ""
+  start: 11:00
+  end: 11:30
+  break: 0
+  billable: true
+  description: Telefonat, noch zuordnen
+  tags: []
+- project: Intern
+  account: INT-ORGA
+  start: 13:00
+  end: 14:00
+  break: 0
+  billable: false
+  description: Retro
+  tags:
+  - meeting
+2026-09-10:
+- project: Projekt Alpha
+  account: PRJ-ALPHA
+  start: 09:00
+  end: 12:30
+  break: 0
+  billable: true
+  description: Performance-Tuning
+  tags:
+  - backend
+- project: Weiterbildung
+  account: INT-HR
+  start: 14:00
+  end: 17:00
+  break: 0
+  billable: false
+  description: Konferenzvortrag vorbereiten
+  tags:
+  - lernen
+2026-09-13:
+- project: ACME Wartung
+  account: ACME-WARTUNGSVERTRAG-2026
+  start: 10:00
+  end: 11:00
+  break: 0
+  billable: true
+  description: Störung am Wochenende
+  tags:
+  - support
+2026-09-14:
+- project: Projekt Alpha
+  account: PRJ-ALPHA
+  start: 08:00
+  end: 12:00
+  break: 0
+  billable: true
+  description: Bugfixing
+  tags:
+  - backend
+- project: Projekt Beta
+  account: PRJ-BETA
+  start: 13:00
+  end: 17:00
+  break: 0
+  billable: true
+  description: Formular-Validierung
+  tags:
+  - frontend
+2026-09-17:
+- project: Projekt Beta
+  account: ""
+  start: 09:00
+  end: 10:00
+  break: 0
+  billable: true
+  description: Abstimmung Design, Account fehlt
+  tags:
+  - meeting
+- project: ""
+  account: PRJ-ALPHA
+  start: 10:00
+  end: 10:30
+  break: 0
+  billable: true
+  description: Support-Call, Projekt fehlt
+  tags:
+  - support
+- project: Intern
+  account: INT-ORGA
+  start: 11:00
+  end: 12:00
+  break: 0
+  billable: false
+  description: All-Hands
+  tags:
+  - meeting
+2026-09-22:
+- project: Projekt Alpha
+  account: PRJ-ALPHA
+  start: 08:30
+  end: 12:00
+  break: 0
+  billable: true
+  description: Datenmigration Teil 2
+  tags:
+  - backend
+- project: ACME Wartung
+  account: ACME-WARTUNGSVERTRAG-2026
+  start: 13:00
+  end: 15:30
+  break: 0
+  billable: true
+  description: Patch eingespielt
+  tags:
+  - support
+2026-09-25:
+- project: Projekt Beta
+  account: PRJ-BETA
+  start: 09:00
+  end: 11:00
+  break: 0
+  billable: true
+  description: Release vorbereitet
+  tags:
+  - frontend
+  - review
+- project: Weiterbildung
+  account: INT-HR
+  start: 13:00
+  end: 15:00
+  break: 0
+  billable: false
+  description: Fachartikel gelesen
+  tags: []
+2026-09-30:
+- project: Projekt Alpha
+  account: PRJ-ALPHA
+  start: 09:00
+  end: 12:00
+  break: 0
+  billable: true
+  description: Monatsabschluss Doku
+  tags: []
+- project: Intern
+  account: INT-ORGA
+  start: 13:00
+  end: 13:30
+  break: 0
+  billable: false
+  description: Zeiterfassung geprüft
+  tags:
+  - meeting
+2026-10-01:
+- project: Projekt Beta
+  account: PRJ-BETA
+  start: 08:00
+  end: 12:00
+  break: 0
+  billable: true
+  description: Release 2.0
+  tags:
+  - frontend
+- project: ACME Wartung
+  account: ACME-WARTUNGSVERTRAG-2026
+  start: 13:00
+  end: 14:00
+  break: 0
+  billable: true
+  description: Monatsreport
+  tags:
+  - support
+2026-10-05:
+- project: Projekt Alpha
+  account: PRJ-ALPHA
+  start: 09:00
+  end: 12:00
+  break: 0
+  billable: true
+  description: Neue Schnittstelle
+  tags:
+  - backend
+- project: Intern
+  account: INT-ORGA
+  start: 13:00
+  end: 14:00
+  break: 0
+  billable: false
+  description: Sprint Review
+  tags:
+  - meeting
+2026-10-08:
+- project: Weiterbildung
+  account: INT-HR
+  start: 09:00
+  end: 12:00
+  break: 0
+  billable: false
+  description: Security-Schulung
+  tags:
+  - lernen
+- project: Projekt Beta
+  account: PRJ-BETA
+  start: 13:00
+  end: 16:00
+  break: 0
+  billable: true
+  description: Bugfixing
+  tags:
+  - frontend
+2026-10-10:
+- project: ACME Wartung
+  account: ACME-WARTUNGSVERTRAG-2026
+  start: 10:00
+  end: 11:30
+  break: 0
+  billable: true
+  description: Rufbereitschaft
+  tags:
+  - support

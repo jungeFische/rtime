@@ -473,9 +473,15 @@ mod tests {
         let mut path = std::env::temp_dir();
         path.push("rtime_roundtrip_test.yaml");
         save_timesheet(&path, &mut file).unwrap();
-        let round: TimesheetFile =
-            serde_saphyr::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let round: TimesheetFile = serde_saphyr::from_str(&saved).unwrap();
         assert_eq!(file.days.len(), round.days.len());
+        // The example is kept in rtime's own save format, so opening it in the
+        // TUI and saving does not leave a formatting diff behind.
+        assert_eq!(
+            saved, contents,
+            "examples/timesheet.yaml is not in rtime's save format; open it in rtime and press s"
+        );
         let _ = std::fs::remove_file(path);
     }
 

@@ -129,29 +129,32 @@ In **plain mode**, overlap warnings are printed to stderr and the process exits 
 rtime --plain examples/timesheet.yaml
 ```
 
-Produces grouped output by date (chronologically sorted), with per-day and grand totals:
+Produces grouped output by date (chronologically sorted), with per-day and grand totals. For the example file it starts like this:
 
 ```
-═══ Tuesday, 23.06.2026 ═══
-  09:00 – 12:00  3h 00min  ✓ Projekt Alpha (PRJ-2026-ALPHA) [backend]
-                             └─ Code Review
+═══ Wednesday, 31.12.2025 ═══
+  09:00 – 12:00  3h 00min  ✓ Projekt Alpha (PRJ-ALPHA) [backend]
+                             └─ Jahresabschluss Deployment
   ─────────────────────────────────────────
   Total: 3h 00min  (billable: 3h 00min | non-billable: 0h 00min)
 
-═══ Wednesday, 24.06.2026 ═══
-  08:00 – 12:30  4h 00min  ✓ Projekt Alpha (PRJ-2026-ALPHA) [backend]
-                             └─ API Refactoring
-  13:00 – 14:15  1h 15min  ✗ Intern (INT-ORGA)
-                             └─ Daily Standup
+═══ Friday, 02.01.2026 ═══
+  09:00 – 11:30  2h 30min  ✓ Projekt Alpha (PRJ-ALPHA) [support]
+                             └─ Monitoring nach Release
+  13:00 – 14:00  1h 00min  ✗ Intern (INT-ORGA) [meeting]
+                             └─ Jahresplanung
   ─────────────────────────────────────────
-  Total: 5h 15min  (billable: 4h 00min | non-billable: 1h 15min)
+  Total: 3h 30min  (billable: 2h 30min | non-billable: 1h 00min)
+
+…
 
 ═══════════════════════════════════════════
-Grand total: 8h 15min  (billable: 7h 00min | non-billable: 1h 15min)
+Grand total: 87h 15min  (billable: 69h 15min | non-billable: 18h 00min)
 ```
 
 - `✓` = billable, `✗` = non-billable
 - Tags shown in brackets after the account
+- A blank project or account prints as `(no project)` / `(no account)`, as in the TUI filters
 - Net time = `end - start - break`
 - Overlapping entries produce warnings on stderr and exit code `1` (see [Validation](#validation))
 
@@ -168,39 +171,38 @@ Launches a full-screen terminal interface built around a single **accordion tabl
 ```
  rtime 0.1.0
 ┌──────────────────┬──────────────────────────────────────────┐
-│ Filters          │ Days ↓ ▐Jun 2026 · billable · 2 hidden▌  │
+│ Filters          │ Days ↓ ▐Sep 2026 · billable · 23 hidden▌ │
 │                  │    Date       Entries  Total  Bill  ...  │
-│ Date Range       │ ▶ Tue 24.06   2       6h30   6h30  ...   │
-│  ○ All           │   Mon 23.06   1       3h00   3h00  ...   │
-│  ◉ Jun 2026      │                                          │
-│  ○ KW 26 (22.06.)│                                          │
-│  ○ Today         │                                          │
-│                  │                                          │
+│ Date Range       │ ▶ Wed 30.09   1       3h00   3h00  ...   │
+│  ○ All           │   Fri 25.09   1       2h00   2h00  ...   │
+│  ◉ Sep 2026      │   Tue 22.09   2       6h00   6h00  ...   │
+│  ○ KW 41 (05.10.)│   Thu 17.09   2       1h30   1h30  ...   │
+│  ○ Today         │   Mon 14.09   2       8h00   8h00  ...   │
+│                  │   ...                                    │
 │ Billable         │                                          │
 │  ○ All           │                                          │
 │  ◉ Billable      │                                          │
 │  ○ Non-billable  │                                          │
 │                  │                                          │
 │ Accounts         │                                          │
-│  ☑ INT-ORGA      │                                          │
-│  ☑ PRJ-2026-ALPHA│                                          │
-│                  │                                          │
-│ Projects  …      │                                          │
+│  ☑ ACME-WARTUNGS…│                                          │
+│  ☑ INT-HR        │                                          │
+│  …               │                                          │
 ├──────────────────┴──────────────────────────────────────────┤
-│ FILTERED (R: reset)  Total: 9h30  │  Billable: 9h30         │
+│ FILTERED (R: reset)  Total: 38h30  │  Billable: 38h30       │
 └─────────────────────────────────────────────────────────────┘
 ```
 
-Here the view is narrowed to June 2026 and billable time only; the magenta badge in the table title and `FILTERED` in the summary bar say so, and `R` clears every filter at once (see [Filters](#filters)).
+Here the view is narrowed to September 2026 and billable time only; the magenta badge in the table title and `FILTERED` in the summary bar say so, and `R` clears every filter at once (see [Filters](#filters)).
 
 All days start **collapsed** (one summary row per day). Press `Enter` or `Space` on a day row to expand or collapse its entries inline:
 
 ```
-│ ▼ Tue 24.06   3       7h45   6h30  ...   │
-│     08:00 – 12:30   4h00  ✓  Alpha  ...  │
-│     13:00 – 14:15   1h15  ✗  Intern ...  │
-│     14:30 – 17:00   2h30  ✓  Beta   ...  │
-│ ▶ Mon 23.06   2       5h30   3h00  ...    │
+│ ▼ Tue 01.09   3       6h30   4h00  ...   │
+│     08:00 – 12:00   4h00  ✓  Alpha  ...  │
+│     13:00 – 15:00   2h00  ✗  Alpha  ...  │
+│     15:00 – 15:30   0h30  ✗  Intern ...  │
+│ ▶ Fri 28.08   2       2h30   2h00  ...   │
 ```
 
 Multiple days can be expanded at once. `▼` marks expanded days, `▶` marks collapsed ones. Use `e` to expand all days and `c` to collapse all.
@@ -307,6 +309,32 @@ Keys that act on a selected day or entry (`x`, `n`, `p`, `L`, `e`, `c`, `Space`)
 2. `b` — billable only.
 3. `g` — the account view lists the billable time of every account for that month.
 4. `Enter` on an account to see its entries; `g` back to the overview.
+
+#### Try it: `examples/timesheet.yaml`
+
+[`examples/timesheet.yaml`](../examples/timesheet.yaml) is built to exercise every filter. It is stored in rtime's own save format, so working in it only changes the file when you actually edit entries — still, copy it first if you want to experiment freely:
+
+```bash
+cp examples/timesheet.yaml /tmp/timesheet.yaml && rtime /tmp/timesheet.yaml
+```
+
+Some entries deliberately lack an account or a project (their descriptions say so), to show how filters treat them. For the YAML format itself, see the [Full Example](#full-example).
+
+| What it contains | What to try |
+|------------------|-------------|
+| Aug, Sep, Oct 2026 plus 31.12.2025 / 02.01.2026 | `m`, then `<` / `>` through the months and across the year boundary |
+| ISO week 1 of 2026 spans 29.12.2025–04.01.2026; KW 40 spans 30.09.–01.10. | `w`, then `<` / `>`: a week can cross a month or a year, a month cannot |
+| Sun 13.09. and Mon 14.09. | the week ends on Sunday: KW 37 shows the 13th, KW 38 starts with the 14th |
+| Entries on 10.10.2026 and in the week of 05.10. | `d` and `w` show something when run on that day |
+| Billable and non-billable time, also within one account (PRJ-ALPHA, 01.09.) | `b` to cycle; compare the summary bar |
+| A billable entry with neither account nor project (07.09.), one with a project but no account, one with an account but no project (17.09.), entries without tags | the `(no account)` / `(no project)` / `(no tags)` checkboxes; `i` on an account drops them from the total |
+| Five accounts, five projects, six tags, one long account name | the sidebar scrolls with the cursor; `Accounts 1/6` style counts |
+
+Expected numbers for **September 2026** (`m`, then `<` until `Sep 2026`):
+
+- All entries: total 48h 30min, billable 38h 30min, non-billable 10h 00min.
+- With `b` (billable only), the account view (`g`) shows ACME-WARTUNGSVERTRAG-2026 6h 30min, PRJ-ALPHA 18h 30min, PRJ-BETA 12h 00min, and 1h 30min under `(no account)`.
+- `i` on PRJ-ALPHA: the summary bar shows 18h 30min billable — the two entries without an account are no longer counted.
 
 ### Editing
 

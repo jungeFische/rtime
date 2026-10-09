@@ -3502,6 +3502,66 @@ mod filter_tests {
         assert_eq!(app.filter_summary(), None);
     }
 
+    const EXAMPLE: &str = include_str!("../../examples/timesheet.yaml");
+
+    fn example_app() -> App {
+        let file: crate::model::TimesheetFile = serde_saphyr::from_str(EXAMPLE).unwrap();
+        app_with_days(file.days.into_iter().collect())
+    }
+
+    /// `examples/timesheet.yaml` is the hands-on demo for the filters (see
+    /// docs/usage.md). Keep it overlap-free and covering every case; that it stays
+    /// in rtime's own save format is checked by `model::tests::round_trip_serialization`.
+    #[test]
+    fn example_stays_a_complete_filter_demo() {
+        let file: crate::model::TimesheetFile = serde_saphyr::from_str(EXAMPLE).unwrap();
+        assert!(crate::model::validate_timesheet(&file).is_empty(), "example has overlaps");
+
+        let mut app = example_app();
+        for facet in Facet::ALL {
+            assert!(
+                app.facet_names(facet).iter().any(|n| n == NO_VALUE),
+                "{facet:?} needs an entry without a value"
+            );
+        }
+        assert!(app.build_filter_items().len() > 30, "sidebar should need scrolling");
+
+        // ISO week 1 of 2026 spans the year boundary, the month does not.
+        app.set_week_filter(date(2026, 1, 2));
+        assert_eq!(visible_dates(&app), vec![date(2025, 12, 31), date(2026, 1, 2)]);
+        app.set_month_filter(date(2026, 1, 2));
+        assert_eq!(visible_dates(&app), vec![date(2026, 1, 2)]);
+        // KW 40 spans September and October.
+        app.set_week_filter(date(2026, 10, 1));
+        assert_eq!(visible_dates(&app), vec![date(2026, 9, 30), date(2026, 10, 1)]);
+        // Sunday 13.09. ends KW 37, Monday 14.09. starts KW 38.
+        app.set_week_filter(date(2026, 9, 13));
+        assert_eq!(visible_dates(&app).last(), Some(&date(2026, 9, 13)));
+    }
+
+    /// The September numbers quoted in docs/usage.md.
+    #[test]
+    fn example_september_numbers() {
+        let mut app = example_app();
+        app.set_month_filter(date(2026, 9, 1));
+        assert_eq!(app.summary(), (48 * 60 + 30, 38 * 60 + 30, 10 * 60));
+
+        app.cycle_billable();
+        assert_eq!(
+            account_rows(&app),
+            vec![
+                ("ACME-WARTUNGSVERTRAG-2026".to_string(), 3, 6 * 60 + 30, 6 * 60 + 30),
+                ("PRJ-ALPHA".to_string(), 6, 18 * 60 + 30, 18 * 60 + 30),
+                ("PRJ-BETA".to_string(), 4, 12 * 60, 12 * 60),
+                (String::new(), 2, 90, 90),
+            ]
+        );
+
+        // Only PRJ-ALPHA: the entry without an account no longer counts.
+        app.isolate_value(Facet::Account, "PRJ-ALPHA".to_string());
+        assert_eq!(app.summary().1, 18 * 60 + 30);
+    }
+
     #[test]
     fn arrow_keys_step_only_on_period_radios() {
         let mut app = billing_app();

@@ -22,6 +22,11 @@ rtime --watch examples/timesheet.yaml
 rtime --theme light examples/timesheet.yaml
 ```
 
+The example spans several months and accounts, so it doubles as a playground for
+the date, billable, and account filters and the account view —
+[docs/usage.md](docs/usage.md#try-it-examplestimesheetyaml) walks through it with
+the expected numbers.
+
 The TUI adapts to light and dark terminals on its own. Override with `--theme
 auto|dark|light` or `RTIME_THEME` — see [docs/usage.md](docs/usage.md#color-theme).
 
