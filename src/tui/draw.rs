@@ -45,6 +45,9 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("Enter / Space", "Expand day, edit entry, toggle filter"),
             ("e / c", "Expand / collapse all days"),
             ("o", "Toggle sort order"),
+            ("g", "Days ↔ accounts view (Enter: drill in)"),
+            ("?", "Show this help"),
+            ("q", "Quit"),
         ],
     ),
     (
@@ -65,21 +68,25 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("a / m / w / d", "Dates: all, this month, this week, today"),
             ("< / >", "Previous / next month or week"),
             ("b", "Billable: all → billable → non-billable"),
-            ("i", "Only this account/project/tag (sidebar)"),
+            ("i", "Only this value, or the entry's account"),
             ("← / →", "Prev / next period (sidebar, month/week)"),
             ("R", "Reset all filters"),
         ],
     ),
-    ("Other", &[("?", "Show this help"), ("q", "Quit")]),
 ];
 
-fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
-    let key_width = HELP
-        .iter()
+const HELP_WIDTH: u16 = 64;
+
+fn help_key_width() -> usize {
+    HELP.iter()
         .flat_map(|(_, keys)| keys.iter())
         .map(|(key, _)| key.chars().count())
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
+    let key_width = help_key_width();
     // Drop the blank lines between sections when the terminal is too short.
     let full_height = HELP.iter().map(|(_, keys)| keys.len() + 2).sum::<usize>() + 1;
     let spaced = full_height <= area.height as usize;
@@ -97,7 +104,7 @@ fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
         }
     }
 
-    let width = area.width.min(64);
+    let width = area.width.min(HELP_WIDTH);
     let height = area.height.min(lines.len() as u16 + 2);
     let popup = Rect {
         x: area.x + (area.width - width) / 2,
@@ -221,7 +228,11 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
     };
 
     if let Some(table_area) = table_area {
-        draw_collapsed_table(f, app, table_area);
+        if app.group_by_account {
+            draw_account_table(f, app, table_area);
+        } else {
+            draw_collapsed_table(f, app, table_area);
+        }
     }
     if let Some(form_area) = form_area {
         draw_edit_form(f, app, form_area, popup_anchor(table_area, form_area));
@@ -253,9 +264,9 @@ fn description_cell(
     Line::from(spans)
 }
 
-fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
-    let sort_hint = if app.newest_first { " ↓" } else { " ↑" };
-    let mut title = vec![Span::raw(format!(" Days{sort_hint} "))];
+/// Bordered block for the right-hand table, titled `name` plus the filter badge.
+fn table_block<'a>(app: &App, name: String) -> Block<'a> {
+    let mut title = vec![Span::raw(name)];
     if let Some(summary) = app.filter_summary() {
         title.push(Span::styled(
             format!(" {summary} · {} hidden ", app.hidden_entry_count()),
@@ -263,38 +274,106 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
         ));
         title.push(Span::raw(" "));
     }
-    let block = Block::default()
+    Block::default()
         .title(Line::from(title))
         .borders(Borders::ALL)
         .border_style(if app.focus == Panel::Entries {
             app.theme.border_focused
         } else {
             app.theme.border_idle
-        });
+        })
+}
 
-    // An empty table says nothing about why it is empty; spell it out.
+/// An empty table says nothing about why it is empty; spell it out.
+fn draw_empty_table(f: &mut Frame, app: &App, block: Block, area: Rect) {
+    let lines = match app.filter_summary() {
+        Some(summary) => vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                format!("  No entries match: {summary}"),
+                app.theme.filtered.add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "  Press R to reset all filters, or a for all dates.",
+                app.theme.muted,
+            )),
+        ],
+        None => vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  No entries yet — press n to add one.",
+                app.theme.muted,
+            )),
+        ],
+    };
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Billing view: one row per account with the totals of its filtered entries.
+fn draw_account_table(f: &mut Frame, app: &mut App, area: Rect) {
+    let block = table_block(app, " Accounts ".to_string());
+    if app.account_summaries.is_empty() {
+        draw_empty_table(f, app, block, area);
+        return;
+    }
+
+    let theme = app.theme;
+    let header = Row::new(vec![
+        Cell::from("Account"),
+        Cell::from("Entries"),
+        Cell::from("Total"),
+        Cell::from("Billable"),
+        Cell::from("Non-bill."),
+        Cell::from("Projects"),
+    ])
+    .style(theme.heading)
+    .bottom_margin(1);
+
+    let selected = app.account_table_state.selected();
+    let rows: Vec<Row> = app
+        .account_summaries
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let base = if selected == Some(i) { theme.selection } else { theme.text };
+            let name = if s.account.is_empty() {
+                Cell::from("(no account)").style(theme.adapt(base, theme.muted))
+            } else {
+                Cell::from(s.account.clone())
+            };
+            Row::new(vec![
+                name,
+                Cell::from(s.entry_count.to_string()),
+                Cell::from(format_hm(s.total_minutes)).style(theme.adapt(base, theme.emphasis)),
+                Cell::from(format_hm(s.billable_minutes)).style(theme.adapt(base, theme.ok)),
+                Cell::from(format_hm(s.total_minutes - s.billable_minutes))
+                    .style(theme.adapt(base, theme.error)),
+                Cell::from(s.projects.clone()),
+            ])
+        })
+        .collect();
+
+    let widths = [
+        Constraint::Length(20),
+        Constraint::Length(8),
+        Constraint::Length(10),
+        Constraint::Length(10),
+        Constraint::Length(10),
+        Constraint::Min(10),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(block)
+        .row_highlight_style(theme.selection)
+        .highlight_symbol("▶ ");
+    f.render_stateful_widget(table, area, &mut app.account_table_state);
+}
+
+fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
+    let sort_hint = if app.newest_first { " ↓" } else { " ↑" };
+    let block = table_block(app, format!(" Days{sort_hint} "));
     if app.display_rows.is_empty() {
-        let lines = match app.filter_summary() {
-            Some(summary) => vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    format!("  No entries match: {summary}"),
-                    app.theme.filtered.add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    "  Press R to reset all filters, or a for all dates.",
-                    app.theme.muted,
-                )),
-            ],
-            None => vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    "  No entries yet — press n to add one.",
-                    app.theme.muted,
-                )),
-            ],
-        };
-        f.render_widget(Paragraph::new(lines).block(block), area);
+        draw_empty_table(f, app, block, area);
         return;
     }
 
@@ -414,9 +493,11 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
     let hints = if let Some(h) = &edit_hints {
         h.as_str()
     } else if app.focus == Panel::Filters {
-        "?:Help  Tab:Focus  ↑↓:Nav  Space:Toggle  i:Only this  ←→:Prev/Next  b:Billable  R:Reset"
+        "?:Help  Tab:Focus  ↑↓:Nav  Space:Toggle  i:Only this  ←→:Period  b:Billable  R:Reset"
+    } else if app.group_by_account {
+        "?:Help  Tab:Focus  ↑↓:Nav  Enter:Show entries  i:Only this  g:Days  a/m/w/d:Date  </>:Period  b:Billable  R:Reset"
     } else {
-        "?:Help  q:Quit  Tab:Focus  Enter:Edit  n:New  x:Delete  a/m/w/d:Date  </>:Prev/Next  b:Billable  R:Reset"
+        "?:Help  q:Quit  Tab:Focus  Enter:Edit  n:New  i:Only acct  g:Accounts  a/m/w/d:Date  </>:Period  b:Billable  R:Reset"
     };
 
     let theme = &app.theme;
@@ -598,9 +679,12 @@ mod tests {
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::from([DATE]),
             newest_first: true,
+            group_by_account: false,
+            account_table_state: TableState::default(),
             filtered_rows: Vec::new(),
             day_summaries: Vec::new(),
             display_rows: Vec::new(),
+            account_summaries: Vec::new(),
             validation_issues: Vec::new(),
             invalid_entries: HashSet::new(),
             all_tags,
@@ -721,6 +805,28 @@ mod tests {
         assert!(text.contains("No entries match: Jan 2020"));
         assert!(text.contains("Press R to reset"));
         assert!(text.contains("FILTERED (R: reset)"));
+    }
+
+    #[test]
+    fn account_view_replaces_the_day_table() {
+        let mut app = sample_app(ThemeMode::Auto);
+        app.toggle_account_view();
+        let text = screen_text(&render(&mut app));
+        assert!(text.contains("Accounts"));
+        assert!(text.contains("Non-bill."));
+        assert!(!text.contains("Duration"), "day table must not be drawn");
+        assert!(text.contains("Enter:Show entries"));
+    }
+
+    /// Every help line must fit the overlay: border, indent, key column, gap, text.
+    #[test]
+    fn help_descriptions_fit_the_overlay() {
+        let room = HELP_WIDTH as usize - 2 - (2 + help_key_width() + 2);
+        for (_, keys) in HELP {
+            for (key, action) in *keys {
+                assert!(action.chars().count() <= room, "help for {key:?} is too long: {action:?}");
+            }
+        }
     }
 
     #[test]

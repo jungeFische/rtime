@@ -211,7 +211,7 @@ Multiple days can be expanded at once. `▼` marks expanded days, `▶` marks co
 |----------------|---------------------------------------------------------------------|
 | **Title**      | Top bar showing app name and version (`rtime 0.1.0`)                |
 | **Filters**    | Left sidebar with date range, billable, account, project, and tag filters; scrolls with the cursor |
-| **Days/Entries** | Accordion table — day summaries with inline expandable entry rows (newest-first by default; press `o` to toggle) |
+| **Days/Entries** | Accordion table — day summaries with inline expandable entry rows (newest-first by default; press `o` to toggle). `g` switches to the **account view** |
 | **Summary**    | Bottom bar with totals, validation indicator, and key binding hints (`?` shows all keys) |
 | **Messages**   | Session log below the days table: overlap details, save/reload/errors; hidden when empty |
 
@@ -226,7 +226,8 @@ Multiple days can be expanded at once. `▼` marks expanded days, `▶` marks co
 | `↑`/`↓` or `k`/`j`   | Navigate day and entry rows   | Navigate filters | Scroll messages |
 | `Enter`               | Toggle expand/collapse on day row; edit on entry row | Toggle filter | — |
 | `Space`               | Toggle expand/collapse on selected day | Toggle filter | — |
-| `i`                   | —                             | Only this account/project/tag (again: all) | — |
+| `i`                   | Only the selected entry's account (again: all) | Only this account/project/tag (again: all) | — |
+| `g`                   | Toggle days ↔ account view    | same           | —              |
 | `←` / `→`             | —                             | Previous/next month or week (on that radio) | — |
 | `e`                   | Expand all days               | —              | —              |
 | `c`                   | Collapse all days             | —              | —              |
@@ -285,13 +286,27 @@ Press `i` on a value to show **only** that value — this also switches off the 
 - If an entry you just saved is hidden by the filters, a warning in the messages panel names them.
 - Sidebar sections that hide entries get a magenta heading with a count, e.g. `Accounts 1/5`.
 
-#### Example: billable hours for one account in a month
+`i` also works in the days table: on an entry row it shows only that entry's account, without a trip to the sidebar.
+
+### Account view
+
+Press `g` to replace the days table with one row per account: number of entries, total, billable, and non-billable time, and the projects booked on it. The view uses the same filters as the days table, so with a month selected it is that month's billing overview. Entries without an account are listed last as `(no account)`.
+
+| Key | Account view |
+|-----|--------------|
+| `↑`/`↓` or `k`/`j` | Select an account |
+| `Enter` | Show that account's entries in the days table (keeps date and billable filters) |
+| `i` | Only this account (again: all) |
+| `g` | Back to the days table |
+
+Keys that act on a selected day or entry (`x`, `n`, `p`, `L`, `e`, `c`, `Space`) do nothing in the account view, because that selection is not on screen.
+
+#### Example: billing a month
 
 1. `m` — current month; `<` to go back to the month you are billing.
 2. `b` — billable only.
-3. `Tab` to the sidebar, move to the account, `i` — only that account.
-
-The summary bar total is now the billable time for that account in that month.
+3. `g` — the account view lists the billable time of every account for that month.
+4. `Enter` on an account to see its entries; `g` back to the overview.
 
 ### Editing
 
