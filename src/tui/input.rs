@@ -28,6 +28,12 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                     continue;
                 }
 
+                // Any key closes the help overlay, without acting on it.
+                if app.show_help {
+                    app.show_help = false;
+                    continue;
+                }
+
                 if app.focus == Panel::Messages && !app.message_log.is_empty() {
                     match key.code {
                         KeyCode::Char('[') | KeyCode::PageUp | KeyCode::Up | KeyCode::Char('k') => {
@@ -140,6 +146,8 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                 KeyCode::Left if app.focus == Panel::Filters => app.step_period_at_cursor(-1),
                 KeyCode::Right if app.focus == Panel::Filters => app.step_period_at_cursor(1),
                 KeyCode::Char('b') => app.cycle_billable(),
+                KeyCode::Char('R') => app.reset_filters(),
+                KeyCode::Char('?') => app.show_help = true,
                 KeyCode::Char('i') if app.focus == Panel::Filters => app.isolate_current_filter(),
 
                 KeyCode::Char('e') => {
@@ -421,14 +429,14 @@ mod edit_navigation_tests {
             date_filter: DateFilter::All,
             filter_month: chrono::NaiveDate::default(),
             filter_week: crate::tui::state::week_start(chrono::NaiveDate::default()),
-            active_tags: all_tags.iter().cloned().collect(),
-            active_projects: all_projects.iter().cloned().collect(),
-            active_accounts: all_accounts.iter().cloned().collect(),
-            show_billable: true,
-            show_non_billable: true,
+            active_tags: crate::tui::state::all_active(&all_tags),
+            active_projects: crate::tui::state::all_active(&all_projects),
+            active_accounts: crate::tui::state::all_active(&all_accounts),
+            billable_filter: crate::tui::state::BillableFilter::All,
             theme: Theme::default(),
             focus: Panel::Entries,
             filter_cursor: 0,
+            show_help: false,
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::new(),
             newest_first: true,

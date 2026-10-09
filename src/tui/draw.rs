@@ -3,7 +3,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table},
+    widgets::{Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table},
 };
 
 use crate::model::format_hm;
@@ -30,6 +30,87 @@ pub(crate) fn draw(f: &mut Frame, app: &mut App) {
     draw_filters(f, app, main[0]);
     draw_right(f, app, main[1]);
     draw_summary(f, app, outer[2]);
+    if app.show_help {
+        draw_help(f, &app.theme, area);
+    }
+}
+
+/// Every key binding outside the entry form, grouped for the `?` overlay.
+const HELP: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Navigation",
+        &[
+            ("Tab / Shift+Tab", "Switch panel: Filters, Days, Messages"),
+            ("↑ ↓ / k j", "Move cursor, scroll messages"),
+            ("Enter / Space", "Expand day, edit entry, toggle filter"),
+            ("e / c", "Expand / collapse all days"),
+            ("o", "Toggle sort order"),
+        ],
+    ),
+    (
+        "Entries",
+        &[
+            ("n", "New entry"),
+            ("x / u", "Delete entry / undo delete"),
+            ("p", "Switch project (starts a new live entry)"),
+            ("L", "Toggle live tracking"),
+            ("s", "Save to disk"),
+            ("E", "Open file in $EDITOR"),
+            ("W", "Toggle file watch"),
+        ],
+    ),
+    (
+        "Filters",
+        &[
+            ("a / m / w / d", "Dates: all, this month, this week, today"),
+            ("< / >", "Previous / next month or week"),
+            ("b", "Billable: all → billable → non-billable"),
+            ("i", "Only this account/project/tag (sidebar)"),
+            ("← / →", "Prev / next period (sidebar, month/week)"),
+            ("R", "Reset all filters"),
+        ],
+    ),
+    ("Other", &[("?", "Show this help"), ("q", "Quit")]),
+];
+
+fn draw_help(f: &mut Frame, theme: &Theme, area: Rect) {
+    let key_width = HELP
+        .iter()
+        .flat_map(|(_, keys)| keys.iter())
+        .map(|(key, _)| key.chars().count())
+        .max()
+        .unwrap_or(0);
+    // Drop the blank lines between sections when the terminal is too short.
+    let full_height = HELP.iter().map(|(_, keys)| keys.len() + 2).sum::<usize>() + 1;
+    let spaced = full_height <= area.height as usize;
+    let mut lines = Vec::new();
+    for (section, keys) in HELP {
+        if spaced && !lines.is_empty() {
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(format!(" {section}"), theme.heading)));
+        for (key, action) in *keys {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {key:<key_width$}  "), theme.accent),
+                Span::raw(*action),
+            ]));
+        }
+    }
+
+    let width = area.width.min(64);
+    let height = area.height.min(lines.len() as u16 + 2);
+    let popup = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    let block = Block::default()
+        .title(" Keys — press any key to close ")
+        .borders(Borders::ALL)
+        .border_style(theme.border_focused);
+    f.render_widget(Clear, popup);
+    f.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
 fn draw_title_bar(f: &mut Frame, theme: &Theme, area: Rect) {
@@ -191,6 +272,32 @@ fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
             app.theme.border_idle
         });
 
+    // An empty table says nothing about why it is empty; spell it out.
+    if app.display_rows.is_empty() {
+        let lines = match app.filter_summary() {
+            Some(summary) => vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("  No entries match: {summary}"),
+                    app.theme.filtered.add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    "  Press R to reset all filters, or a for all dates.",
+                    app.theme.muted,
+                )),
+            ],
+            None => vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  No entries yet — press n to add one.",
+                    app.theme.muted,
+                )),
+            ],
+        };
+        f.render_widget(Paragraph::new(lines).block(block), area);
+        return;
+    }
+
     let header = Row::new(vec![
         Cell::from(""),
         Cell::from("Date"),
@@ -307,9 +414,9 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
     let hints = if let Some(h) = &edit_hints {
         h.as_str()
     } else if app.focus == Panel::Filters {
-        "q:Quit  Tab:Focus  ↑↓:Nav  Space:Toggle  i:Only this  ←→:Prev/Next  b:Billable  a/m/w/d:Date  </>:Prev/Next"
+        "?:Help  Tab:Focus  ↑↓:Nav  Space:Toggle  i:Only this  ←→:Prev/Next  b:Billable  R:Reset"
     } else {
-        "q:Quit  Tab:Focus  ↑↓:Nav  Enter:Edit  n:New  p:Switch  u:Undo  x:Delete  s:Save  E:ExtEdit  L:Live  W:Watch  o:Sort  a/m/w/d:Date  </>:Prev/Next  b:Billable"
+        "?:Help  q:Quit  Tab:Focus  Enter:Edit  n:New  x:Delete  a/m/w/d:Date  </>:Prev/Next  b:Billable  R:Reset"
     };
 
     let theme = &app.theme;
@@ -327,7 +434,7 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
     }
     if app.filter_summary().is_some() {
         status_spans.push(Span::styled(
-            "FILTERED ",
+            "FILTERED (R: reset) ",
             theme.adapt(theme.bar, theme.filtered).add_modifier(Modifier::BOLD),
         ));
     }
@@ -480,14 +587,14 @@ mod tests {
             date_filter: DateFilter::All,
             filter_month: chrono::NaiveDate::default(),
             filter_week: crate::tui::state::week_start(chrono::NaiveDate::default()),
-            active_tags: all_tags.iter().cloned().collect(),
-            active_projects: all_projects.iter().cloned().collect(),
-            active_accounts: all_accounts.iter().cloned().collect(),
-            show_billable: true,
-            show_non_billable: true,
+            active_tags: crate::tui::state::all_active(&all_tags),
+            active_projects: crate::tui::state::all_active(&all_projects),
+            active_accounts: crate::tui::state::all_active(&all_accounts),
+            billable_filter: crate::tui::state::BillableFilter::All,
             theme: Theme::new(mode),
             focus: Panel::Entries,
             filter_cursor: 0,
+            show_help: false,
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::from([DATE]),
             newest_first: true,
@@ -599,6 +706,31 @@ mod tests {
             app.cycle_billable();
             assert_eq!(marked(&render(&mut app)), (true, true), "{mode:?} filtered");
         }
+    }
+
+    fn screen_text(buffer: &ratatui::buffer::Buffer) -> String {
+        buffer.content().iter().map(|c| c.symbol()).collect()
+    }
+
+    /// A filter that matches nothing explains itself instead of leaving an empty table.
+    #[test]
+    fn empty_filter_result_explains_how_to_reset() {
+        let mut app = sample_app(ThemeMode::Auto);
+        app.set_month_filter(chrono::NaiveDate::from_ymd_opt(2020, 1, 1).unwrap());
+        let text = screen_text(&render(&mut app));
+        assert!(text.contains("No entries match: Jan 2020"));
+        assert!(text.contains("Press R to reset"));
+        assert!(text.contains("FILTERED (R: reset)"));
+    }
+
+    #[test]
+    fn help_overlay_lists_filter_keys() {
+        let mut app = sample_app(ThemeMode::Auto);
+        assert!(!screen_text(&render(&mut app)).contains("Reset all filters"));
+        app.show_help = true;
+        let text = screen_text(&render(&mut app));
+        assert!(text.contains("press any key to close"));
+        assert!(text.contains("Reset all filters"));
     }
 
     /// The `dark` preset is the escape hatch that keeps the original look, so it

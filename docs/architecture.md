@@ -147,13 +147,13 @@ struct App {
     active_tags: BTreeSet<String>,
     active_projects: BTreeSet<String>,
     active_accounts: BTreeSet<String>,
-    show_billable: bool,
-    show_non_billable: bool,
+    billable_filter: BillableFilter, // All | Billable | NonBillable
 
     // UI state
     theme: Theme,                   // style roles, built once from ThemeMode
     focus: Panel,                   // which panel has keyboard focus
     filter_cursor: usize,           // cursor position within selectable filter items
+    show_help: bool,                // `?` key binding overlay
     collapsed_table_state: TableState, // scroll/selection for the accordion table
     expanded_days: BTreeSet<NaiveDate>, // accordion-expanded days
     newest_first: bool,             // display order: true = newest day / latest start on top
@@ -207,7 +207,8 @@ User toggles filter / changes date range
         │
         v
 toggle_current_filter(), isolate_current_filter(), set_month_filter() /
-set_week_filter() / step_period(), cycle_billable(), or direct date_filter assignment
+set_week_filter() / step_period(), cycle_billable(), reset_filters(),
+or direct date_filter assignment
         │
         v
 recompute()
@@ -218,9 +219,9 @@ recompute()
    │     For each (date, entries) in file.days:
    │       ├── date_matches_filter() (All / Month / Week / Today)
    │       └── For each entry: matches_entry() checks:
-   │             ├── billable vs show_billable / show_non_billable
-   │             ├── account in active_accounts? (empty account always passes)
-   │             ├── project in active_projects? (empty project always passes)
+   │             ├── billable_filter.matches(entry.billable)
+   │             ├── account in active_accounts? (blank account = NO_VALUE)
+   │             ├── project in active_projects? (blank project = NO_VALUE)
    │             └── any tag in active_tags? (entries with no tags always pass)
    │
    ├── rebuild_day_summaries():
@@ -242,11 +243,11 @@ recompute()
          Ensure collapsed_table_state stays within bounds
 ```
 
-`matches_entry()` tag logic: entries without tags are always shown (they can't be filtered by tag). Entries with tags must have at least one tag in `active_tags`.
+`matches_entry()` facet logic: accounts, projects and tags are **facets** (`Facet::{Account, Project, Tag}`). A blank account or project, or an entry without tags, is matched against `NO_VALUE` (the empty string) in the facet's active set, which the sidebar shows as `(no account)` / `(no project)` / `(no tags)` — only when such entries exist. Entries with tags must have at least one tag in `active_tags`. `NO_VALUE` never enters the `all_*` name lists, because those also feed the editor's pickers; `all_active(names)` builds a fully enabled set including it, and `sync_active()` leaves it as the user set it.
 
 All sections are ANDed; within a checkbox section the active values are ORed. Every derived view (day summaries, summary bar totals, validation "hidden" count) reads `filtered_rows`, so the totals always match what the filters show.
 
-`filter_summary()` describes every restricting filter (`Sep 2026 · billable · ACME`) or returns `None`; `hidden_entry_count()` is all entries minus `filtered_rows`. `draw_collapsed_table()` renders both as a `theme.filtered` badge in the "Days" title, and `draw_summary()` prefixes the totals with `FILTERED`, so a partial view is never mistaken for the whole file.
+`filter_summary()` describes every restricting filter (`Sep 2026 · billable · ACME`) or returns `None`; `hidden_entry_count()` is all entries minus `filtered_rows`. `draw_collapsed_table()` renders both as a `theme.filtered` badge in the "Days" title, and `draw_summary()` prefixes the totals with `FILTERED (R: reset)`, so a partial view is never mistaken for the whole file. When nothing matches, `draw_collapsed_table()` replaces the table with a `No entries match: …` hint, and `EditSession::save()` warns when the saved entry is not `entry_visible()`.
 
 ### Filter Sidebar Rendering
 
@@ -255,7 +256,8 @@ The filter sidebar is a single `List` widget built from `Vec<FilterItem>`. Each 
 - **Section headers** (`FilterKind::Label`, non-empty) -- bold+yellow; magenta (`theme.filtered`) with an `n/m` count when `restricting`; not selectable
 - **Separator lines** (`FilterKind::Label`, empty) -- not selectable
 - **Radio buttons** for date range -- `◉`/`○` markers; the Month and Week labels show `filter_month` / `filter_week`
-- **Checkboxes** for billable, accounts, projects, tags -- `☑`/`☐` markers
+- **Radio buttons** for billable (`FilterKind::BillableRadio`) -- `◉`/`○` markers
+- **Checkboxes** for accounts, projects, tags (`FilterKind::Value(Facet, name)`) -- `☑`/`☐` markers
 
 Everything except `FilterKind::Label` is selectable. `selectable_indices()` maps the logical cursor position to the actual item index in the list. The list is rendered with a throwaway `ListState` selecting the cursor row, so the sidebar scrolls to keep the cursor visible.
 
@@ -333,8 +335,9 @@ draw()
 |  ○ Today           |   Total   9 chars                          |
 |                    |   Billable 9 chars (theme.ok)              |
 | Billable           |   Non-bill 9 chars (theme.error)           |
-|  ☑ Yes             |   Projects remaining (Min 10)              |
-|  ☑ No              |                                            |
+|  ◉ All             |   Projects remaining (Min 10)              |
+|  ○ Billable        |                                            |
+|  ○ Non-billable    |                                            |
 |                    | Expanded child rows (accordion):           |
 | Accounts           |   indented start-end, net, $, project, desc|
 |  ☑ ACME            +--------------------------------------------+
@@ -474,8 +477,10 @@ These work regardless of focus (outside the edit form) and call `recompute()` im
 - `d` = Today only
 - `<` / `>` = previous / next week or month (`step_period`); from All or Today it switches to the remembered month and steps from there
 - `b` = cycle billable: all → billable only → non-billable only → all (`cycle_billable`)
+- `R` = reset every filter (`reset_filters`)
+- `?` = key binding overlay (`show_help`, drawn by `draw_help()` from the `HELP` table); the next key only closes it
 
-With the sidebar focused, `←` / `→` step the period when the cursor is on the Month or Week radio (`step_period_at_cursor`), and `i` shows only the account/project/tag under the cursor, or re-enables the whole section if it already is the only one (`isolate_current_filter`).
+With the sidebar focused, `←` / `→` step the period when the cursor is on the Month or Week radio (`step_period_at_cursor`), and `i` shows only the account/project/tag under the cursor — switching off its `NO_VALUE` entry too — or re-enables the whole section if it already is the only one (`isolate_current_filter` → `isolate_value`).
 
 ### Editor Integration
 
@@ -525,7 +530,7 @@ See [usage.md](usage.md) for keybindings.
 1. Add a variant to `FilterKind` enum in `state.rs`
 2. Add state fields to `App` struct (and to every `App { … }` test fixture)
 3. Add items in `build_filter_items()`, with a `restricting` heading when the section narrows the view
-4. Handle the new kind in `toggle_current_filter()` (and `isolate_current_filter()` for checkbox sections)
+4. Handle the new kind in `toggle_current_filter()`; a new per-entry value filter is best added as a `Facet` variant, which gets the sidebar section, `i`, `R` and the badge for free
 5. Add the filter check in `matches_entry()` (or `date_matches_filter()` for date ranges)
 6. Describe it in `filter_summary()` so the filtered badge and `FILTERED` marker pick it up
 7. Carry it through `ReloadContext` and, for name lists, `refresh_metadata()`
