@@ -1,6 +1,7 @@
 use std::io;
 use std::time::Duration;
 
+use chrono::Local;
 use ratatui::{
     DefaultTerminal,
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -128,14 +129,18 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                     app.date_filter = DateFilter::All;
                     app.recompute();
                 }
-                KeyCode::Char('w') => {
-                    app.date_filter = DateFilter::ThisWeek;
-                    app.recompute();
-                }
+                KeyCode::Char('m') => app.set_month_filter(Local::now().date_naive()),
+                KeyCode::Char('w') => app.set_week_filter(Local::now().date_naive()),
                 KeyCode::Char('d') => {
                     app.date_filter = DateFilter::Today;
                     app.recompute();
                 }
+                KeyCode::Char('<') => app.step_period(-1),
+                KeyCode::Char('>') => app.step_period(1),
+                KeyCode::Left if app.focus == Panel::Filters => app.step_period_at_cursor(-1),
+                KeyCode::Right if app.focus == Panel::Filters => app.step_period_at_cursor(1),
+                KeyCode::Char('b') => app.cycle_billable(),
+                KeyCode::Char('i') if app.focus == Panel::Filters => app.isolate_current_filter(),
 
                 KeyCode::Char('e') => {
                     if app.focus == Panel::Entries {
@@ -414,8 +419,11 @@ mod edit_navigation_tests {
             file,
             path: temp_path.clone(),
             date_filter: DateFilter::All,
+            filter_month: chrono::NaiveDate::default(),
+            filter_week: crate::tui::state::week_start(chrono::NaiveDate::default()),
             active_tags: all_tags.iter().cloned().collect(),
             active_projects: all_projects.iter().cloned().collect(),
+            active_accounts: all_accounts.iter().cloned().collect(),
             show_billable: true,
             show_non_billable: true,
             theme: Theme::default(),

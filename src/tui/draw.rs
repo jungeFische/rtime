@@ -1,12 +1,13 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::Style,
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Table},
+    widgets::{Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table},
 };
 
 use crate::model::format_hm;
+use crate::tui::state::FilterKind;
 use crate::tui::edit::{form_hints, render::draw_edit_form, EDIT_FORM_HEIGHT};
 
 use super::{
@@ -50,20 +51,21 @@ fn draw_filters(f: &mut Frame, app: &App, area: Rect) {
         });
 
     let items = app.build_filter_items();
-    let selectable = app.selectable_indices();
+    let cursor = if app.focus == Panel::Filters {
+        app.selectable_indices().get(app.filter_cursor).copied()
+    } else {
+        None
+    };
 
     let list_items: Vec<ListItem> = items
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            let is_cursor = app.focus == Panel::Filters
-                && selectable.get(app.filter_cursor).copied() == Some(i);
-            let style = if is_cursor {
+            let style = if cursor == Some(i) {
                 app.theme.selection
-            } else if item.label.starts_with(' ')
-                && !item.label.starts_with("  ")
-                && !item.label.is_empty()
-            {
+            } else if item.restricting {
+                app.theme.filtered.add_modifier(Modifier::BOLD)
+            } else if matches!(item.kind, FilterKind::Label) {
                 app.theme.heading
             } else {
                 Style::default()
@@ -72,8 +74,11 @@ fn draw_filters(f: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
+    // Selecting the cursor row lets the list scroll it into view; the row
+    // highlight itself comes from the item styles above.
+    let mut state = ListState::default().with_selected(cursor);
     let list = List::new(list_items).block(block);
-    f.render_widget(list, area);
+    f.render_stateful_widget(list, area, &mut state);
 }
 
 fn popup_anchor(table_area: Option<Rect>, form_area: Rect) -> Rect {
@@ -169,8 +174,16 @@ fn description_cell(
 
 fn draw_collapsed_table(f: &mut Frame, app: &mut App, area: Rect) {
     let sort_hint = if app.newest_first { " ↓" } else { " ↑" };
+    let mut title = vec![Span::raw(format!(" Days{sort_hint} "))];
+    if let Some(summary) = app.filter_summary() {
+        title.push(Span::styled(
+            format!(" {summary} · {} hidden ", app.hidden_entry_count()),
+            app.theme.filtered.add_modifier(Modifier::REVERSED | Modifier::BOLD),
+        ));
+        title.push(Span::raw(" "));
+    }
     let block = Block::default()
-        .title(format!(" Days{sort_hint} "))
+        .title(Line::from(title))
         .borders(Borders::ALL)
         .border_style(if app.focus == Panel::Entries {
             app.theme.border_focused
@@ -293,8 +306,10 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
     let edit_hints = app.edit.as_ref().map(form_hints);
     let hints = if let Some(h) = &edit_hints {
         h.as_str()
+    } else if app.focus == Panel::Filters {
+        "q:Quit  Tab:Focus  ↑↓:Nav  Space:Toggle  i:Only this  ←→:Prev/Next  b:Billable  a/m/w/d:Date  </>:Prev/Next"
     } else {
-        "q:Quit  Tab:Focus  ↑↓:Nav  Enter:Edit  n:New  p:Switch  u:Undo  x:Delete  s:Save  E:ExtEdit  L:Live  W:Watch  o:Sort  a/w/d:Date"
+        "q:Quit  Tab:Focus  ↑↓:Nav  Enter:Edit  n:New  p:Switch  u:Undo  x:Delete  s:Save  E:ExtEdit  L:Live  W:Watch  o:Sort  a/m/w/d:Date  </>:Prev/Next  b:Billable"
     };
 
     let theme = &app.theme;
@@ -309,6 +324,12 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
     }
     if app.live_entry.is_some() {
         status_spans.push(Span::styled("L● ", theme.adapt(theme.bar, theme.warn)));
+    }
+    if app.filter_summary().is_some() {
+        status_spans.push(Span::styled(
+            "FILTERED ",
+            theme.adapt(theme.bar, theme.filtered).add_modifier(Modifier::BOLD),
+        ));
     }
     status_spans.extend([
         Span::raw(" Total: "),
@@ -457,8 +478,11 @@ mod tests {
             file,
             path: std::env::temp_dir().join("rtime_draw_test.yaml"),
             date_filter: DateFilter::All,
+            filter_month: chrono::NaiveDate::default(),
+            filter_week: crate::tui::state::week_start(chrono::NaiveDate::default()),
             active_tags: all_tags.iter().cloned().collect(),
             active_projects: all_projects.iter().cloned().collect(),
+            active_accounts: all_accounts.iter().cloned().collect(),
             show_billable: true,
             show_non_billable: true,
             theme: Theme::new(mode),
@@ -553,6 +577,29 @@ mod tests {
         }
     }
 
+
+    /// A filtered view must be recognisable at a glance: the `FILTERED` marker and
+    /// the `filtered` color appear as soon as any filter hides entries, and never
+    /// without one.
+    #[test]
+    fn active_filter_is_marked_in_filtered_color() {
+        fn marked(buffer: &ratatui::buffer::Buffer) -> (bool, bool) {
+            let text: String = buffer.content().iter().map(|c| c.symbol()).collect();
+            let colored = buffer
+                .content()
+                .iter()
+                .any(|c| c.fg == Color::Magenta || c.bg == Color::Magenta);
+            (text.contains("FILTERED"), colored)
+        }
+
+        for mode in [ThemeMode::Auto, ThemeMode::Light, ThemeMode::Dark] {
+            let mut app = sample_app(mode);
+            assert_eq!(marked(&render(&mut app)), (false, false), "{mode:?} unfiltered");
+
+            app.cycle_billable();
+            assert_eq!(marked(&render(&mut app)), (true, true), "{mode:?} filtered");
+        }
+    }
 
     /// The `dark` preset is the escape hatch that keeps the original look, so it
     /// still paints the bars black and the entry rows white. This doubles as proof

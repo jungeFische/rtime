@@ -168,21 +168,29 @@ Launches a full-screen terminal interface built around a single **accordion tabl
 ```
  rtime 0.1.0
 ┌──────────────────┬──────────────────────────────────────────┐
-│ Filters          │ Days                                     │
+│ Filters          │ Days ↓ ▐Jun 2026 · billable · 2 hidden▌  │
 │                  │    Date       Entries  Total  Bill  ...  │
-│ Date Range       │ ▶ Tue 24.06   3       7h45   6h30  ...  │
-│  ◉ All           │   Mon 23.06   2       5h30   3h00  ...  │
-│  ○ This week     │                                          │
+│ Date Range       │ ▶ Tue 24.06   2       6h30   6h30  ...   │
+│  ○ All           │   Mon 23.06   1       3h00   3h00  ...   │
+│  ◉ Jun 2026      │                                          │
+│  ○ KW 26 (22.06.)│                                          │
 │  ○ Today         │                                          │
 │                  │                                          │
-│ Tags             │                                          │
-│  ☑ backend       │                                          │
-│  ☑ frontend      │                                          │
+│ Billable         │                                          │
+│  ☑ Yes           │                                          │
+│  ☐ No            │                                          │
 │                  │                                          │
+│ Accounts         │                                          │
+│  ☑ INT-ORGA      │                                          │
+│  ☑ PRJ-2026-ALPHA│                                          │
+│                  │                                          │
+│ Projects  …      │                                          │
 ├──────────────────┴──────────────────────────────────────────┤
-│ Total: 13h15  │  Billable: 9h30  │  Non-billable: 3h45     │
+│ FILTERED  Total: 9h30  │  Billable: 9h30  │  Non-bill: 0h00 │
 └─────────────────────────────────────────────────────────────┘
 ```
+
+Here the view is narrowed to June 2026 and billable time only; the magenta badge in the table title and `FILTERED` in the summary bar say so (see [Filters](#filters)).
 
 All days start **collapsed** (one summary row per day). Press `Enter` or `Space` on a day row to expand or collapse its entries inline:
 
@@ -201,7 +209,7 @@ Multiple days can be expanded at once. `▼` marks expanded days, `▶` marks co
 | Panel          | Description                                                         |
 |----------------|---------------------------------------------------------------------|
 | **Title**      | Top bar showing app name and version (`rtime 0.1.0`)                |
-| **Filters**    | Left sidebar with date range, tags, projects, and billable filters  |
+| **Filters**    | Left sidebar with date range, billable, account, project, and tag filters; scrolls with the cursor |
 | **Days/Entries** | Accordion table — day summaries with inline expandable entry rows (newest-first by default; press `o` to toggle) |
 | **Summary**    | Bottom bar with totals, validation indicator, and key binding hints |
 | **Messages**   | Session log below the days table: overlap details, save/reload/errors; hidden when empty |
@@ -217,6 +225,8 @@ Multiple days can be expanded at once. `▼` marks expanded days, `▶` marks co
 | `↑`/`↓` or `k`/`j`   | Navigate day and entry rows   | Navigate filters | Scroll messages |
 | `Enter`               | Toggle expand/collapse on day row; edit on entry row | Toggle filter | — |
 | `Space`               | Toggle expand/collapse on selected day | Toggle filter | — |
+| `i`                   | —                             | Only this account/project/tag (again: all) | — |
+| `←` / `→`             | —                             | Previous/next month or week (on that radio) | — |
 | `e`                   | Expand all days               | —              | —              |
 | `c`                   | Collapse all days             | —              | —              |
 | `E`                   | Open file in `$EDITOR`        | —              | —              |
@@ -224,8 +234,11 @@ Multiple days can be expanded at once. `▼` marks expanded days, `▶` marks co
 | `x`                   | Delete selected entry         | —              | —              |
 | `s`                   | Save to disk                  | —              | —              |
 | `a`                   | Date filter: All              | same           | —              |
-| `w`                   | Date filter: This week        | same           | —              |
+| `m`                   | Date filter: current month    | same           | —              |
+| `w`                   | Date filter: current week     | same           | —              |
 | `d`                   | Date filter: Today            | same           | —              |
+| `<` / `>`             | Previous/next month or week (from All/Today: month) | same | — |
+| `b`                   | Billable filter: all → billable → non-billable | same | — |
 | `W`                   | Toggle file watch on/off      | same           | —              |
 | `o`                   | Toggle sort order (newest/oldest first) | same | —              |
 | `[` / `]` or `PgUp`/`PgDn` | —                        | —              | Scroll messages |
@@ -236,6 +249,7 @@ The summary bar (always one row) shows:
 
 - `*` when there are unsaved in-memory edits
 - `W●` when file watch mode is active
+- `FILTERED` (magenta) when any filter hides entries — the totals then cover only the visible entries
 - Filtered totals (total, billable, non-billable) and entry count
 - **Validation indicator** when overlapping entries exist — persistent while overlaps remain, independent of other messages
 - Context-specific key binding hints
@@ -246,13 +260,31 @@ The messages panel appears below the days table when there are overlap validatio
 
 ### Filters
 
-All filters are **live** — the entries table and summary bar update immediately when any filter changes.
+All filters are **live** and **combine** — an entry is shown only if it passes every section. The entries table and summary bar update immediately when any filter changes.
 
+The sidebar sections, top to bottom:
+
+- **Date Range** (radios): All, a **month**, a **week** (ISO calendar week, Monday–Sunday, labelled `KW 37 (07.09.)`), or Today. `m` / `w` jump to the current month / week; `<` / `>` (or `←` / `→` on the radio) step to the previous / next one.
+- **Billable** (checkboxes): Toggle visibility of billable / non-billable entries independently, or cycle with `b`.
+- **Accounts** (checkboxes): Toggle individual accounts. Entries without an account are always shown.
+- **Projects** (checkboxes): Toggle individual projects. Entries without a project are always shown.
 - **Tags** (checkboxes): Toggle individual tags. Only entries with at least one active tag are shown. Entries without tags are always shown.
-- **Projects** (checkboxes): Toggle individual projects.
-- **Billable** (checkboxes): Toggle visibility of billable / non-billable entries independently.
 
-Filters are auto-populated from the data — every unique tag and project found in the YAML file gets its own checkbox, enabled by default.
+Account, project, and tag sections are auto-populated from the data — every unique value found in the YAML file gets its own checkbox, enabled by default. Press `i` on one of them to show **only** that value; press `i` again to re-enable the whole section.
+
+**Filtered views are marked in magenta** so you never mistake a partial view for the whole file:
+
+- The table title shows a badge listing every active restriction and how many entries are hidden, e.g. `Sep 2026 · billable · ACME · 12 hidden`.
+- The summary bar shows `FILTERED` before the totals.
+- Sidebar sections that hide entries get a magenta heading with a count, e.g. `Accounts 1/5`.
+
+#### Example: billable hours for one account in a month
+
+1. `m` — current month; `<` to go back to the month you are billing.
+2. `b` — billable only.
+3. `Tab` to the sidebar, move to the account, `i` — only that account.
+
+The summary bar total is now the billable time for that account in that month.
 
 ### Editing
 
