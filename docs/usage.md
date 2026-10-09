@@ -39,7 +39,7 @@ rtime --help
 
 ### Empty timesheets
 
-If the file has **no time entries** — an empty `{}`, notes only, or day keys with empty lists — rtime automatically seeds **today** with one default entry when it starts. The defaults match the `n` creation flow:
+If the file has **no time entries** — an empty `{}` or day keys with empty lists — rtime automatically seeds **today** with one default entry when it starts. The defaults match the `n` creation flow:
 
 - Project and account blank on a fresh sheet; `billable: true`
 - Start/end from the current time rounded to the nearest 15 minutes, plus 15 minutes
@@ -50,7 +50,7 @@ The seed is written to disk automatically when the TUI starts (write-through sav
 
 ## YAML File Format
 
-The timesheet file uses dates as top-level keys, each mapping to a list of time entries. An optional `notes` section can be added alongside the date keys.
+The timesheet file uses dates as top-level keys, each mapping to a list of time entries.
 
 Entries within a day are stored in ascending start-time order (`HH:MM`). rtime normalizes order on load and save.
 
@@ -66,13 +66,6 @@ Entries within a day are stored in ascending start-time order (`HH:MM`). rtime n
 | `billable`    | boolean    | no       | `true`  | Whether the entry is billable        |
 | `description` | string     | no       | `""`    | Free-text description of the work    |
 | `tags`        | list       | no       | `[]`    | Tags for categorization              |
-
-### Notes Section
-
-The `notes` key at the root level accepts a list of items. Each item can be either:
-
-- A **plain string** for free-form notes
-- A **todo object** with `text` and an optional `done` flag (defaults to `false`)
 
 ### Full Example
 
@@ -104,13 +97,6 @@ The `notes` key at the root level accepts a list of items. Each item can be eith
     billable: true
     description: "Code Review"
     tags: [backend]
-
-notes:
-  - "Meeting rescheduled to next week"
-  - text: "Send invoice to client A"
-    done: false
-  - text: "Plan Friday deployment"
-    done: true
 ```
 
 ### Minimal Entry
@@ -162,11 +148,6 @@ Produces grouped output by date (chronologically sorted), with per-day and grand
 
 ═══════════════════════════════════════════
 Grand total: 8h 15min  (billable: 7h 00min | non-billable: 1h 15min)
-
-📋 Notes
-  • Meeting rescheduled to next week
-  ☐ Send invoice to client A
-  ☑ Plan Friday deployment
 ```
 
 - `✓` = billable, `✗` = non-billable
@@ -193,11 +174,11 @@ Launches a full-screen terminal interface built around a single **accordion tabl
 │  ◉ All           │   Mon 23.06   2       5h30   3h00  ...  │
 │  ○ This week     │                                          │
 │  ○ Today         │                                          │
-│                  ├──────────────────────────────────────────┤
-│ Tags             │ Notes                                    │
-│  ☑ backend       │  • Meeting rescheduled                   │
-│  ☑ frontend      │  ☐ Send invoice                          │
-│                  │  ☑ Plan deployment                       │
+│                  │                                          │
+│ Tags             │                                          │
+│  ☑ backend       │                                          │
+│  ☑ frontend      │                                          │
+│                  │                                          │
 ├──────────────────┴──────────────────────────────────────────┤
 │ Total: 13h15  │  Billable: 9h30  │  Non-billable: 3h45     │
 └─────────────────────────────────────────────────────────────┘
@@ -222,9 +203,8 @@ Multiple days can be expanded at once. `▼` marks expanded days, `▶` marks co
 | **Title**      | Top bar showing app name and version (`rtime 0.1.0`)                |
 | **Filters**    | Left sidebar with date range, tags, projects, and billable filters  |
 | **Days/Entries** | Accordion table — day summaries with inline expandable entry rows (newest-first by default; press `o` to toggle) |
-| **Notes**      | Read-only list of notes/todos (shown below entries if present)      |
 | **Summary**    | Bottom bar with totals, validation indicator, and key binding hints |
-| **Messages**   | Session log under Notes: overlap details, save/reload/errors; hidden when empty |
+| **Messages**   | Session log below the days table: overlap details, save/reload/errors; hidden when empty |
 
 ### Key Bindings
 
@@ -262,7 +242,7 @@ The summary bar (always one row) shows:
 
 ### Messages panel
 
-The messages panel appears below Notes when there are overlap validation details or session messages. **Session messages** (cyan/yellow/red) log save/reload confirmations, edit errors, and similar events — newest at the top. **Overlap details** (yellow) are listed below; scroll down to see them. Each message is numbered (`1 │ …`); wrapped continuation lines use `│` without a number. The panel title shows the visible line range when scrolling (e.g. `4-6/12`). Three lines are visible at a time. Press `Tab` until the panel border turns cyan, then scroll with `↑`/`↓` or `[`/`]`. New session messages reset the view to the top.
+The messages panel appears below the days table when there are overlap validation details or session messages. **Session messages** (cyan/yellow/red) log save/reload confirmations, edit errors, and similar events — newest at the top. **Overlap details** (yellow) are listed below; scroll down to see them. Each message is numbered (`1 │ …`); wrapped continuation lines use `│` without a number. The panel title shows the visible line range when scrolling (e.g. `4-6/12`). Three lines are visible at a time. Press `Tab` until the panel border turns cyan, then scroll with `↑`/`↓` or `[`/`]`. New session messages reset the view to the top.
 
 ### Filters
 
@@ -276,7 +256,7 @@ Filters are auto-populated from the data — every unique tag and project found 
 
 ### Editing
 
-Changes are saved to disk automatically when you save an entry, delete, toggle live tracking, or edit notes. The `s` key still flushes manually; `!` in the summary bar means the last save failed.
+Changes are saved to disk automatically when you save an entry, delete, or toggle live tracking. The `s` key still flushes manually; `!` in the summary bar means the last save failed.
 
 #### Entry form (create and edit)
 
@@ -425,8 +405,8 @@ src/
 ├── main.rs       # CLI argument parsing (clap), dispatches to plain or TUI
 ├── edit.rs       # Edit widgets, metadata helpers, last-entry defaults
 ├── editor.rs     # External editor resolution, launch, and goto-line helpers
-├── model.rs      # Data types: TimeEntry, Note, TimesheetFile, format_hm()
-├── plain.rs      # Plain text rendering (evaluate + print_notes)
+├── model.rs      # Data types: TimeEntry, TimesheetFile, format_hm()
+├── plain.rs      # Plain text rendering (evaluate)
 ├── tui/
 │   ├── mod.rs    # Entry point, App::new
 │   ├── state.rs  # App state, filters, editing, persistence

@@ -44,7 +44,7 @@ impl ThemeMode {
 pub(crate) struct Theme {
     /// Normal body text.
     pub(crate) text: Style,
-    /// Hints, secondary info, tag suffixes, completed todos.
+    /// Hints, secondary info, tag suffixes.
     pub(crate) muted: Style,
     /// Section and table headers.
     pub(crate) heading: Style,

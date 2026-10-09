@@ -324,7 +324,6 @@ impl EditSession {
             }
         };
         let issues = crate::model::validate_timesheet(&crate::model::TimesheetFile {
-            notes: vec![],
             days: std::collections::BTreeMap::from([(self.date, entries)]),
         });
         issues

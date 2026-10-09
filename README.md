@@ -8,14 +8,11 @@ A command-line tool for evaluating YAML-based time tracking files. rtime provide
 
 ✨ **Interactive Terminal Dashboard**: Browse days, drill into entries, and see billable vs. non-billable totals in a full-screen TUI with expandable day rows and live filters — understand where your time went at a glance, without opening a spreadsheet.
 
-✨ **Automation-Ready Reports**: Export polished plain-text summaries with per-day totals, grand totals, and notes using `--plain` — ideal for piping into scripts, invoices, or CI pipelines when you need numbers, not a UI.
+✨ **Automation-Ready Reports**: Export polished plain-text summaries with per-day and grand totals using `--plain` — ideal for piping into scripts, invoices, or CI pipelines when you need numbers, not a UI.
 
 ✨ **Smart Overlap Detection**: Catch conflicting time entries before they turn into billing errors — overlaps are highlighted in the TUI with clear details, or flagged in plain mode so automated checks can fail fast.
 
 ✨ **Edit Your Way**: Add entries through a guided in-terminal flow, tweak fields inline, or jump straight to your editor at the right line in VS Code or Cursor — with optional file watch to stay in sync when you edit the YAML externally.
-
-✨ **Notes & Todos in One Place**: Attach free-form notes and checkable todos alongside your time entries in the same file — one source of truth for what you worked on and what still needs doing.
-
 ## Quick start
 
 ```bash
