@@ -1,6 +1,6 @@
 use std::process;
 
-use crate::model::{collect_overlap_warnings, format_hm, TimesheetFile};
+use crate::model::{collect_overlap_warnings, format_hm, TimeEntry, TimesheetFile};
 
 fn print_overlap_warnings(file: &TimesheetFile) -> bool {
     let warnings = collect_overlap_warnings(file);
@@ -8,6 +8,23 @@ fn print_overlap_warnings(file: &TimesheetFile) -> bool {
         eprintln!("warning: {warning}");
     }
     !warnings.is_empty()
+}
+
+/// `Project (ACCOUNT) [tags]`, with the same `(no project)` / `(no account)`
+/// placeholders as the TUI, so blank values never print as `()`.
+fn describe(entry: &TimeEntry) -> String {
+    let project = if entry.project.is_empty() { "(no project)" } else { &entry.project };
+    let account = if entry.account.is_empty() {
+        "(no account)".to_string()
+    } else {
+        format!("({})", entry.account)
+    };
+    let tags = if entry.tags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", entry.tags.join(", "))
+    };
+    format!("{project} {account}{tags}")
 }
 
 pub fn evaluate(file: &TimesheetFile) {
@@ -31,14 +48,9 @@ pub fn evaluate(file: &TimesheetFile) {
             }
 
             let billable_marker = if entry.billable { "✓" } else { "✗" };
-            let tags_str = if entry.tags.is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", entry.tags.join(", "))
-            };
 
             println!(
-                "  {start} – {end}  {net:>8}  {bill} {project} ({account}){tags}",
+                "  {start} – {end}  {net:>8}  {bill} {what}",
                 start = entry.start,
                 end = entry
                     .end_time
@@ -46,9 +58,7 @@ pub fn evaluate(file: &TimesheetFile) {
                     .unwrap_or("live"),
                 net = format_hm(mins),
                 bill = billable_marker,
-                project = entry.project,
-                account = entry.account,
-                tags = tags_str,
+                what = describe(entry),
             );
             if !entry.description.is_empty() {
                 println!("                             └─ {}", entry.description);
@@ -82,5 +92,40 @@ pub fn evaluate(file: &TimesheetFile) {
 
     if has_overlaps {
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::EntryId;
+
+    fn entry(project: &str, account: &str, tags: &[&str]) -> TimeEntry {
+        TimeEntry {
+            id: EntryId::fresh(),
+            project: project.into(),
+            account: account.into(),
+            start: "09:00".into(),
+            end_time: Some("10:00".into()),
+            break_mins: 0,
+            billable: true,
+            description: String::new(),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn describe_shows_project_account_and_tags() {
+        assert_eq!(
+            describe(&entry("Projekt Alpha", "PRJ-ALPHA", &["backend", "review"])),
+            "Projekt Alpha (PRJ-ALPHA) [backend, review]"
+        );
+    }
+
+    #[test]
+    fn describe_names_missing_values_instead_of_printing_empty_parens() {
+        assert_eq!(describe(&entry("", "", &[])), "(no project) (no account)");
+        assert_eq!(describe(&entry("Projekt Beta", "", &[])), "Projekt Beta (no account)");
+        assert_eq!(describe(&entry("", "PRJ-ALPHA", &[])), "(no project) (PRJ-ALPHA)");
     }
 }
