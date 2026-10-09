@@ -166,6 +166,16 @@ pub(crate) struct DaySummary {
     pub(crate) projects: String,
 }
 
+/// One row of the account view: the filtered entries of one account.
+pub(crate) struct AccountSummary {
+    /// [`NO_VALUE`] for entries without an account.
+    pub(crate) account: String,
+    pub(crate) entry_count: usize,
+    pub(crate) total_minutes: i64,
+    pub(crate) billable_minutes: i64,
+    pub(crate) projects: String,
+}
+
 /// A visual row in the collapsed table — either a day header or a child entry.
 #[derive(Clone)]
 pub(crate) enum DisplayRow {
@@ -346,10 +356,14 @@ pub(crate) struct App {
     pub(crate) collapsed_table_state: TableState,
     pub(crate) expanded_days: BTreeSet<NaiveDate>,
     pub(crate) newest_first: bool,
+    /// Show `account_summaries` instead of the day table (toggled with `g`).
+    pub(crate) group_by_account: bool,
+    pub(crate) account_table_state: TableState,
     // Derived data
     pub(crate) filtered_rows: Vec<FlatRow>,
     pub(crate) day_summaries: Vec<DaySummary>,
     pub(crate) display_rows: Vec<DisplayRow>,
+    pub(crate) account_summaries: Vec<AccountSummary>,
     pub(crate) validation_issues: Vec<EntryValidation>,
     pub(crate) invalid_entries: HashSet<(NaiveDate, usize)>,
     // Reference
@@ -434,6 +448,7 @@ impl App {
         }
 
         self.rebuild_day_summaries();
+        self.rebuild_account_summaries();
         self.rebuild_display_rows();
         self.clamp_selections();
         self.update_validation();
@@ -588,6 +603,47 @@ impl App {
                 projects: projs.into_iter().collect::<Vec<_>>().join(", "),
             })
             .collect();
+    }
+
+    /// Group `filtered_rows` by account, by name with entries lacking an account
+    /// last, and keep the account view's selection in range.
+    fn rebuild_account_summaries(&mut self) {
+        let mut by_account: BTreeMap<String, (usize, i64, i64, BTreeSet<String>)> =
+            BTreeMap::new();
+        for row in &self.filtered_rows {
+            let e = by_account.entry(row.account.clone()).or_default();
+            e.0 += 1;
+            e.1 += row.net_minutes;
+            if row.billable {
+                e.2 += row.net_minutes;
+            }
+            if !row.project.is_empty() {
+                e.3.insert(row.project.clone());
+            }
+        }
+        let mut summaries: Vec<AccountSummary> = by_account
+            .into_iter()
+            .map(|(account, (count, total, bill, projs))| AccountSummary {
+                account,
+                entry_count: count,
+                total_minutes: total,
+                billable_minutes: bill,
+                projects: projs.into_iter().collect::<Vec<_>>().join(", "),
+            })
+            .collect();
+        // The empty name sorts first in the map; "(no account)" belongs at the end.
+        if summaries.first().is_some_and(|s| s.account == NO_VALUE) {
+            summaries.rotate_left(1);
+        }
+        self.account_summaries = summaries;
+
+        let len = self.account_summaries.len();
+        let sel = match self.account_table_state.selected() {
+            _ if len == 0 => None,
+            Some(sel) => Some(sel.min(len - 1)),
+            None => Some(0),
+        };
+        self.account_table_state.select(sel);
     }
 
     pub(crate) fn rebuild_display_rows(&mut self) {
@@ -979,6 +1035,65 @@ impl App {
         };
         *self.facet_active_mut(facet) = next;
         self.recompute();
+    }
+
+    /// `i` on an entry row of the day table: only that entry's account (again:
+    /// all accounts). The entry stays selected.
+    pub(crate) fn isolate_selected_entry_account(&mut self) {
+        let sel = self.collapsed_table_state.selected();
+        let Some(DisplayRow::Entry(ri)) = sel.and_then(|s| self.display_rows.get(s)) else {
+            return;
+        };
+        let row = &self.filtered_rows[*ri];
+        let (date, entry_index, account) = (row.date, row.entry_index, row.account.clone());
+        self.isolate_value(Facet::Account, account);
+        self.select_collapsed_entry(date, entry_index);
+    }
+
+    // -- Account view ----------------------------------------------------------
+
+    pub(crate) fn toggle_account_view(&mut self) {
+        self.group_by_account = !self.group_by_account;
+        if self.group_by_account {
+            self.focus = Panel::Entries;
+        }
+    }
+
+    pub(crate) fn selected_account(&self) -> Option<String> {
+        let sel = self.account_table_state.selected()?;
+        self.account_summaries.get(sel).map(|s| s.account.clone())
+    }
+
+    pub(crate) fn move_account_cursor(&mut self, down: bool) {
+        let last = self.account_summaries.len().saturating_sub(1);
+        if let Some(sel) = self.account_table_state.selected() {
+            let next = if down { (sel + 1).min(last) } else { sel.saturating_sub(1) };
+            self.account_table_state.select(Some(next));
+        }
+    }
+
+    /// Enter in the account view: show the selected account's entries in the
+    /// day table, keeping the date and billable filters.
+    pub(crate) fn drill_into_selected_account(&mut self) {
+        let Some(account) = self.selected_account() else {
+            return;
+        };
+        self.active_accounts = BTreeSet::from([account]);
+        self.group_by_account = false;
+        self.recompute();
+        self.collapsed_table_state
+            .select((!self.display_rows.is_empty()).then_some(0));
+    }
+
+    /// `i` in the account view: only the selected account (again: all accounts).
+    pub(crate) fn isolate_selected_account(&mut self) {
+        let Some(account) = self.selected_account() else {
+            return;
+        };
+        self.isolate_value(Facet::Account, account.clone());
+        if let Some(row) = self.account_summaries.iter().position(|s| s.account == account) {
+            self.account_table_state.select(Some(row));
+        }
     }
 
     /// Clear every filter: all dates, billable and non-billable, every value.
@@ -1737,9 +1852,12 @@ mod creation_flow_tests {
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::new(),
             newest_first: true,
+            group_by_account: false,
+            account_table_state: TableState::default(),
             filtered_rows: Vec::new(),
             day_summaries: Vec::new(),
             display_rows: Vec::new(),
+            account_summaries: Vec::new(),
             validation_issues: Vec::new(),
             invalid_entries: HashSet::new(),
             all_tags: Vec::new(),
@@ -2042,9 +2160,12 @@ mod edit_session_tests {
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::new(),
             newest_first: true,
+            group_by_account: false,
+            account_table_state: TableState::default(),
             filtered_rows: Vec::new(),
             day_summaries: Vec::new(),
             display_rows: Vec::new(),
+            account_summaries: Vec::new(),
             validation_issues: Vec::new(),
             invalid_entries: HashSet::new(),
             all_tags,
@@ -2170,9 +2291,12 @@ mod quick_action_tests {
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::new(),
             newest_first: true,
+            group_by_account: false,
+            account_table_state: TableState::default(),
             filtered_rows: Vec::new(),
             day_summaries: Vec::new(),
             display_rows: Vec::new(),
+            account_summaries: Vec::new(),
             validation_issues: Vec::new(),
             invalid_entries: HashSet::new(),
             all_tags,
@@ -2401,9 +2525,12 @@ mod sort_index_invariant_tests {
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::new(),
             newest_first: true,
+            group_by_account: false,
+            account_table_state: TableState::default(),
             filtered_rows: Vec::new(),
             day_summaries: Vec::new(),
             display_rows: Vec::new(),
+            account_summaries: Vec::new(),
             validation_issues: Vec::new(),
             invalid_entries: HashSet::new(),
             all_tags,
@@ -2689,9 +2816,12 @@ mod accordion_tests {
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::new(),
             newest_first: true,
+            group_by_account: false,
+            account_table_state: TableState::default(),
             filtered_rows: Vec::new(),
             day_summaries: Vec::new(),
             display_rows: Vec::new(),
+            account_summaries: Vec::new(),
             validation_issues: Vec::new(),
             invalid_entries: HashSet::new(),
             all_tags,
@@ -3281,6 +3411,95 @@ mod filter_tests {
             .unwrap();
         assert_eq!(heading.label, " Accounts 1/3");
         assert!(heading.restricting);
+    }
+
+    fn account_rows(app: &App) -> Vec<(String, usize, i64, i64)> {
+        app.account_summaries
+            .iter()
+            .map(|s| (s.account.clone(), s.entry_count, s.total_minutes, s.billable_minutes))
+            .collect()
+    }
+
+    #[test]
+    fn account_summaries_follow_the_filters() {
+        let mut app = billing_app();
+        app.file
+            .days
+            .get_mut(&date(2026, 9, 14))
+            .unwrap()
+            .push(entry("", "13:00", "14:00", false));
+        app.refresh_metadata();
+        app.set_month_filter(date(2026, 9, 1));
+        assert_eq!(
+            account_rows(&app),
+            vec![
+                ("ACME".to_string(), 2, 210, 210),
+                ("INT".to_string(), 1, 60, 0),
+                ("OTHER".to_string(), 1, 30, 30),
+                // Entries without an account come last.
+                (String::new(), 1, 60, 0),
+            ]
+        );
+
+        app.cycle_billable();
+        assert_eq!(
+            account_rows(&app),
+            vec![("ACME".to_string(), 2, 210, 210), ("OTHER".to_string(), 1, 30, 30)]
+        );
+    }
+
+    #[test]
+    fn enter_in_account_view_shows_that_accounts_entries() {
+        let mut app = billing_app();
+        app.set_month_filter(date(2026, 9, 1));
+        app.toggle_account_view();
+        assert!(app.group_by_account);
+        app.move_account_cursor(true);
+        app.move_account_cursor(true);
+        assert_eq!(app.selected_account().as_deref(), Some("OTHER"));
+
+        app.drill_into_selected_account();
+        assert!(!app.group_by_account);
+        assert_eq!(app.date_filter, DateFilter::Month, "date filter is kept");
+        assert!(app.filtered_rows.iter().all(|r| r.account == "OTHER"));
+        assert_eq!(app.collapsed_table_state.selected(), Some(0));
+    }
+
+    #[test]
+    fn i_in_account_view_isolates_and_keeps_the_cursor() {
+        let mut app = billing_app();
+        app.toggle_account_view();
+        app.move_account_cursor(true);
+        assert_eq!(app.selected_account().as_deref(), Some("INT"));
+
+        app.isolate_selected_account();
+        assert_eq!(account_rows(&app).len(), 1);
+        assert_eq!(app.selected_account().as_deref(), Some("INT"));
+
+        app.isolate_selected_account();
+        assert_eq!(account_rows(&app).len(), 3);
+        assert_eq!(app.selected_account().as_deref(), Some("INT"));
+    }
+
+    #[test]
+    fn i_on_an_entry_row_isolates_its_account() {
+        let mut app = billing_app();
+        // 07.09.: ACME at index 0, INT at index 1.
+        app.select_collapsed_entry(date(2026, 9, 7), 1);
+        app.isolate_selected_entry_account();
+        assert_eq!(app.filter_summary().as_deref(), Some("INT"));
+        assert_eq!(app.selected_day(), Some(date(2026, 9, 7)), "entry stays selected");
+
+        app.isolate_selected_entry_account();
+        assert_eq!(app.filter_summary(), None);
+    }
+
+    #[test]
+    fn i_on_a_day_row_changes_nothing() {
+        let mut app = billing_app();
+        app.collapsed_table_state.select(Some(0));
+        app.isolate_selected_entry_account();
+        assert_eq!(app.filter_summary(), None);
     }
 
     #[test]

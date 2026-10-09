@@ -62,6 +62,13 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                     return Ok(());
                 }
 
+                if app.group_by_account
+                    && app.focus == Panel::Entries
+                    && handle_account_view_key(&mut app, key.code)
+                {
+                    continue;
+                }
+
                 match key.code {
                 KeyCode::Tab | KeyCode::BackTab => {
                     app.focus = app.next_focus(key.code == KeyCode::BackTab);
@@ -149,6 +156,10 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                 KeyCode::Char('R') => app.reset_filters(),
                 KeyCode::Char('?') => app.show_help = true,
                 KeyCode::Char('i') if app.focus == Panel::Filters => app.isolate_current_filter(),
+                KeyCode::Char('i') if app.focus == Panel::Entries => {
+                    app.isolate_selected_entry_account()
+                }
+                KeyCode::Char('g') => app.toggle_account_view(),
 
                 KeyCode::Char('e') => {
                     if app.focus == Panel::Entries {
@@ -270,6 +281,21 @@ fn is_edit_save_shortcut(key: &event::KeyEvent) -> bool {
     {
         key.modifiers.contains(KeyModifiers::CONTROL)
     }
+}
+
+/// Keys for the account view while it has focus. Returns `true` when the key was
+/// consumed. Keys that act on the selected day or entry are swallowed: their
+/// target row is not on screen, and `x` must never delete an invisible entry.
+fn handle_account_view_key(app: &mut App, code: KeyCode) -> bool {
+    match code {
+        KeyCode::Up | KeyCode::Char('k') => app.move_account_cursor(false),
+        KeyCode::Down | KeyCode::Char('j') => app.move_account_cursor(true),
+        KeyCode::Enter => app.drill_into_selected_account(),
+        KeyCode::Char('i') => app.isolate_selected_account(),
+        KeyCode::Char(' ' | 'e' | 'c' | 'n' | 'p' | 'x' | 'L') => {}
+        _ => return false,
+    }
+    true
 }
 
 fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
@@ -404,6 +430,10 @@ mod edit_navigation_tests {
         }
     }
 
+    pub(super) fn app_with_entry_pub() -> App {
+        app_with_entry()
+    }
+
     fn app_with_entry() -> App {
         let mut file = TimesheetFile {
             days: Default::default(),
@@ -440,9 +470,12 @@ mod edit_navigation_tests {
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::new(),
             newest_first: true,
+            group_by_account: false,
+            account_table_state: TableState::default(),
             filtered_rows: Vec::new(),
             day_summaries: Vec::new(),
             display_rows: Vec::new(),
+            account_summaries: Vec::new(),
             validation_issues: Vec::new(),
             invalid_entries: HashSet::new(),
             all_tags,
@@ -672,5 +705,32 @@ mod edit_navigation_tests {
         send_with_modifiers(&mut app, KeyCode::Char('s'), KeyModifiers::SUPER);
 
         assert!(app.edit.is_none(), "save should close the edit session");
+    }
+}
+
+#[cfg(test)]
+mod account_view_key_tests {
+    use super::*;
+
+    /// In the account view the day table's selection is off screen, so keys that
+    /// act on it must do nothing — above all `x`, which would delete an entry the
+    /// user cannot see.
+    #[test]
+    fn entry_keys_are_swallowed_in_account_view() {
+        let mut app = edit_navigation_tests::app_with_entry_pub();
+        let entries = |app: &App| app.file.days.values().map(Vec::len).sum::<usize>();
+        let before = entries(&app);
+        app.toggle_account_view();
+
+        for code in ['x', 'n', 'p', 'L', 'e', 'c', ' '].map(KeyCode::Char) {
+            assert!(handle_account_view_key(&mut app, code), "{code:?} must be consumed");
+        }
+        assert_eq!(entries(&app), before);
+        assert!(app.edit.is_none());
+        assert!(app.live_entry.is_none());
+
+        // Global keys fall through to the main handler.
+        assert!(!handle_account_view_key(&mut app, KeyCode::Char('b')));
+        assert!(!handle_account_view_key(&mut app, KeyCode::Char('g')));
     }
 }

@@ -154,6 +154,8 @@ struct App {
     focus: Panel,                   // which panel has keyboard focus
     filter_cursor: usize,           // cursor position within selectable filter items
     show_help: bool,                // `?` key binding overlay
+    group_by_account: bool,         // `g`: account view instead of the day table
+    account_table_state: TableState, // selection in the account view
     collapsed_table_state: TableState, // scroll/selection for the accordion table
     expanded_days: BTreeSet<NaiveDate>, // accordion-expanded days
     newest_first: bool,             // display order: true = newest day / latest start on top
@@ -224,6 +226,10 @@ recompute()
    │             ├── project in active_projects? (blank project = NO_VALUE)
    │             └── any tag in active_tags? (entries with no tags always pass)
    │
+   ├── rebuild_account_summaries():
+   │     Group filtered_rows by account -> Vec<AccountSummary> (blank account last),
+   │     clamp account_table_state
+   │
    ├── rebuild_day_summaries():
    │     Group filtered_rows by date -> Vec<DaySummary>
    │     Each summary: date, entry_count, total_minutes, billable_minutes, projects
@@ -266,7 +272,7 @@ Everything except `FilterKind::Label` is selectable. `selectable_indices()` maps
 The TUI is composed of four named panels:
 
 - **Filter Sidebar** (left, 22 cols fixed, scrolls with the cursor): Date range radios, billable/account/project/tag checkboxes.
-- **Entries Table** (right top, fills remaining space): Accordion day summaries with inline entry rows.
+- **Entries Table** (right top, fills remaining space): Accordion day summaries with inline entry rows, or one row per account in the account view (`g`).
 - **Messages Panel** (right bottom, 5 rows): Session log and overlap details. Hidden when empty.
 - **Summary Bar** (bottom, 1 row): Live totals + context-sensitive key binding hints.
 
@@ -478,6 +484,8 @@ These work regardless of focus (outside the edit form) and call `recompute()` im
 - `<` / `>` = previous / next week or month (`step_period`); from All or Today it switches to the remembered month and steps from there
 - `b` = cycle billable: all → billable only → non-billable only → all (`cycle_billable`)
 - `R` = reset every filter (`reset_filters`)
+- `g` = toggle the account view (`toggle_account_view`); `draw_right()` then calls `draw_account_table()` instead of `draw_collapsed_table()`. Both share `table_block()` (title + filter badge) and `draw_empty_table()`. While the account view has focus, `handle_account_view_key()` in `input.rs` runs first: ↑/↓ move `account_table_state`, `Enter` drills into the account (`drill_into_selected_account`), `i` isolates it (`isolate_selected_account`), and keys that act on the day table's selection (`x`, `n`, `p`, `L`, `e`, `c`, `Space`) are swallowed, because that selection is off screen
+- `i` with the days table focused shows only the selected entry's account (`isolate_selected_entry_account`)
 - `?` = key binding overlay (`show_help`, drawn by `draw_help()` from the `HELP` table); the next key only closes it
 
 With the sidebar focused, `←` / `→` step the period when the cursor is on the Month or Week radio (`step_period_at_cursor`), and `i` shows only the account/project/tag under the cursor — switching off its `NO_VALUE` entry too — or re-enables the whole section if it already is the only one (`isolate_current_filter` → `isolate_value`).
