@@ -25,7 +25,7 @@ pub(crate) use edit::FieldWidget;
 pub(crate) use state::{
     App, AppMessageKind, DateFilter, DisplayRow, flatten_message_log, MESSAGES_PANEL_HEIGHT,
     MESSAGES_VIEWPORT_LINES, Panel,
-    month_start, week_start,
+    all_active, month_start, week_start, BillableFilter,
 };
 pub(crate) use theme::{Theme, ThemeMode};
 
@@ -48,14 +48,14 @@ impl App {
             date_filter: DateFilter::All,
             filter_month: month_start(today),
             filter_week: week_start(today),
-            active_tags: all_tags.iter().cloned().collect(),
-            active_projects: all_projects.iter().cloned().collect(),
-            active_accounts: all_accounts.iter().cloned().collect(),
-            show_billable: true,
-            show_non_billable: true,
+            active_tags: all_active(&all_tags),
+            active_projects: all_active(&all_projects),
+            active_accounts: all_active(&all_accounts),
+            billable_filter: BillableFilter::All,
             theme: Theme::new(theme_mode),
             focus: Panel::Entries,
             filter_cursor: 0,
+            show_help: false,
             collapsed_table_state: TableState::default(),
             expanded_days: BTreeSet::new(),
             newest_first: true,

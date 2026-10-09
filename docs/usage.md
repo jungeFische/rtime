@@ -177,8 +177,9 @@ Launches a full-screen terminal interface built around a single **accordion tabl
 │  ○ Today         │                                          │
 │                  │                                          │
 │ Billable         │                                          │
-│  ☑ Yes           │                                          │
-│  ☐ No            │                                          │
+│  ○ All           │                                          │
+│  ◉ Billable      │                                          │
+│  ○ Non-billable  │                                          │
 │                  │                                          │
 │ Accounts         │                                          │
 │  ☑ INT-ORGA      │                                          │
@@ -186,11 +187,11 @@ Launches a full-screen terminal interface built around a single **accordion tabl
 │                  │                                          │
 │ Projects  …      │                                          │
 ├──────────────────┴──────────────────────────────────────────┤
-│ FILTERED  Total: 9h30  │  Billable: 9h30  │  Non-bill: 0h00 │
+│ FILTERED (R: reset)  Total: 9h30  │  Billable: 9h30         │
 └─────────────────────────────────────────────────────────────┘
 ```
 
-Here the view is narrowed to June 2026 and billable time only; the magenta badge in the table title and `FILTERED` in the summary bar say so (see [Filters](#filters)).
+Here the view is narrowed to June 2026 and billable time only; the magenta badge in the table title and `FILTERED` in the summary bar say so, and `R` clears every filter at once (see [Filters](#filters)).
 
 All days start **collapsed** (one summary row per day). Press `Enter` or `Space` on a day row to expand or collapse its entries inline:
 
@@ -211,7 +212,7 @@ Multiple days can be expanded at once. `▼` marks expanded days, `▶` marks co
 | **Title**      | Top bar showing app name and version (`rtime 0.1.0`)                |
 | **Filters**    | Left sidebar with date range, billable, account, project, and tag filters; scrolls with the cursor |
 | **Days/Entries** | Accordion table — day summaries with inline expandable entry rows (newest-first by default; press `o` to toggle) |
-| **Summary**    | Bottom bar with totals, validation indicator, and key binding hints |
+| **Summary**    | Bottom bar with totals, validation indicator, and key binding hints (`?` shows all keys) |
 | **Messages**   | Session log below the days table: overlap details, save/reload/errors; hidden when empty |
 
 ### Key Bindings
@@ -239,6 +240,8 @@ Multiple days can be expanded at once. `▼` marks expanded days, `▶` marks co
 | `d`                   | Date filter: Today            | same           | —              |
 | `<` / `>`             | Previous/next month or week (from All/Today: month) | same | — |
 | `b`                   | Billable filter: all → billable → non-billable | same | — |
+| `R`                   | Reset all filters             | same           | —              |
+| `?`                   | Show all key bindings (any key closes) | same | same |
 | `W`                   | Toggle file watch on/off      | same           | —              |
 | `o`                   | Toggle sort order (newest/oldest first) | same | —              |
 | `[` / `]` or `PgUp`/`PgDn` | —                        | —              | Scroll messages |
@@ -249,10 +252,10 @@ The summary bar (always one row) shows:
 
 - `*` when there are unsaved in-memory edits
 - `W●` when file watch mode is active
-- `FILTERED` (magenta) when any filter hides entries — the totals then cover only the visible entries
+- `FILTERED (R: reset)` (magenta) when any filter hides entries — the totals then cover only the visible entries
 - Filtered totals (total, billable, non-billable) and entry count
 - **Validation indicator** when overlapping entries exist — persistent while overlaps remain, independent of other messages
-- Context-specific key binding hints
+- Context-specific key binding hints; `?` opens an overlay with every key
 
 ### Messages panel
 
@@ -265,17 +268,21 @@ All filters are **live** and **combine** — an entry is shown only if it passes
 The sidebar sections, top to bottom:
 
 - **Date Range** (radios): All, a **month**, a **week** (ISO calendar week, Monday–Sunday, labelled `KW 37 (07.09.)`), or Today. `m` / `w` jump to the current month / week; `<` / `>` (or `←` / `→` on the radio) step to the previous / next one.
-- **Billable** (checkboxes): Toggle visibility of billable / non-billable entries independently, or cycle with `b`.
-- **Accounts** (checkboxes): Toggle individual accounts. Entries without an account are always shown.
-- **Projects** (checkboxes): Toggle individual projects. Entries without a project are always shown.
-- **Tags** (checkboxes): Toggle individual tags. Only entries with at least one active tag are shown. Entries without tags are always shown.
+- **Billable** (radios): All, Billable, or Non-billable; `b` cycles through them.
+- **Accounts** (checkboxes): Toggle individual accounts.
+- **Projects** (checkboxes): Toggle individual projects.
+- **Tags** (checkboxes): Toggle individual tags. An entry with tags is shown if at least one of its tags is active.
 
-Account, project, and tag sections are auto-populated from the data — every unique value found in the YAML file gets its own checkbox, enabled by default. Press `i` on one of them to show **only** that value; press `i` again to re-enable the whole section.
+Account, project, and tag sections are auto-populated from the data — every unique value found in the YAML file gets its own checkbox, enabled by default. Entries that have no account, no project, or no tags are covered by an extra **`(no account)`** / **`(no project)`** / **`(no tags)`** checkbox, which appears only when such entries exist.
+
+Press `i` on a value to show **only** that value — this also switches off the `(no …)` checkbox, so the totals really cover just that account. Press `i` again to re-enable the whole section. `R` resets every filter at once.
 
 **Filtered views are marked in magenta** so you never mistake a partial view for the whole file:
 
 - The table title shows a badge listing every active restriction and how many entries are hidden, e.g. `Sep 2026 · billable · ACME · 12 hidden`.
-- The summary bar shows `FILTERED` before the totals.
+- The summary bar shows `FILTERED (R: reset)` before the totals.
+- If nothing matches, the table says so (`No entries match: …`) instead of staying empty.
+- If an entry you just saved is hidden by the filters, a warning in the messages panel names them.
 - Sidebar sections that hide entries get a magenta heading with a count, e.g. `Accounts 1/5`.
 
 #### Example: billable hours for one account in a month

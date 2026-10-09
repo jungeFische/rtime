@@ -243,10 +243,11 @@ impl EditSession {
             app.select_collapsed_entry(date, entry_index);
         }
 
-        if !app.date_matches_filter(self.date) {
+        if !app.entry_visible(self.entry_id) {
+            let filters = app.filter_summary().unwrap_or_default();
             app.push_app_message(
                 crate::tui::state::AppMessageKind::Warning,
-                "Entry hidden by current date filter — press 'a' to show all",
+                format!("Saved entry is hidden by filters ({filters}) — press R to reset"),
             );
         }
 
