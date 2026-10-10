@@ -11,6 +11,7 @@ use ratatui::crossterm::{
 };
 use ratatui::widgets::TableState;
 
+use crate::config::FavoritesSource;
 use crate::edit::collect_entry_metadata;
 use crate::model::TimesheetFile;
 use crate::watcher::FileWatch;
@@ -36,6 +37,7 @@ impl App {
         watch_enabled: bool,
         seeded: bool,
         theme_mode: ThemeMode,
+        favorites: FavoritesSource,
     ) -> Self {
         let (all_tags, all_projects, all_accounts, all_descriptions) =
             collect_entry_metadata(&file);
@@ -71,6 +73,7 @@ impl App {
             all_projects,
             all_accounts,
             all_descriptions,
+            favorites,
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -84,6 +87,9 @@ impl App {
             live_entry: None,
             last_auto_save: Instant::now(),
         };
+        // Report a broken favorites file at startup, not only once the
+        // Description field is first opened.
+        app.refresh_favorites();
         app.recompute();
         if seeded {
             let today = Local::now().date_naive();
@@ -106,6 +112,7 @@ pub fn run(
     watch: bool,
     seeded: bool,
     theme_mode: ThemeMode,
+    favorites: FavoritesSource,
 ) -> io::Result<()> {
     let mut terminal = ratatui::init();
     #[cfg(target_os = "macos")]
@@ -115,7 +122,7 @@ pub fn run(
     );
     let result = input::run_loop(
         &mut terminal,
-        App::new(file, path, watch, seeded, theme_mode),
+        App::new(file, path, watch, seeded, theme_mode, favorites),
     );
     #[cfg(target_os = "macos")]
     let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
@@ -140,7 +147,14 @@ mod tests {
 
         // Use a temp path: App::new persists the seed to disk.
         let path = std::env::temp_dir().join("rtime_seed_persist_test.yaml");
-        let app = App::new(file, path.clone(), false, true, ThemeMode::default());
+        let app = App::new(
+            file,
+            path.clone(),
+            false,
+            true,
+            ThemeMode::default(),
+            FavoritesSource::default(),
+        );
         assert!(app.expanded_days.contains(&today));
         assert!(!app.display_rows.is_empty());
         assert!(!app.persist_failed);

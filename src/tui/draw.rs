@@ -613,6 +613,7 @@ mod tests {
     use chrono::NaiveDate;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event;
     use ratatui::style::Color;
     use ratatui::widgets::TableState;
 
@@ -691,6 +692,7 @@ mod tests {
             all_projects,
             all_accounts,
             all_descriptions,
+            favorites: crate::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: true,
@@ -748,23 +750,69 @@ mod tests {
         }
     }
 
-    /// Same guard with the entry edit form and its tag popup open, which is the
+    fn open_active_field(app: &mut App, field: crate::tui::edit::EditField) {
+        app.start_edit_by_index(DATE, 0);
+        if let Some(mut session) = app.edit.take() {
+            session.focus = field;
+            session.reload_widget(app);
+            session.active = true;
+            app.edit = Some(session);
+        }
+    }
+
+    /// Same guard with the entry edit form and its popups open, which is the
     /// only other module that names styles.
     #[test]
     fn edit_form_respects_the_theme() {
+        use crate::tui::edit::EditField;
         for mode in [ThemeMode::Auto, ThemeMode::Light] {
-            let mut app = sample_app(mode);
-            app.start_edit_by_index(DATE, 0);
-            if let Some(mut session) = app.edit.take() {
-                session.focus = crate::tui::edit::EditField::Tags;
-                session.reload_widget(&app);
-                session.active = true;
-                app.edit = Some(session);
+            for field in [EditField::Tags, EditField::Description] {
+                let mut app = sample_app(mode);
+                open_active_field(&mut app, field);
+                for cell in render(&mut app).content() {
+                    assert_ne!(cell.bg, Color::Black, "black background in {mode:?} {field:?}");
+                    assert_ne!(cell.fg, Color::White, "white foreground in {mode:?} {field:?}");
+                }
             }
-            for cell in render(&mut app).content() {
-                assert_ne!(cell.bg, Color::Black, "black background in {mode:?} theme");
-                assert_ne!(cell.fg, Color::White, "white foreground in {mode:?} theme");
+        }
+    }
+
+    #[test]
+    fn description_picker_shows_favorites_and_where_suggestions_come_from() {
+        use crate::config::{Favorites, FavoritesSource};
+        let mut app = sample_app(ThemeMode::Auto);
+        app.file.days.insert(
+            DATE - chrono::Duration::days(1),
+            vec![TimeEntry {
+                account: "OTHER".into(),
+                description: "Elsewhere".into(),
+                ..entry("09:00", "10:00", true)
+            }],
+        );
+        app.refresh_metadata();
+        app.favorites = FavoritesSource::fixed(Favorites::from_pairs(&[("ACME", &["Daily"])]));
+        open_active_field(&mut app, crate::tui::edit::EditField::Description);
+
+        let text = screen_text(&render(&mut app));
+        assert!(text.contains("Description — ACME"), "title names the account");
+        assert!(text.contains("★ Daily"), "favorite is starred");
+        assert!(text.contains("3×"), "own suggestion shows its use count");
+        assert!(!text.contains("Elsewhere"), "other accounts only show up when searching");
+
+        if let Some(edit) = &mut app.edit {
+            for c in "else".chars() {
+                let key = event::KeyEvent::new(event::KeyCode::Char(c), event::KeyModifiers::NONE);
+                edit.widget.handle_key(&key, &event::Event::Key(key));
             }
+        }
+        let text = screen_text(&render(&mut app));
+        assert!(text.contains("Elsewhere"), "search covers other accounts");
+        assert!(text.contains("OTHER"), "foreign suggestion names its account");
+
+        // Narrow and short terminals clip the popup instead of panicking.
+        for (w, h) in [(30, 12), (12, 6)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+            terminal.draw(|f| draw(f, &mut app)).expect("draw");
         }
     }
 

@@ -1,7 +1,9 @@
+mod config;
 mod edit;
 mod editor;
 mod model;
 mod plain;
+mod suggest;
 mod tui;
 mod watcher;
 
@@ -14,6 +16,7 @@ use std::env;
 use chrono::Local;
 use clap::Parser;
 
+use config::FavoritesSource;
 use edit::seed_today_if_empty;
 use model::{sort_timesheet_by_start, TimesheetFile};
 use tui::ThemeMode;
@@ -111,7 +114,12 @@ fn main() {
         plain::evaluate(&file);
     } else {
         let theme = resolve_theme(cli.theme, env::var_os(THEME_ENV_VAR));
-        if let Err(e) = tui::run(file, path, cli.watch, seeded, theme) {
+        let favorites = FavoritesSource::new(config::config_path(
+            env::var_os(config::CONFIG_ENV_VAR),
+            env::var_os("XDG_CONFIG_HOME"),
+            env::var_os("HOME"),
+        ));
+        if let Err(e) = tui::run(file, path, cli.watch, seeded, theme, favorites) {
             eprintln!("TUI error: {}", e);
             process::exit(1);
         }

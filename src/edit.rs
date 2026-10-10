@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use chrono::{Duration, NaiveDate, NaiveTime, Timelike};
 
 use crate::model::{EntryId, TimeEntry, TimesheetFile, has_time_entries};
+use crate::suggest::{collect_description_history, DescriptionUse};
 
 /// Seed values carried into a freshly-created TimeEntry.
 #[derive(Debug, Default)]
@@ -149,11 +150,10 @@ pub fn build_list_items(known: &[String], current: &str) -> (Vec<String>, usize)
 
 pub fn collect_entry_metadata(
     file: &TimesheetFile,
-) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<String>, Vec<String>, Vec<DescriptionUse>) {
     let mut tags = BTreeSet::new();
     let mut projects = BTreeSet::new();
     let mut accounts = BTreeSet::new();
-    let mut descriptions = BTreeSet::new();
     for entries in file.days.values() {
         for entry in entries {
             for tag in &entry.tags {
@@ -167,16 +167,13 @@ pub fn collect_entry_metadata(
             if !entry.account.is_empty() {
                 accounts.insert(entry.account.clone());
             }
-            if !entry.description.is_empty() {
-                descriptions.insert(entry.description.clone());
-            }
         }
     }
     (
         tags.into_iter().collect(),
         projects.into_iter().collect(),
         accounts.into_iter().collect(),
-        descriptions.into_iter().collect(),
+        collect_description_history(file),
     )
 }
 
@@ -317,7 +314,7 @@ mod tests {
         let (tags, projects, accounts, descriptions) = collect_entry_metadata(&file);
         assert!(!projects.iter().any(|s| s.is_empty()));
         assert!(!accounts.iter().any(|s| s.is_empty()));
-        assert!(!descriptions.iter().any(|s| s.is_empty()));
+        assert!(descriptions.is_empty());
         assert!(!tags.iter().any(|s| s.is_empty()));
         assert!(tags.iter().any(|t| t == "dev"));
         assert!(projects.is_empty());

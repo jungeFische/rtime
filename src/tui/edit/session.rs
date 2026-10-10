@@ -191,6 +191,9 @@ impl EditSession {
         }
 
         self.focus = new_focus;
+        if new_focus == EditField::Description {
+            app.refresh_favorites();
+        }
         if let Some(msg) = self.reload_widget(app) {
             app.push_app_message(crate::tui::state::AppMessageKind::Warning, msg);
         }

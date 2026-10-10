@@ -364,6 +364,7 @@ Press `n` to create a new entry or `Enter` on an entry row to edit. Both open th
 | Field-specific keys | Same as before (time stepper, list pickers, tag toggles) |
 | `Ctrl+S` | Save entry and write to disk |
 | `Enter` | Open/accept focused field interaction (Tags opens popup picker) |
+| `Esc` in an open picker | Close it without taking the choice made in it (Project, Account, Description, Tags) |
 | `Esc` | Discard (creation: remove draft; edit: restore original). Press `Esc` twice if modified. |
 
 **Quick actions:**
@@ -371,12 +372,82 @@ Press `n` to create a new entry or `Enter` on an entry row to edit. Both open th
 | Key | Action |
 |-----|--------|
 | `n` | New entry (form on Project) |
-| `p` | Switch project: end live entry, start new live entry, form on Project |
+| `p` | Switch project: end live entry, start new live entry with empty project and description, form on Project |
 | `x` | Delete selected entry (saved immediately) |
 | `u` | Undo last delete |
 | `L` | Toggle live tracking on selected entry |
 
 Tags appear in the Description column as `[tag1,tag2]` and in the form's Tags field.
+
+#### Description: search and favorites
+
+The Description field is a text input with suggestions. Press `Enter`, or just start typing.
+
+```
+┌ Description — INT-ORGA ────────────────────────────────┐
+│▶ Sprint Review                                         │
+│  ★ Daily                                     01.09.  1×│
+│  ★ Weekly                                    28.08.  1×│
+│    Sprint Review                             05.10.  1×│
+│    Zeiterfassung geprüft                     30.09.  1×│
+│Type:Search  ↑↓:Select  →:Edit  Enter:Accept  Esc:Cancel│
+└────────────────────────────────────────────────────────┘
+```
+
+| Key | Description picker |
+|-----|--------------------|
+| typing | Search. Case is ignored and words may come in any order: `4711 ticket` finds "Ticket 4711 analysiert" |
+| `Enter` | Take the highlighted line. Right after typing that is the input line, so `Enter` keeps exactly what you typed |
+| `↓` / `↑` | Highlight a suggestion (`↑` from the first one returns to the input line) |
+| `→` | Copy the highlighted suggestion into the input line to edit it, e.g. "Datenmigration" → "Datenmigration Teil 3" |
+| `Backspace` | On the pre-filled description: clear it |
+| `Esc` | Close without changing the description |
+
+The current description is pre-filled and selected: the first character you type replaces it; `←` / `→` keep it for editing.
+
+Which suggestions appear:
+
+- **Without typing:** favorites for the entry's account (★), then the 10 descriptions most recently used on that account. Descriptions from other accounts are left out, unless the account has none at all yet.
+- **While typing:** every description ever used, on any account. Those from another account show its name.
+- Each suggestion shows the date of its last use and how often it was used.
+- Descriptions that differ only in case or surrounding spaces count as one; the most recent spelling wins. Descriptions are trimmed when you take them.
+
+Old one-off descriptions drop out of the list without typing, but stay findable by search; nothing is removed from the timesheet.
+
+##### Favorites
+
+Favorites come from an optional configuration file. rtime only reads it, so edit it with any editor; changes apply the next time you move to the Description field, without a restart.
+
+```yaml
+# ~/.config/rtime/config.yaml
+favorites:
+  INT-ORGA:
+    - Daily
+    - Weekly
+    - Retro
+  PRJ-ALPHA:
+    - Datenmigration
+    - Code Review
+  "ACME-*":             # every account starting with ACME-
+    - Rufbereitschaft
+    - Patch eingespielt
+  "*":                  # every account
+    - Dokumentation
+```
+
+- Keys are account names. A key ending in `*` matches every account that starts with the rest of the key, which keeps favorites working when a yearly account is renamed (`ACME-WARTUNGSVERTRAG-2026` → `-2027`). Quote such keys.
+- When several keys match, the exact key comes first, then patterns from the longest to `*`.
+- Favorites appear even if they were never used, e.g. for a new account.
+
+rtime looks for the file in this order:
+
+1. `RTIME_CONFIG`
+2. `$XDG_CONFIG_HOME/rtime/config.yaml`
+3. `~/.config/rtime/config.yaml`
+
+A missing file means no favorites. If the file cannot be read or parsed, including unknown keys such as a misspelled `favourites:`, a warning appears in the messages panel and the last good favorites stay in use.
+
+Favorites live outside the timesheet on purpose: the timesheet has only dates at its top level, and tools that read it, such as `scripts/push_puzzletime.py`, rely on that.
 
 File-watcher reload is deferred while the form is open. External editor (`E`) is always available.
 
