@@ -96,7 +96,7 @@ impl EditField {
             },
             Self::Project => entry.project = value.to_string(),
             Self::Account => entry.account = value.to_string(),
-            Self::Description => entry.description = value.to_string(),
+            Self::Description => entry.description = value.trim().to_string(),
             Self::Tags => return Err("tags must be edited with the tag picker".to_string()),
         }
         Ok(())

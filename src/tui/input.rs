@@ -255,16 +255,6 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
     }
 }
 
-/// Keys that a widget consumes directly even before the field is explicitly
-/// activated (digits, time-segment switching, the billable toggle, the
-/// "custom value"/"add tag" shortcut). Pressing one of these implicitly
-/// activates the field so a follow-up arrow key keeps affecting the widget
-/// instead of moving focus.
-fn is_widget_shortcut_key(code: KeyCode) -> bool {
-    matches!(code, KeyCode::Left | KeyCode::Right)
-        || matches!(code, KeyCode::Char(c) if c.is_ascii_digit() || c == 'a' || c == ' ')
-}
-
 fn is_edit_save_shortcut(key: &event::KeyEvent) -> bool {
     if key.code != KeyCode::Char('s') {
         return false;
@@ -306,7 +296,7 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
                 return;
             }
             if edit.active {
-                edit.active = false;
+                app.deactivate_edit_field();
                 return;
             }
         }
@@ -389,10 +379,14 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
     }
 
     if let Some(edit) = &mut app.edit {
-        if !edit.active && edit.widget.supports_activation() && is_widget_shortcut_key(key.code) {
+        if !edit.active && edit.widget.activates_on(key) {
             edit.active = true;
         }
-        edit.widget.handle_key(key, event);
+        // An inactive field ignores keys that do not activate it, so e.g.
+        // Ctrl+U cannot clear a description whose picker is closed.
+        if edit.active || !edit.widget.supports_activation() {
+            edit.widget.handle_key(key, event);
+        }
     }
 }
 
@@ -482,6 +476,7 @@ mod edit_navigation_tests {
             all_projects,
             all_accounts,
             all_descriptions,
+            favorites: crate::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -705,6 +700,200 @@ mod edit_navigation_tests {
         send_with_modifiers(&mut app, KeyCode::Char('s'), KeyModifiers::SUPER);
 
         assert!(app.edit.is_none(), "save should close the edit session");
+    }
+}
+
+#[cfg(test)]
+mod description_picker_tests {
+    use chrono::{Duration, NaiveDate};
+
+    use crate::config::{Favorites, FavoritesSource};
+    use crate::model::{EntryId, TimeEntry};
+    use crate::tui::edit::widgets::DescriptionCombo;
+    use crate::tui::edit::{EditField, FieldWidget};
+
+    use super::*;
+
+    const DATE: NaiveDate = match NaiveDate::from_ymd_opt(2026, 6, 24) {
+        Some(d) => d,
+        None => panic!("invalid test date"),
+    };
+
+    fn used(app: &mut App, days_back: i64, account: &str, description: &str) {
+        let template = app.file.days[&DATE][0].clone();
+        app.file.days.entry(DATE - Duration::days(days_back)).or_default().push(TimeEntry {
+            id: EntryId::fresh(),
+            account: account.into(),
+            description: description.into(),
+            ..template
+        });
+    }
+
+    /// Editing the entry on `DATE` (account "A", description "Work"), with the
+    /// Description field focused but its picker still closed.
+    fn picker_app() -> App {
+        let mut app = edit_navigation_tests::app_with_entry_pub();
+        used(&mut app, 2, "A", "Datenmigration");
+        used(&mut app, 3, "A", "Code Review");
+        used(&mut app, 4, "B", "Sprint Review");
+        app.refresh_metadata();
+        app.favorites = FavoritesSource::fixed(Favorites::from_pairs(&[
+            ("A", &["Daily"]),
+            ("B", &["Retro"]),
+        ]));
+        app.start_edit_by_index(DATE, 0);
+        let mut session = app.edit.take().expect("edit open");
+        session.focus = EditField::Description;
+        session.reload_widget(&app);
+        app.edit = Some(session);
+        app
+    }
+
+    fn send(app: &mut App, code: KeyCode) {
+        send_with_modifiers(app, code, KeyModifiers::NONE);
+    }
+
+    fn send_with_modifiers(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        let ke = event::KeyEvent::new(code, modifiers);
+        handle_edit_key(app, &ke, &Event::Key(ke));
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            send(app, KeyCode::Char(c));
+        }
+    }
+
+    fn combo(app: &App) -> &DescriptionCombo {
+        match &app.edit.as_ref().unwrap().widget {
+            FieldWidget::DescriptionCombo(combo) => combo,
+            _ => panic!("expected the description picker"),
+        }
+    }
+
+    fn visible(app: &App) -> Vec<&str> {
+        combo(app).visible_suggestions().map(|s| s.text.as_str()).collect()
+    }
+
+    fn draft_description(app: &App) -> &str {
+        &app.edit.as_ref().unwrap().draft.description
+    }
+
+    #[test]
+    fn untouched_picker_shows_favorites_and_own_account_only() {
+        let app = picker_app();
+        assert_eq!(
+            visible(&app),
+            vec!["Daily", "Work", "Datenmigration", "Code Review"],
+            "neither B's favorite Retro nor B's Sprint Review belong to account A"
+        );
+    }
+
+    #[test]
+    fn typing_replaces_the_prefilled_value_filters_and_enter_keeps_it() {
+        let mut app = picker_app();
+        type_text(&mut app, "review");
+        assert!(app.edit.as_ref().unwrap().active, "typing opens the picker");
+        assert_eq!(combo(&app).input.value(), "review");
+        assert_eq!(visible(&app), vec!["Code Review", "Sprint Review"]);
+
+        send(&mut app, KeyCode::Enter);
+
+        assert_eq!(draft_description(&app), "review");
+        assert_eq!(app.edit.as_ref().unwrap().focus, EditField::Tags);
+    }
+
+    #[test]
+    fn typed_description_is_trimmed() {
+        let mut app = picker_app();
+        type_text(&mut app, "  Neu  ");
+        send(&mut app, KeyCode::Enter);
+        assert_eq!(draft_description(&app), "Neu");
+    }
+
+    #[test]
+    fn down_and_enter_take_a_suggestion() {
+        let mut app = picker_app();
+        send(&mut app, KeyCode::Enter);
+        send(&mut app, KeyCode::Down);
+        send(&mut app, KeyCode::Down);
+        send(&mut app, KeyCode::Up);
+        send(&mut app, KeyCode::Enter);
+        assert_eq!(draft_description(&app), "Daily");
+    }
+
+    #[test]
+    fn right_arrow_takes_a_suggestion_into_the_input_for_editing() {
+        let mut app = picker_app();
+        type_text(&mut app, "migr");
+        send(&mut app, KeyCode::Down);
+        send(&mut app, KeyCode::Right);
+        assert_eq!(combo(&app).input.value(), "Datenmigration");
+        assert_eq!(combo(&app).cursor, None, "the input line is selected again");
+
+        type_text(&mut app, " Teil 3");
+        send(&mut app, KeyCode::Enter);
+
+        assert_eq!(draft_description(&app), "Datenmigration Teil 3");
+    }
+
+    #[test]
+    fn enter_on_the_untouched_picker_keeps_the_current_value() {
+        let mut app = picker_app();
+        send(&mut app, KeyCode::Enter);
+        send(&mut app, KeyCode::Enter);
+        assert_eq!(draft_description(&app), "Work");
+    }
+
+    #[test]
+    fn backspace_on_the_prefilled_value_clears_the_description() {
+        let mut app = picker_app();
+        send(&mut app, KeyCode::Backspace);
+        send(&mut app, KeyCode::Enter);
+        assert_eq!(draft_description(&app), "");
+    }
+
+    #[test]
+    fn esc_cancels_what_was_typed_in_the_picker() {
+        let mut app = picker_app();
+        type_text(&mut app, "xyz");
+
+        send(&mut app, KeyCode::Esc);
+        assert!(!app.edit.as_ref().unwrap().active);
+        send(&mut app, KeyCode::Down);
+
+        assert_eq!(app.edit.as_ref().unwrap().focus, EditField::Tags);
+        assert_eq!(draft_description(&app), "Work");
+    }
+
+    #[test]
+    fn closed_picker_ignores_editing_shortcuts() {
+        let mut app = picker_app();
+        send_with_modifiers(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert!(!app.edit.as_ref().unwrap().active);
+        send(&mut app, KeyCode::Down);
+        assert_eq!(draft_description(&app), "Work");
+    }
+
+    /// `Esc:Cancel` holds for the other popup pickers too: moving the cursor
+    /// in the Project list and pressing Esc must not change the project.
+    #[test]
+    fn esc_on_project_picker_drops_the_moved_selection() {
+        let mut app = edit_navigation_tests::app_with_entry_pub();
+        app.start_edit_by_index(DATE, 0);
+        let mut session = app.edit.take().expect("edit open");
+        session.focus = EditField::Project;
+        session.reload_widget(&app);
+        app.edit = Some(session);
+
+        send(&mut app, KeyCode::Enter);
+        send(&mut app, KeyCode::Down);
+        send(&mut app, KeyCode::Esc);
+        send(&mut app, KeyCode::Down);
+
+        let edit = app.edit.as_ref().unwrap();
+        assert_eq!(edit.focus, EditField::Account);
+        assert_eq!(edit.draft.project, "Alpha");
     }
 }
 

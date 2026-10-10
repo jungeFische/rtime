@@ -12,6 +12,7 @@ use crate::edit::{
     self, apply_pending_tag_add, build_list_items, ordered_selected_tags, parse_time_field,
     TimeSegment,
 };
+use crate::suggest::{self, Suggestion};
 
 use super::field::EditField;
 
@@ -50,6 +51,100 @@ pub(crate) enum FieldWidget {
         add_input: Option<Input>,
         list_state: ListState,
     },
+    DescriptionCombo(DescriptionCombo),
+}
+
+/// Free text with suggestions: typing filters them, and the input line itself
+/// is the default choice, so Enter keeps exactly what was typed.
+pub(crate) struct DescriptionCombo {
+    pub(crate) input: Input,
+    /// The prefilled current value acts as selected text: the first typed
+    /// character replaces it, and until then it does not filter suggestions.
+    pub(crate) replace_on_type: bool,
+    /// Everything that can be suggested for the draft's account, best first.
+    pub(crate) suggestions: Vec<Suggestion>,
+    /// Indices into `suggestions` shown for the current input.
+    pub(crate) visible: Vec<usize>,
+    /// `None` selects the input line, `Some(i)` selects `visible[i]`.
+    pub(crate) cursor: Option<usize>,
+    pub(crate) account: String,
+}
+
+impl DescriptionCombo {
+    fn new(current: &str, account: &str, suggestions: Vec<Suggestion>) -> Self {
+        let mut combo = Self {
+            input: current.to_string().into(),
+            replace_on_type: !current.is_empty(),
+            suggestions,
+            visible: Vec::new(),
+            cursor: None,
+            account: account.to_string(),
+        };
+        combo.refilter();
+        combo
+    }
+
+    pub(crate) fn selected_text(&self) -> &str {
+        match self.cursor {
+            Some(i) => &self.suggestions[self.visible[i]].text,
+            None => self.input.value(),
+        }
+    }
+
+    pub(crate) fn visible_suggestions(&self) -> impl Iterator<Item = &Suggestion> {
+        self.visible.iter().map(|&i| &self.suggestions[i])
+    }
+
+    fn query(&self) -> &str {
+        if self.replace_on_type {
+            ""
+        } else {
+            self.input.value()
+        }
+    }
+
+    fn refilter(&mut self) {
+        self.visible = suggest::visible_suggestions(&self.suggestions, self.query());
+        self.cursor = None;
+    }
+
+    fn set_input(&mut self, value: String) {
+        self.input = value.into();
+        self.replace_on_type = false;
+        self.refilter();
+    }
+
+    fn handle_key(&mut self, key: &event::KeyEvent, event: &Event) {
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        match key.code {
+            KeyCode::Up => {
+                self.cursor = self.cursor.and_then(|i| i.checked_sub(1));
+            }
+            KeyCode::Down => {
+                let next = self.cursor.map_or(0, |i| i + 1);
+                if next < self.visible.len() {
+                    self.cursor = Some(next);
+                }
+            }
+            // Take the highlighted suggestion into the input to edit it.
+            KeyCode::Right if self.cursor.is_some() => {
+                self.set_input(self.selected_text().to_string());
+            }
+            KeyCode::Char(c) if self.replace_on_type && plain => {
+                self.set_input(c.to_string());
+            }
+            KeyCode::Backspace | KeyCode::Delete if self.replace_on_type => {
+                self.set_input(String::new());
+            }
+            _ => {
+                self.input.handle_event(event);
+                self.replace_on_type = false;
+                self.refilter();
+            }
+        }
+    }
 }
 
 impl FieldWidget {
@@ -109,7 +204,17 @@ impl FieldWidget {
             EditField::Project => (Self::list_select(&app.all_projects, &entry.project), None),
             EditField::Account => (Self::list_select(&app.all_accounts, &entry.account), None),
             EditField::Description => {
-                (Self::list_select(&app.all_descriptions, &entry.description), None)
+                let favorites = app.favorites.favorites().for_account(&entry.account);
+                let suggestions =
+                    suggest::rank_suggestions(&app.all_descriptions, &favorites, &entry.account);
+                (
+                    Self::DescriptionCombo(DescriptionCombo::new(
+                        &entry.description,
+                        &entry.account,
+                        suggestions,
+                    )),
+                    None,
+                )
             }
             EditField::Tags => {
                 let mut items: Vec<String> = app.all_tags.to_vec();
@@ -165,6 +270,42 @@ impl FieldWidget {
         !matches!(self, Self::DateInput { .. })
     }
 
+    /// Keys that a widget consumes directly even before the field is
+    /// explicitly activated (digits, time-segment switching, the billable
+    /// toggle, the "custom value"/"add tag" shortcut, or any typing in the
+    /// description). Pressing one implicitly activates the field so a
+    /// follow-up arrow key keeps affecting the widget instead of moving focus.
+    pub(crate) fn activates_on(&self, key: &event::KeyEvent) -> bool {
+        match self {
+            Self::DateInput { .. } => false,
+            Self::DescriptionCombo(_) => {
+                !key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                ) && matches!(
+                    key.code,
+                    KeyCode::Char(_)
+                        | KeyCode::Backspace
+                        | KeyCode::Delete
+                        | KeyCode::Left
+                        | KeyCode::Right
+                )
+            }
+            _ => {
+                matches!(key.code, KeyCode::Left | KeyCode::Right)
+                    || matches!(key.code, KeyCode::Char(c) if c.is_ascii_digit() || c == 'a' || c == ' ')
+            }
+        }
+    }
+
+    /// Widgets that open a popup while active. `Esc` there cancels the choice
+    /// made in the popup; the in-place adjusters keep their value on `Esc`.
+    pub(crate) fn is_popup(&self) -> bool {
+        matches!(
+            self,
+            Self::ListSelect { .. } | Self::TagSelect { .. } | Self::DescriptionCombo(_)
+        )
+    }
+
     pub(crate) fn commit_payload(&self) -> CommitPayload {
         match self {
             Self::DateInput { input } => CommitPayload::Text(input.value().to_string()),
@@ -188,6 +329,7 @@ impl FieldWidget {
                 tag_order,
                 ..
             } => CommitPayload::Tags(ordered_selected_tags(tag_order, items, selected)),
+            Self::DescriptionCombo(combo) => CommitPayload::Text(combo.selected_text().to_string()),
         }
     }
 
@@ -231,6 +373,13 @@ impl FieldWidget {
                     "↑↓:Select  Space:Toggle  a:Add  Enter:Accept  Esc:Cancel"
                 } else {
                     "Enter:Open"
+                }
+            }
+            Self::DescriptionCombo(_) => {
+                if active {
+                    DESCRIPTION_HINTS
+                } else {
+                    "Enter:Open  Type:Search"
                 }
             }
         }
@@ -319,9 +468,13 @@ impl FieldWidget {
                 add_input,
                 list_state,
             ),
+            Self::DescriptionCombo(combo) => combo.handle_key(key, event),
         }
     }
 }
+
+pub(crate) const DESCRIPTION_HINTS: &str =
+    "Type:Search  ↑↓:Select  →:Edit  Enter:Accept  Esc:Cancel";
 
 fn handle_time_key(
     key: &event::KeyEvent,

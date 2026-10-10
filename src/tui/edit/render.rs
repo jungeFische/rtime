@@ -1,19 +1,20 @@
-use chrono::Timelike;
+use chrono::{Datelike, Local, NaiveDate, Timelike};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 use tui_input::Input;
 
 use crate::edit::TimeSegment;
+use crate::suggest::Suggestion;
 use crate::tui::state::App;
 use crate::tui::theme::Theme;
 
 use super::field::EditField;
 use super::session::{all_fields, EditSession};
-use super::widgets::FieldWidget;
+use super::widgets::{DescriptionCombo, FieldWidget, DESCRIPTION_HINTS};
 
 pub(crate) fn draw_edit_form(f: &mut Frame, app: &App, form_area: Rect, popup_anchor: Rect) {
     let Some(session) = &app.edit else {
@@ -105,6 +106,15 @@ pub(crate) fn draw_edit_form(f: &mut Frame, app: &App, form_area: Rect, popup_an
                     popup_anchor,
                     session.focus.label(),
                     &session.widget,
+                );
+            }
+            FieldWidget::DescriptionCombo(combo) => {
+                draw_description_popup(
+                    f,
+                    &app.theme,
+                    popup_anchor,
+                    combo,
+                    Local::now().date_naive(),
                 );
             }
             _ => {}
@@ -215,6 +225,12 @@ fn draw_focused_field(
             let line = Line::from(vec![label_span, Span::raw(tags), Span::raw(" ▾")]);
             f.render_widget(Paragraph::new(line), area);
         }
+        FieldWidget::DescriptionCombo(combo) => {
+            let current = combo.selected_text();
+            let display = if current.is_empty() { "(none)" } else { current };
+            let line = Line::from(vec![label_span, Span::raw(display.to_string()), Span::raw(" ▾")]);
+            f.render_widget(Paragraph::new(line), area);
+        }
     }
 }
 
@@ -319,6 +335,165 @@ fn draw_list_popup(
     };
     f.render_widget(
         Paragraph::new(Span::styled(footer_text, theme.muted)),
+        footer_area,
+    );
+}
+
+/// Longest account name shown next to a suggestion from another account.
+const OTHER_ACCOUNT_COLS: usize = 20;
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// "05.10." within the current year, "05.10.25" before it.
+fn format_last_used(date: NaiveDate, today: NaiveDate) -> String {
+    if date.year() == today.year() {
+        date.format("%d.%m.").to_string()
+    } else {
+        date.format("%d.%m.%y").to_string()
+    }
+}
+
+/// Dimmed details right of a suggestion: other account, last use, count.
+fn suggestion_meta(suggestion: &Suggestion, today: NaiveDate) -> String {
+    let mut parts = Vec::new();
+    if let Some(account) = &suggestion.other_account {
+        parts.push(truncate(account, OTHER_ACCOUNT_COLS));
+    }
+    if let Some(date) = suggestion.last_used {
+        parts.push(format_last_used(date, today));
+    }
+    if suggestion.count > 0 {
+        parts.push(format!("{}×", suggestion.count));
+    }
+    parts.join("  ")
+}
+
+/// Popup shown while the Description field is active: an input line on top,
+/// suggestions for the draft's account below.
+fn draw_description_popup(
+    f: &mut Frame,
+    theme: &Theme,
+    area: Rect,
+    combo: &DescriptionCombo,
+    today: NaiveDate,
+) {
+    let metas: Vec<String> = combo
+        .visible_suggestions()
+        .map(|s| suggestion_meta(s, today))
+        .collect();
+    let meta_cols = metas.iter().map(|m| m.chars().count()).max().unwrap_or(0);
+    let meta_gap = if meta_cols > 0 { 2 } else { 0 };
+    let longest_text = combo
+        .visible_suggestions()
+        .map(|s| s.text.chars().count())
+        .chain(std::iter::once(combo.input.value().chars().count()))
+        .max()
+        .unwrap_or(0);
+
+    // Borders, "▶ ", "★ ", text, gap, meta.
+    let wanted = (2 + 4 + longest_text + meta_gap + meta_cols) as u16;
+    let max_width = area.width.saturating_sub(4);
+    let min_width = (DESCRIPTION_HINTS.chars().count() as u16 + 2).min(max_width);
+    let width = wanted.clamp(min_width, max_width);
+    let rows = combo.visible.len().max(1) as u16;
+    let height = (rows + 4).clamp(5, area.height.saturating_sub(2).max(5));
+    let popup_area = centered_rect(width, height, area);
+
+    f.render_widget(Clear, popup_area);
+    let title = if combo.account.is_empty() {
+        " Description ".to_string()
+    } else {
+        format!(" Description — {} ", combo.account)
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(theme.border_focused);
+    let inner = block.inner(popup_area);
+    f.render_widget(block, popup_area);
+
+    let [input_area, list_area, footer_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    // Input line. The prefilled value looks selected because typing replaces it.
+    let input_selected = combo.cursor.is_none();
+    let [marker_area, text_area] =
+        Layout::horizontal([Constraint::Length(2), Constraint::Min(1)]).areas(input_area);
+    f.render_widget(
+        Paragraph::new(if input_selected { "▶ " } else { "  " }),
+        marker_area,
+    );
+    let value = combo.input.value();
+    let scroll = combo.input.visual_scroll(text_area.width.max(1) as usize);
+    let text = if value.is_empty() {
+        Paragraph::new(Span::styled("(none)", theme.muted))
+    } else {
+        let style = if combo.replace_on_type {
+            theme.selection
+        } else {
+            theme.text
+        };
+        Paragraph::new(Span::styled(value.to_string(), style)).scroll((0, scroll as u16))
+    };
+    f.render_widget(text, text_area);
+    if input_selected && text_area.height > 0 {
+        let x = text_area.x + (combo.input.visual_cursor().max(scroll) - scroll) as u16;
+        f.set_cursor_position((x, text_area.y));
+    }
+
+    if combo.visible.is_empty() {
+        let note = if combo.suggestions.is_empty() {
+            "  No descriptions used yet"
+        } else {
+            "  No matches — Enter keeps what you typed"
+        };
+        f.render_widget(Paragraph::new(Span::styled(note, theme.muted)), list_area);
+    } else {
+        let text_cols = (inner.width as usize)
+            .saturating_sub(4 + meta_gap + meta_cols)
+            .max(8);
+        let list_items: Vec<ListItem> = combo
+            .visible_suggestions()
+            .zip(&metas)
+            .enumerate()
+            .map(|(i, (suggestion, meta))| {
+                let prefix = if combo.cursor == Some(i) { "▶ " } else { "  " };
+                let star = if suggestion.favorite {
+                    Span::styled("★ ", theme.warn)
+                } else {
+                    Span::raw("  ")
+                };
+                let text = truncate(&suggestion.text, text_cols);
+                let mut spans = vec![Span::raw(prefix), star];
+                if meta.is_empty() {
+                    spans.push(Span::raw(text));
+                } else {
+                    // Right-aligned, so dates and counts line up in columns.
+                    spans.push(Span::raw(format!("{text:<text_cols$}")));
+                    spans.push(Span::raw(" ".repeat(meta_gap)));
+                    spans.push(Span::styled(format!("{meta:>meta_cols$}"), theme.muted));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+        let list = List::new(list_items).highlight_style(theme.selection);
+        let mut state = ListState::default().with_selected(combo.cursor);
+        f.render_stateful_widget(list, list_area, &mut state);
+    }
+
+    f.render_widget(
+        Paragraph::new(Span::styled(DESCRIPTION_HINTS, theme.muted)),
         footer_area,
     );
 }

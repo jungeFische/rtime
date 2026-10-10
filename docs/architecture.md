@@ -5,7 +5,9 @@
 ```
 src/
 ├── main.rs     Entry point: CLI parsing, YAML loading, mode dispatch
+├── config.rs   Optional user config file (description favorites), read-only
 ├── edit.rs     Edit widget helpers, metadata collection, entry defaults
+├── suggest.rs  Description history per account, suggestion ranking and search
 ├── editor.rs   External editor resolution and launch
 ├── model.rs    Shared data types and helpers
 ├── plain.rs    Plain text output renderer
@@ -25,9 +27,12 @@ main.rs
   ├── model.rs    (TimesheetFile, TimeEntry)
   ├── plain.rs    (evaluate)
   ├── watcher.rs  (FileWatch)
+  ├── config.rs   (config_path, FavoritesSource)
   └── tui/mod.rs  (run)
           │
           ├── edit.rs   (EditWidget helpers, last_entry_defaults, collect_entry_metadata)
+          ├── suggest.rs (collect_description_history, rank_suggestions, visible_suggestions)
+          ├── config.rs (Favorites::for_account)
           ├── editor.rs (spawn_editor, entry_line_in_file)
           ├── model.rs  (TimesheetFile, TimeEntry, format_hm)
           ├── edit/     (EditSession, FieldWidget, form render)
@@ -87,10 +92,22 @@ Shared utilities used by the TUI edit/creation overlay. Kept separate from `tui/
 | `default_new_entry(file, now)` | Builds a `TimeEntry` with creation-flow defaults (field values from `last_entry_defaults`, times from `default_entry_times_at`) |
 | `default_entry_times_at(now)` | Start/end strings: `now` rounded to nearest 15 minutes, end + 8 hours |
 | `seed_today_if_empty(file, today, now)` | Inserts one `default_new_entry` for `today` when `has_time_entries(file)` is false; returns whether seeding occurred |
-| `collect_entry_metadata(file)` | Scans all entries for unique tags, projects, accounts, descriptions |
-| `build_list_items(known, current)` | Builds sorted picker list with blank + custom value |
+| `collect_entry_metadata(file)` | Scans all entries for unique tags, projects, accounts, plus the description history from `suggest::collect_description_history` |
+| `build_list_items(known, current)` | Builds sorted picker list with blank + custom value (Project, Account) |
 | `parse_time_field(raw)` | Parses `HH:MM` with fallback warning |
 | `clamp_break_minutes` / `MAX_BREAK_MINUTES` | Break field bounds |
+
+---
+
+## `suggest.rs` and `config.rs` -- Description Suggestions
+
+The Description field (`FieldWidget::DescriptionCombo`) is a text input with suggestions instead of a list picker.
+
+- `suggest::collect_description_history(file)` keeps one `DescriptionUse` per account and description (case and surrounding whitespace ignored): latest spelling, last date, count. Nothing new is stored; the timesheet already pairs account, description, and date.
+- `suggest::rank_suggestions(history, favorites, account)` orders everything once per focus: favorites, then the account's own descriptions, then other accounts', newest first; each text appears once.
+- `suggest::visible_suggestions(ranked, query)` filters on every keystroke: with a query all matches (every word, any order, case-insensitive); without one the favorites plus `RECENT_LIMIT` own descriptions, falling back to other accounts' when the account has none.
+- `config::FavoritesSource` holds the path from `config_path()` (`RTIME_CONFIG` → `$XDG_CONFIG_HOME/rtime/config.yaml` → `~/.config/rtime/config.yaml`). `App::refresh_favorites()` re-reads it at startup and whenever the Description field gains focus; a broken file is reported once and the last good favorites stay. rtime never writes this file.
+- `Favorites::for_account(account)`: keys are account names; a trailing `*` makes a prefix pattern. Exact key first, then longer prefixes before shorter ones.
 
 ---
 
@@ -104,7 +121,7 @@ Uses `clap` derive to parse a single positional `file` argument plus the `--plai
 4. Call `edit::seed_today_if_empty(&mut file, today, now)` — when the file has no time entries, inserts one default entry for today (same helpers as the `n` creation flow)
 5. If `--plain`: call `plain::evaluate(&file)` (in-memory seed visible for that run only)
 6. Resolve the theme with `resolve_theme(cli.theme, env::var_os("RTIME_THEME"))` — flag beats env var beats `ThemeMode::Auto`; an unparseable env value warns and falls back
-7. Otherwise: call `tui::run(file, path, watch, seeded, theme)` (takes ownership since TUI holds mutable state; path is passed for editor/reload support; `watch` enables file watcher at startup; `seeded` persists today's default entry and selects it)
+7. Otherwise: call `tui::run(file, path, watch, seeded, theme, favorites)` (takes ownership since TUI holds mutable state; path is passed for editor/reload support; `watch` enables file watcher at startup; `seeded` persists today's default entry and selects it; `favorites` is a `FavoritesSource` for the config path resolved from the environment)
 
 ---
 
@@ -128,6 +145,7 @@ pub fn run(
     watch: bool,
     seeded: bool,
     theme_mode: ThemeMode,
+    favorites: FavoritesSource,
 ) -> io::Result<()>
 ```
 
@@ -169,7 +187,8 @@ struct App {
     all_tags: Vec<String>,
     all_projects: Vec<String>,
     all_accounts: Vec<String>,
-    all_descriptions: Vec<String>,
+    all_descriptions: Vec<DescriptionUse>, // per account: latest spelling, last date, count
+    favorites: FavoritesSource,     // optional config file, re-read on use
 
     // Editing
     edit: Option<EditSession>,
@@ -517,7 +536,9 @@ Press `n` or `Enter` on an entry row to open `EditSession` — a full-form panel
 - **Edit (`Enter`):** snapshots entry into `draft`; file unchanged until `Ctrl+S` or Enter on Tags.
 - **Save:** `EditSession::save()` applies draft, `App::persist()` writes YAML (write-through).
 - **Discard:** `Esc` removes creation draft or drops edit snapshot; double-Esc when modified.
-- **Quick actions:** `p` switch project (end live + new live entry), `u` undo delete.
+- **Esc on an active field:** `App::deactivate_edit_field()` — popup widgets (`FieldWidget::is_popup()`: Project, Account, Description, Tags) are rebuilt from the draft, so the choice made in the popup is dropped; in-place adjusters (times, break, billable) keep their value.
+- **Implicit activation:** `FieldWidget::activates_on(key)` decides which keys open a field without `Enter` (digits, arrows, `a`, `Space`; any typing on Description). An inactive field ignores all other keys.
+- **Quick actions:** `p` switch project (end live + new live entry with project and description cleared), `u` undo delete.
 
 `App::edit: Option<EditSession>` blocks file-watcher reload during editing. `persist()` skips write when an unacknowledged external disk change is pending.
 

@@ -9,6 +9,7 @@ use ratatui::{
     widgets::TableState,
 };
 
+use crate::config::FavoritesSource;
 use crate::edit::{clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date};
 use crate::editor;
 use crate::model::{
@@ -16,6 +17,7 @@ use crate::model::{
     EntryId, EntryValidation, TimeEntry, TimesheetFile, save_timesheet, validate_timesheet,
     validation_status_summary,
 };
+use crate::suggest::DescriptionUse;
 use crate::tui::theme::Theme;
 use crate::watcher::FileWatch;
 
@@ -370,7 +372,8 @@ pub(crate) struct App {
     pub(crate) all_tags: Vec<String>,
     pub(crate) all_projects: Vec<String>,
     pub(crate) all_accounts: Vec<String>,
-    pub(crate) all_descriptions: Vec<String>,
+    pub(crate) all_descriptions: Vec<DescriptionUse>,
+    pub(crate) favorites: FavoritesSource,
     // Editing
     pub(crate) edit: Option<EditSession>,
     pub(crate) undo_slot: Option<(NaiveDate, TimeEntry)>,
@@ -1120,6 +1123,26 @@ impl App {
         self.all_descriptions = all_descriptions;
     }
 
+    /// Re-read the favorites file so edits to it apply without a restart.
+    pub(crate) fn refresh_favorites(&mut self) {
+        if let Some(msg) = self.favorites.refresh() {
+            self.push_app_message(AppMessageKind::Warning, msg);
+        }
+    }
+
+    /// `Esc` on an active field. A popup picker (`Esc:Cancel`) drops what was
+    /// chosen in it; in-place adjusters (`Esc:Done`) keep their value.
+    pub(crate) fn deactivate_edit_field(&mut self) {
+        let Some(mut session) = self.edit.take() else {
+            return;
+        };
+        session.active = false;
+        if session.widget.is_popup() {
+            session.reload_widget(self);
+        }
+        self.edit = Some(session);
+    }
+
     pub(crate) fn cancel_edit(&mut self) {
         if let Some(mut session) = self.edit.take() {
             if session.modified && !session.discard_pending {
@@ -1270,7 +1293,10 @@ impl App {
         };
 
         let mut entry = clone_entry_for_new(&source, now, true);
+        // The new entry is about different work, so the old project and
+        // description would almost always be wrong.
         entry.project.clear();
+        entry.description.clear();
         self.file.days.entry(date).or_default().push(entry.clone());
         self.live_entry = Some(entry.id);
         self.refresh_metadata();
@@ -1864,6 +1890,7 @@ mod creation_flow_tests {
             all_projects: Vec::new(),
             all_accounts: Vec::new(),
             all_descriptions: Vec::new(),
+            favorites: crate::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -2172,6 +2199,7 @@ mod edit_session_tests {
             all_projects,
             all_accounts,
             all_descriptions,
+            favorites: crate::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -2303,6 +2331,7 @@ mod quick_action_tests {
             all_projects,
             all_accounts,
             all_descriptions,
+            favorites: crate::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -2336,6 +2365,17 @@ mod quick_action_tests {
             app.file.days[&live_date][live_idx].project, "",
             "switch_project should clear the cloned project"
         );
+    }
+
+    #[test]
+    fn switch_project_starts_without_the_old_description() {
+        let mut app = app_with_day(vec![completed("09:00", "12:00", "Old work")]);
+        app.switch_project();
+        let (live_date, live_idx) = app
+            .locate_entry(app.live_entry.expect("live entry"))
+            .expect("live entry in file");
+        assert_eq!(app.file.days[&live_date][live_idx].description, "");
+        assert_eq!(app.edit.as_ref().unwrap().draft.description, "");
     }
 
     /// Regression: after `switch_project` the edit session must point at the
@@ -2537,6 +2577,7 @@ mod sort_index_invariant_tests {
             all_projects,
             all_accounts,
             all_descriptions,
+            favorites: crate::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -2828,6 +2869,7 @@ mod accordion_tests {
             all_projects,
             all_accounts,
             all_descriptions,
+            favorites: crate::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
