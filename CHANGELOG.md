@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-10-10
+
+### Removed
+- **BREAKING:** the notes feature. Timesheets that still contain a top-level `notes:` section no longer load; delete that section before upgrading.
+
+### Added
+- Date filter for a month or an ISO week (`m` / `w`, `<` / `>` to step), an account filter, and filtered views marked in magenta.
+- Filter totals you can trust: `i` shows only one value (also on an entry row), and every filter state explains how to get out of it (`R` resets).
+- Account view (`g`): one row per account with total, billable and non-billable time, for billing a month.
+- Description field with search and suggestions: typing filters (any word order, case ignored), suggestions are ranked by account and recency, and per-account favorites come from the optional `~/.config/rtime/config.yaml`.
+
+### Changed
+- `p` (switch project) starts the new entry with an empty description.
+- `Esc` in the Project, Account and Tags pickers now cancels the choice made in them.
+
+### Fixed
+- The PuzzleTime push script skips entries without an account instead of booking them onto a guessed work item.
+- Plain mode prints `(no project)` / `(no account)` instead of empty parentheses.
+
 ## [0.5.0] - 2026-09-21
 
 ### Added
