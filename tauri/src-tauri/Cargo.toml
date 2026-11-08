@@ -1,0 +1,19 @@
+[package]
+name = "rtime-tauri"
+version = "0.1.0"
+description = "Experimental desktop front end for rtime"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Own workspace: built only from tauri/, never by `cargo` in the repository root.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+rtime-core = { path = "../../core" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+chrono = { version = "0.4", features = ["serde"] }

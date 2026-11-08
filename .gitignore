@@ -1,3 +1,9 @@
 /target
 testfiles
 *.pyc
+
+# Tauri app (tauri/)
+tauri/node_modules
+tauri/dist
+tauri/src-tauri/target
+tauri/src-tauri/gen
