@@ -2,23 +2,32 @@
 
 ## Module Architecture
 
+The crate has two halves. The **library** (`src/lib.rs`, imported as `rtime::…`) holds
+the timesheet model and everything a front end needs, with no terminal code. The
+**binary** (`src/main.rs` + `plain.rs` + `tui/`) is the CLI and TUI built on top of it.
+
 ```
 src/
-├── main.rs     Entry point: CLI parsing, YAML loading, mode dispatch
+├── lib.rs      Library root: declares the core modules below
 ├── config.rs   Optional user config file (description favorites), read-only
 ├── edit.rs     Edit widget helpers, metadata collection, entry defaults
-├── suggest.rs  Description history per account, suggestion ranking and search
 ├── editor.rs   External editor resolution and launch
+├── filter.rs   Filters (date range, billable, facets), FlatRow, day/account totals
 ├── model.rs    Shared data types and helpers
+├── suggest.rs  Description history per account, suggestion ranking and search
+├── watcher.rs  File modification time polling for auto-reload
+│
+├── main.rs     Binary entry point: CLI parsing, YAML loading, mode dispatch
 ├── plain.rs    Plain text output renderer
-├── tui/        Interactive terminal UI (ratatui)
-│   ├── mod.rs    Entry point (`run`), `App::new`
-│   ├── state.rs  App state, filters, editing, save/reload
-│   ├── input.rs  Event loop and key handling
-│   ├── draw.rs   All rendering
-│   └── theme.rs  Style roles and light/dark presets
-└── watcher.rs  File modification time polling for auto-reload
+└── tui/        Interactive terminal UI (ratatui)
+    ├── mod.rs    Entry point (`run`), `App::new`
+    ├── state.rs  App state, sidebar, editing, save/reload
+    ├── input.rs  Event loop and key handling
+    ├── draw.rs   All rendering
+    └── theme.rs  Style roles and light/dark presets
 ```
+
+Library modules never reference `plain.rs` or `tui/`; the binary uses them through `rtime::…` paths.
 
 ### Dependency graph
 
@@ -36,7 +45,8 @@ main.rs
           ├── editor.rs (spawn_editor, entry_line_in_file)
           ├── model.rs  (TimesheetFile, TimeEntry, format_hm)
           ├── edit/     (EditSession, FieldWidget, form render)
-          ├── state.rs  (App, filters, recompute)
+          ├── filter.rs (Filters, flatten, day_summaries, account_summaries)
+          ├── state.rs  (App, sidebar, recompute)
           ├── input.rs  (run_loop, handle_edit_key)
           ├── draw.rs   (draw, draw_edit_form)
           ├── theme.rs  (Theme, ThemeMode)
@@ -158,14 +168,14 @@ struct App {
     file: TimesheetFile,            // parsed data (replaced on reload)
     path: PathBuf,                  // file path for editor and reload
 
-    // Filter state
-    date_filter: DateFilter,        // All | Month | Week | Today
-    filter_month: NaiveDate,        // first day of the month shown by Month
-    filter_week: NaiveDate,         // Monday of the week shown by Week
-    active_tags: BTreeSet<String>,
-    active_projects: BTreeSet<String>,
-    active_accounts: BTreeSet<String>,
-    billable_filter: BillableFilter, // All | Billable | NonBillable
+    // Filter state (rtime::filter::Filters)
+    filters: Filters {
+        date: DateFilter,           // All | Month | Week | Today
+        month: NaiveDate,           // first day of the month shown by Month
+        week: NaiveDate,            // Monday of the week shown by Week
+        accounts, projects, tags: BTreeSet<String>,  // active facet values
+        billable: BillableFilter,   // All | Billable | NonBillable
+    },
 
     // UI state
     theme: Theme,                   // style roles, built once from ThemeMode
@@ -229,29 +239,29 @@ User toggles filter / changes date range
         v
 toggle_current_filter(), isolate_current_filter(), set_month_filter() /
 set_week_filter() / step_period(), cycle_billable(), reset_filters(),
-or direct date_filter assignment
+or direct filters.date assignment
         │
         v
 recompute()
    ├── normalize_entry_order():
    │     Sort each day's entries by start time; remap live_entry, edit, and undo indices
    │
-   ├── Build filtered_rows:
+   ├── filtered_rows = filter::flatten(file, filters, today, live):
    │     For each (date, entries) in file.days:
-   │       ├── date_matches_filter() (All / Month / Week / Today)
-   │       └── For each entry: matches_entry() checks:
-   │             ├── billable_filter.matches(entry.billable)
-   │             ├── account in active_accounts? (blank account = NO_VALUE)
-   │             ├── project in active_projects? (blank project = NO_VALUE)
-   │             └── any tag in active_tags? (entries with no tags always pass)
-   │
-   ├── rebuild_account_summaries():
-   │     Group filtered_rows by account -> Vec<AccountSummary> (blank account last),
-   │     clamp account_table_state
+   │       ├── Filters::matches_date() (All / Month / Week / Today)
+   │       └── For each entry: Filters::matches_entry() checks:
+   │             ├── billable.matches(entry.billable)
+   │             ├── account in accounts? (blank account = NO_VALUE)
+   │             ├── project in projects? (blank project = NO_VALUE)
+   │             └── any tag in tags? (no tags = NO_VALUE)
    │
    ├── rebuild_day_summaries():
-   │     Group filtered_rows by date -> Vec<DaySummary>
+   │     filter::day_summaries(filtered_rows) -> Vec<DaySummary>
    │     Each summary: date, entry_count, total_minutes, billable_minutes, projects
+   │
+   ├── rebuild_account_summaries():
+   │     filter::account_summaries(filtered_rows) -> Vec<AccountSummary> (blank account last),
+   │     clamp account_table_state
    │
    ├── rebuild_display_rows():
    │     For each DaySummary (newest-first or oldest-first per newest_first):
@@ -268,7 +278,7 @@ recompute()
          Ensure collapsed_table_state stays within bounds
 ```
 
-`matches_entry()` facet logic: accounts, projects and tags are **facets** (`Facet::{Account, Project, Tag}`). A blank account or project, or an entry without tags, is matched against `NO_VALUE` (the empty string) in the facet's active set, which the sidebar shows as `(no account)` / `(no project)` / `(no tags)` — only when such entries exist. Entries with tags must have at least one tag in `active_tags`. `NO_VALUE` never enters the `all_*` name lists, because those also feed the editor's pickers; `all_active(names)` builds a fully enabled set including it, and `sync_active()` leaves it as the user set it.
+`Filters::matches_entry()` facet logic (in `filter.rs`): accounts, projects and tags are **facets** (`Facet::{Account, Project, Tag}`). A blank account or project, or an entry without tags, is matched against `NO_VALUE` (the empty string) in the facet's active set, which the sidebar shows as `(no account)` / `(no project)` / `(no tags)` — only when such entries exist. Entries with tags must have at least one tag in `filters.tags`. `NO_VALUE` never enters the `all_*` name lists, because those also feed the editor's pickers; `all_active(names)` builds a fully enabled set including it, and `sync_active()` leaves it as the user set it.
 
 All sections are ANDed; within a checkbox section the active values are ORed. Every derived view (day summaries, summary bar totals, validation "hidden" count) reads `filtered_rows`, so the totals always match what the filters show.
 
@@ -557,12 +567,12 @@ See [usage.md](usage.md) for keybindings.
 ### Adding a new filter
 
 1. Add a variant to `FilterKind` enum in `state.rs`
-2. Add state fields to `App` struct (and to every `App { … }` test fixture)
+2. Add the state to `Filters` in `filter.rs` (and its default to `Filters::new`)
 3. Add items in `build_filter_items()`, with a `restricting` heading when the section narrows the view
 4. Handle the new kind in `toggle_current_filter()`; a new per-entry value filter is best added as a `Facet` variant, which gets the sidebar section, `i`, `R` and the badge for free
-5. Add the filter check in `matches_entry()` (or `date_matches_filter()` for date ranges)
+5. Add the filter check in `Filters::matches_entry()` (or `Filters::matches_date()` for date ranges)
 6. Describe it in `filter_summary()` so the filtered badge and `FILTERED` marker pick it up
-7. Carry it through `ReloadContext` and, for name lists, `refresh_metadata()`
+7. For name lists, carry new names through `refresh_metadata()` and `restore_reload_context()` (the rest of `Filters` is restored as a whole)
 
 ### Adding a new panel
 

@@ -7,9 +7,10 @@ use ratatui::{
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
 };
 
-use crate::watcher::WatchEvent;
+use rtime::filter::DateFilter;
+use rtime::watcher::WatchEvent;
 
-use super::{edit::EditField, App, AppMessageKind, DateFilter, DisplayRow, Panel, draw};
+use super::{edit::EditField, App, AppMessageKind, DisplayRow, Panel, draw};
 
 pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
     const POLL_MS: u64 = 200;
@@ -139,13 +140,13 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                 },
 
                 KeyCode::Char('a') => {
-                    app.date_filter = DateFilter::All;
+                    app.filters.date = DateFilter::All;
                     app.recompute();
                 }
                 KeyCode::Char('m') => app.set_month_filter(Local::now().date_naive()),
                 KeyCode::Char('w') => app.set_week_filter(Local::now().date_naive()),
                 KeyCode::Char('d') => {
-                    app.date_filter = DateFilter::Today;
+                    app.filters.date = DateFilter::Today;
                     app.recompute();
                 }
                 KeyCode::Char('<') => app.step_period(-1),
@@ -398,10 +399,11 @@ mod edit_navigation_tests {
     use chrono::NaiveDate;
     use ratatui::widgets::TableState;
 
-    use crate::model::{TimeEntry, TimesheetFile};
+    use rtime::filter::Filters;
+    use rtime::model::{TimeEntry, TimesheetFile};
     use crate::tui::edit::{EditField, FieldWidget};
     use crate::tui::theme::Theme;
-    use crate::watcher::FileWatch;
+    use rtime::watcher::FileWatch;
 
     use super::*;
 
@@ -412,7 +414,7 @@ mod edit_navigation_tests {
 
     fn sample_entry() -> TimeEntry {
         TimeEntry {
-            id: crate::model::EntryId::fresh(),
+            id: rtime::model::EntryId::fresh(),
             project: "Alpha".into(),
             account: "A".into(),
             start: "09:00".into(),
@@ -445,18 +447,12 @@ mod edit_navigation_tests {
             }],
         );
         let (all_tags, all_projects, all_accounts, all_descriptions) =
-            crate::edit::collect_entry_metadata(&file);
+            rtime::edit::collect_entry_metadata(&file);
         let temp_path = std::env::temp_dir().join("rtime_input_nav_test.yaml");
         let mut app = App {
             file,
             path: temp_path.clone(),
-            date_filter: DateFilter::All,
-            filter_month: chrono::NaiveDate::default(),
-            filter_week: crate::tui::state::week_start(chrono::NaiveDate::default()),
-            active_tags: crate::tui::state::all_active(&all_tags),
-            active_projects: crate::tui::state::all_active(&all_projects),
-            active_accounts: crate::tui::state::all_active(&all_accounts),
-            billable_filter: crate::tui::state::BillableFilter::All,
+            filters: Filters::new(chrono::NaiveDate::default(), &all_accounts, &all_projects, &all_tags),
             theme: Theme::default(),
             focus: Panel::Entries,
             filter_cursor: 0,
@@ -476,7 +472,7 @@ mod edit_navigation_tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            favorites: crate::config::FavoritesSource::default(),
+            favorites: rtime::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -707,8 +703,8 @@ mod edit_navigation_tests {
 mod description_picker_tests {
     use chrono::{Duration, NaiveDate};
 
-    use crate::config::{Favorites, FavoritesSource};
-    use crate::model::{EntryId, TimeEntry};
+    use rtime::config::{Favorites, FavoritesSource};
+    use rtime::model::{EntryId, TimeEntry};
     use crate::tui::edit::widgets::DescriptionCombo;
     use crate::tui::edit::{EditField, FieldWidget};
 

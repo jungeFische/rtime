@@ -24,7 +24,6 @@ struct ConfigFile {
 pub struct Favorites(BTreeMap<String, Vec<String>>);
 
 impl Favorites {
-    #[cfg(test)]
     pub fn from_pairs(pairs: &[(&str, &[&str])]) -> Self {
         Self(
             pairs
@@ -108,7 +107,6 @@ impl FavoritesSource {
         }
     }
 
-    #[cfg(test)]
     pub fn fixed(favorites: Favorites) -> Self {
         Self {
             favorites,
