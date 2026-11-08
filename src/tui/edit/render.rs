@@ -7,8 +7,8 @@ use ratatui::{
 };
 use tui_input::Input;
 
-use crate::edit::TimeSegment;
-use crate::suggest::Suggestion;
+use rtime::edit::TimeSegment;
+use rtime::suggest::Suggestion;
 use crate::tui::state::App;
 use crate::tui::theme::Theme;
 

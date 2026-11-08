@@ -6,7 +6,7 @@ use ratatui::{
     widgets::{Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table},
 };
 
-use crate::model::format_hm;
+use rtime::model::format_hm;
 use crate::tui::state::FilterKind;
 use crate::tui::edit::{form_hints, render::draw_edit_form, EDIT_FORM_HEIGHT};
 
@@ -617,10 +617,11 @@ mod tests {
     use ratatui::style::Color;
     use ratatui::widgets::TableState;
 
-    use crate::model::{EntryId, TimeEntry, TimesheetFile};
-    use crate::tui::state::{AppMessage, DateFilter};
+    use rtime::model::{EntryId, TimeEntry, TimesheetFile};
+    use crate::tui::state::AppMessage;
+    use rtime::filter::Filters;
     use crate::tui::{AppMessageKind, MESSAGES_VIEWPORT_LINES, ThemeMode};
-    use crate::watcher::FileWatch;
+    use rtime::watcher::FileWatch;
 
     use super::*;
 
@@ -662,17 +663,11 @@ mod tests {
         );
 
         let (all_tags, all_projects, all_accounts, all_descriptions) =
-            crate::edit::collect_entry_metadata(&file);
+            rtime::edit::collect_entry_metadata(&file);
         let mut app = App {
             file,
             path: std::env::temp_dir().join("rtime_draw_test.yaml"),
-            date_filter: DateFilter::All,
-            filter_month: chrono::NaiveDate::default(),
-            filter_week: crate::tui::state::week_start(chrono::NaiveDate::default()),
-            active_tags: crate::tui::state::all_active(&all_tags),
-            active_projects: crate::tui::state::all_active(&all_projects),
-            active_accounts: crate::tui::state::all_active(&all_accounts),
-            billable_filter: crate::tui::state::BillableFilter::All,
+            filters: Filters::new(chrono::NaiveDate::default(), &all_accounts, &all_projects, &all_tags),
             theme: Theme::new(mode),
             focus: Panel::Entries,
             filter_cursor: 0,
@@ -692,7 +687,7 @@ mod tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            favorites: crate::config::FavoritesSource::default(),
+            favorites: rtime::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: true,
@@ -779,7 +774,7 @@ mod tests {
 
     #[test]
     fn description_picker_shows_favorites_and_where_suggestions_come_from() {
-        use crate::config::{Favorites, FavoritesSource};
+        use rtime::config::{Favorites, FavoritesSource};
         let mut app = sample_app(ThemeMode::Auto);
         app.file.days.insert(
             DATE - chrono::Duration::days(1),

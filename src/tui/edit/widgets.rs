@@ -8,11 +8,11 @@ use ratatui::{
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 
-use crate::edit::{
+use rtime::edit::{
     self, apply_pending_tag_add, build_list_items, ordered_selected_tags, parse_time_field,
     TimeSegment,
 };
-use crate::suggest::{self, Suggestion};
+use rtime::suggest::{self, Suggestion};
 
 use super::field::EditField;
 
@@ -150,7 +150,7 @@ impl DescriptionCombo {
 impl FieldWidget {
     pub(crate) fn for_field(
         field: EditField,
-        entry: &crate::model::TimeEntry,
+        entry: &rtime::model::TimeEntry,
         app: &crate::tui::state::App,
         date_str: &str,
         is_live: bool,
@@ -655,7 +655,7 @@ fn handle_tag_key(
 
 pub(crate) fn apply_payload(
     field: EditField,
-    entry: &mut crate::model::TimeEntry,
+    entry: &mut rtime::model::TimeEntry,
     payload: CommitPayload,
 ) -> Result<(), String> {
     match payload {

@@ -11,10 +11,11 @@ use ratatui::crossterm::{
 };
 use ratatui::widgets::TableState;
 
-use crate::config::FavoritesSource;
-use crate::edit::collect_entry_metadata;
-use crate::model::TimesheetFile;
-use crate::watcher::FileWatch;
+use rtime::config::FavoritesSource;
+use rtime::edit::collect_entry_metadata;
+use rtime::filter::Filters;
+use rtime::model::TimesheetFile;
+use rtime::watcher::FileWatch;
 
 pub(crate) mod draw;
 pub(crate) mod edit;
@@ -24,9 +25,8 @@ pub(crate) mod theme;
 
 pub(crate) use edit::FieldWidget;
 pub(crate) use state::{
-    App, AppMessageKind, DateFilter, DisplayRow, flatten_message_log, MESSAGES_PANEL_HEIGHT,
+    App, AppMessageKind, DisplayRow, flatten_message_log, MESSAGES_PANEL_HEIGHT,
     MESSAGES_VIEWPORT_LINES, Panel,
-    all_active, month_start, week_start, BillableFilter,
 };
 pub(crate) use theme::{Theme, ThemeMode};
 
@@ -47,13 +47,7 @@ impl App {
         let mut app = App {
             file,
             path,
-            date_filter: DateFilter::All,
-            filter_month: month_start(today),
-            filter_week: week_start(today),
-            active_tags: all_active(&all_tags),
-            active_projects: all_active(&all_projects),
-            active_accounts: all_active(&all_accounts),
-            billable_filter: BillableFilter::All,
+            filters: Filters::new(today, &all_accounts, &all_projects, &all_tags),
             theme: Theme::new(theme_mode),
             focus: Panel::Entries,
             filter_cursor: 0,
@@ -132,7 +126,7 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use crate::model::TimesheetFile;
+    use rtime::model::TimesheetFile;
 
     use super::*;
 
@@ -143,7 +137,7 @@ mod tests {
             days: Default::default(),
         };
         let now = Local::now().time();
-        crate::edit::seed_today_if_empty(&mut file, today, now);
+        rtime::edit::seed_today_if_empty(&mut file, today, now);
 
         // Use a temp path: App::new persists the seed to disk.
         let path = std::env::temp_dir().join("rtime_seed_persist_test.yaml");

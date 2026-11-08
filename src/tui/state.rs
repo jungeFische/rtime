@@ -1,56 +1,33 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, Local, NaiveDate, Timelike};
+use chrono::{Datelike, Local, NaiveDate};
 use ratatui::{
     DefaultTerminal,
     widgets::TableState,
 };
 
-use crate::config::FavoritesSource;
-use crate::edit::{clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date};
-use crate::editor;
-use crate::model::{
+use rtime::config::FavoritesSource;
+use rtime::edit::{clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date};
+use rtime::editor;
+use rtime::filter::{
+    account_summaries, all_active, day_summaries, flatten, month_start, sync_active, week_start,
+    AccountSummary, BillableFilter, DateFilter, DaySummary, Filters, FlatRow, NO_VALUE,
+};
+use rtime::model::{
     collect_overlap_warnings, sort_timesheet_by_start,
     EntryId, EntryValidation, TimeEntry, TimesheetFile, save_timesheet, validate_timesheet,
     validation_status_summary,
 };
-use crate::suggest::DescriptionUse;
+use rtime::suggest::DescriptionUse;
 use crate::tui::theme::Theme;
-use crate::watcher::FileWatch;
+use rtime::watcher::FileWatch;
 
 // ---------------------------------------------------------------------------
 // Enums & small types
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DateFilter {
-    All,
-    /// The month starting at `App::filter_month`.
-    Month,
-    /// The Monday-to-Sunday week starting at `App::filter_week`.
-    Week,
-    Today,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BillableFilter {
-    All,
-    Billable,
-    NonBillable,
-}
-
-impl BillableFilter {
-    fn matches(self, billable: bool) -> bool {
-        match self {
-            Self::All => true,
-            Self::Billable => billable,
-            Self::NonBillable => !billable,
-        }
-    }
-}
 
 /// A checkbox section of the sidebar that filters entries by one of their values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,44 +70,10 @@ impl Facet {
     }
 }
 
-/// Member of a facet's active set that stands for "no value". It is never part of
-/// the `all_*` name lists (those also feed the editor's pickers); the sidebar only
-/// offers it when some entry actually lacks the value.
-pub(crate) const NO_VALUE: &str = "";
-
-/// Active set with every name enabled, including [`NO_VALUE`].
-pub(crate) fn all_active(names: &[String]) -> BTreeSet<String> {
-    names
-        .iter()
-        .cloned()
-        .chain(std::iter::once(NO_VALUE.to_string()))
-        .collect()
-}
-
-/// First day of the month containing `date`.
-pub(crate) fn month_start(date: NaiveDate) -> NaiveDate {
-    date.with_day(1).expect("day 1 exists in every month")
-}
-
-/// Monday of the week containing `date`.
-pub(crate) fn week_start(date: NaiveDate) -> NaiveDate {
-    date - chrono::Duration::days(date.weekday().num_days_from_monday() as i64)
-}
-
 fn toggle_member(set: &mut BTreeSet<String>, name: String) {
     if !set.remove(&name) {
         set.insert(name);
     }
-}
-
-/// Carry a section's active set over to a freshly collected name list: names not
-/// in `known` are enabled, names that disappeared are dropped. [`NO_VALUE`] is
-/// left as the user set it.
-fn sync_active(active: &mut BTreeSet<String>, known: &[String], current: &[String]) {
-    for name in current.iter().filter(|n| !known.contains(n)) {
-        active.insert(name.clone());
-    }
-    active.retain(|n| n == NO_VALUE || current.contains(n));
 }
 
 fn active_count(active: &BTreeSet<String>, names: &[String]) -> usize {
@@ -144,39 +87,6 @@ pub(crate) enum Panel {
     Messages,
 }
 
-
-pub(crate) struct FlatRow {
-    pub(crate) date: NaiveDate,
-    pub(crate) entry_index: usize,
-    pub(crate) project: String,
-    pub(crate) account: String,
-    pub(crate) start: String,
-    pub(crate) end_time: String,
-    pub(crate) net_minutes: i64,
-    pub(crate) break_mins: u32,
-    pub(crate) billable: bool,
-    pub(crate) description: String,
-    pub(crate) tags: Vec<String>,
-}
-
-pub(crate) struct DaySummary {
-    pub(crate) date: NaiveDate,
-    pub(crate) entry_count: usize,
-    pub(crate) total_minutes: i64,
-    pub(crate) break_minutes: i64,
-    pub(crate) billable_minutes: i64,
-    pub(crate) projects: String,
-}
-
-/// One row of the account view: the filtered entries of one account.
-pub(crate) struct AccountSummary {
-    /// [`NO_VALUE`] for entries without an account.
-    pub(crate) account: String,
-    pub(crate) entry_count: usize,
-    pub(crate) total_minutes: i64,
-    pub(crate) billable_minutes: i64,
-    pub(crate) projects: String,
-}
 
 /// A visual row in the collapsed table — either a day header or a child entry.
 #[derive(Clone)]
@@ -223,13 +133,7 @@ pub(crate) enum FilterKind {
 use super::edit::{EditField, EditSession};
 
 struct ReloadContext {
-    date_filter: DateFilter,
-    filter_month: NaiveDate,
-    filter_week: NaiveDate,
-    active_tags: BTreeSet<String>,
-    active_projects: BTreeSet<String>,
-    active_accounts: BTreeSet<String>,
-    billable_filter: BillableFilter,
+    filters: Filters,
     known_tags: BTreeSet<String>,
     known_projects: BTreeSet<String>,
     known_accounts: BTreeSet<String>,
@@ -338,16 +242,7 @@ fn validation_indicator_text(base: &str, total_invalid: usize, visible_invalid: 
 pub(crate) struct App {
     pub(crate) file: TimesheetFile,
     pub(crate) path: PathBuf,
-    // Filters
-    pub(crate) date_filter: DateFilter,
-    /// First day of the month shown by `DateFilter::Month`.
-    pub(crate) filter_month: NaiveDate,
-    /// Monday of the week shown by `DateFilter::Week`.
-    pub(crate) filter_week: NaiveDate,
-    pub(crate) active_tags: BTreeSet<String>,
-    pub(crate) active_projects: BTreeSet<String>,
-    pub(crate) active_accounts: BTreeSet<String>,
-    pub(crate) billable_filter: BillableFilter,
+    pub(crate) filters: Filters,
     // UI
     pub(crate) theme: Theme,
     pub(crate) focus: Panel,
@@ -412,43 +307,8 @@ impl App {
         self.normalize_entry_order();
         let today = Local::now().date_naive();
 
-        self.filtered_rows.clear();
-        for (date, entries) in &self.file.days {
-            if !self.date_matches_filter_on(*date, today) {
-                continue;
-            }
-            for (entry_index, entry) in entries.iter().enumerate() {
-                if !self.matches_entry(entry) {
-                    continue;
-                }
-                let is_live = self.live_entry == Some(entry.id);
-                let (end_time, net_minutes) = if is_live {
-                    let now = Local::now().time();
-                    let end_str = format!("{:02}:{:02}", now.hour(), now.minute());
-                    let mins = entry.net_minutes_until(now).unwrap_or(0);
-                    (end_str, mins)
-                } else {
-                    let end_str = entry
-                        .end_time
-                        .clone()
-                        .unwrap_or_else(|| "live".to_string());
-                    (end_str, entry.net_minutes().unwrap_or(0))
-                };
-                self.filtered_rows.push(FlatRow {
-                    date: *date,
-                    entry_index,
-                    project: entry.project.clone(),
-                    account: entry.account.clone(),
-                    start: entry.start.clone(),
-                    end_time,
-                    net_minutes,
-                    break_mins: entry.break_mins,
-                    billable: entry.billable,
-                    description: entry.description.clone(),
-                    tags: entry.tags.clone(),
-                });
-            }
-        }
+        let live = self.live_entry.map(|id| (id, Local::now().time()));
+        self.filtered_rows = flatten(&self.file, &self.filters, today, live);
 
         self.rebuild_day_summaries();
         self.rebuild_account_summaries();
@@ -583,62 +443,13 @@ impl App {
     }
 
     fn rebuild_day_summaries(&mut self) {
-        let mut by_date: BTreeMap<NaiveDate, (usize, i64, i64, i64, BTreeSet<String>)> =
-            BTreeMap::new();
-        for row in &self.filtered_rows {
-            let e = by_date.entry(row.date).or_default();
-            e.0 += 1;
-            e.1 += row.net_minutes;
-            e.2 += row.break_mins as i64;
-            if row.billable {
-                e.3 += row.net_minutes;
-            }
-            e.4.insert(row.project.clone());
-        }
-        self.day_summaries = by_date
-            .into_iter()
-            .map(|(date, (count, total, break_mins, bill, projs))| DaySummary {
-                date,
-                entry_count: count,
-                total_minutes: total,
-                break_minutes: break_mins,
-                billable_minutes: bill,
-                projects: projs.into_iter().collect::<Vec<_>>().join(", "),
-            })
-            .collect();
+        self.day_summaries = day_summaries(&self.filtered_rows);
     }
 
     /// Group `filtered_rows` by account, by name with entries lacking an account
     /// last, and keep the account view's selection in range.
     fn rebuild_account_summaries(&mut self) {
-        let mut by_account: BTreeMap<String, (usize, i64, i64, BTreeSet<String>)> =
-            BTreeMap::new();
-        for row in &self.filtered_rows {
-            let e = by_account.entry(row.account.clone()).or_default();
-            e.0 += 1;
-            e.1 += row.net_minutes;
-            if row.billable {
-                e.2 += row.net_minutes;
-            }
-            if !row.project.is_empty() {
-                e.3.insert(row.project.clone());
-            }
-        }
-        let mut summaries: Vec<AccountSummary> = by_account
-            .into_iter()
-            .map(|(account, (count, total, bill, projs))| AccountSummary {
-                account,
-                entry_count: count,
-                total_minutes: total,
-                billable_minutes: bill,
-                projects: projs.into_iter().collect::<Vec<_>>().join(", "),
-            })
-            .collect();
-        // The empty name sorts first in the map; "(no account)" belongs at the end.
-        if summaries.first().is_some_and(|s| s.account == NO_VALUE) {
-            summaries.rotate_left(1);
-        }
-        self.account_summaries = summaries;
+        self.account_summaries = account_summaries(&self.filtered_rows);
 
         let len = self.account_summaries.len();
         let sel = match self.account_table_state.selected() {
@@ -739,24 +550,6 @@ impl App {
             }
         } else if !self.display_rows.is_empty() {
             self.collapsed_table_state.select(Some(0));
-        }
-    }
-
-    /// Blank accounts and projects, and entries without tags, are matched against
-    /// [`NO_VALUE`], so "only ACME" really excludes entries that have no account.
-    fn matches_entry(&self, entry: &TimeEntry) -> bool {
-        if !self.billable_filter.matches(entry.billable) {
-            return false;
-        }
-        if !self.active_accounts.contains(&entry.account)
-            || !self.active_projects.contains(&entry.project)
-        {
-            return false;
-        }
-        if entry.tags.is_empty() {
-            self.active_tags.contains(NO_VALUE)
-        } else {
-            entry.tags.iter().any(|t| self.active_tags.contains(t))
         }
     }
 
@@ -862,17 +655,17 @@ impl App {
 
     pub(crate) fn facet_active(&self, facet: Facet) -> &BTreeSet<String> {
         match facet {
-            Facet::Account => &self.active_accounts,
-            Facet::Project => &self.active_projects,
-            Facet::Tag => &self.active_tags,
+            Facet::Account => &self.filters.accounts,
+            Facet::Project => &self.filters.projects,
+            Facet::Tag => &self.filters.tags,
         }
     }
 
     fn facet_active_mut(&mut self, facet: Facet) -> &mut BTreeSet<String> {
         match facet {
-            Facet::Account => &mut self.active_accounts,
-            Facet::Project => &mut self.active_projects,
-            Facet::Tag => &mut self.active_tags,
+            Facet::Account => &mut self.filters.accounts,
+            Facet::Project => &mut self.filters.projects,
+            Facet::Tag => &mut self.filters.tags,
         }
     }
 
@@ -917,20 +710,20 @@ impl App {
 
         items.push(FilterItem::label(
             " Date Range",
-            self.date_filter != DateFilter::All,
+            self.filters.date != DateFilter::All,
         ));
         let week_label = format!(
             "KW {} ({})",
-            self.filter_week.iso_week().week(),
-            self.filter_week.format("%d.%m.")
+            self.filters.week.iso_week().week(),
+            self.filters.week.format("%d.%m.")
         );
         for (df, label) in [
             (DateFilter::All, "All".to_string()),
-            (DateFilter::Month, self.filter_month.format("%b %Y").to_string()),
+            (DateFilter::Month, self.filters.month.format("%b %Y").to_string()),
             (DateFilter::Week, week_label),
             (DateFilter::Today, "Today".to_string()),
         ] {
-            let marker = if self.date_filter == df { "◉" } else { "○" };
+            let marker = if self.filters.date == df { "◉" } else { "○" };
             items.push(FilterItem::option(
                 format!("  {marker} {label}"),
                 FilterKind::DateRadio(df),
@@ -940,14 +733,14 @@ impl App {
         items.push(FilterItem::label("", false));
         items.push(FilterItem::label(
             " Billable",
-            self.billable_filter != BillableFilter::All,
+            self.filters.billable != BillableFilter::All,
         ));
         for (bf, label) in [
             (BillableFilter::All, "All"),
             (BillableFilter::Billable, "Billable"),
             (BillableFilter::NonBillable, "Non-billable"),
         ] {
-            let marker = if self.billable_filter == bf { "◉" } else { "○" };
+            let marker = if self.filters.billable == bf { "◉" } else { "○" };
             items.push(FilterItem::option(
                 format!("  {marker} {label}"),
                 FilterKind::BillableRadio(bf),
@@ -999,7 +792,7 @@ impl App {
         if let Some(FilterKind::DateRadio(df @ (DateFilter::Month | DateFilter::Week))) =
             self.current_filter_kind()
         {
-            self.date_filter = df;
+            self.filters.date = df;
             self.step_period(delta);
         }
     }
@@ -1010,8 +803,8 @@ impl App {
         };
         match kind {
             FilterKind::Label => return,
-            FilterKind::DateRadio(df) => self.date_filter = df,
-            FilterKind::BillableRadio(bf) => self.billable_filter = bf,
+            FilterKind::DateRadio(df) => self.filters.date = df,
+            FilterKind::BillableRadio(bf) => self.filters.billable = bf,
             FilterKind::Value(facet, name) => toggle_member(self.facet_active_mut(facet), name),
         }
         self.recompute();
@@ -1081,7 +874,7 @@ impl App {
         let Some(account) = self.selected_account() else {
             return;
         };
-        self.active_accounts = BTreeSet::from([account]);
+        self.filters.accounts = BTreeSet::from([account]);
         self.group_by_account = false;
         self.recompute();
         self.collapsed_table_state
@@ -1101,8 +894,8 @@ impl App {
 
     /// Clear every filter: all dates, billable and non-billable, every value.
     pub(crate) fn reset_filters(&mut self) {
-        self.date_filter = DateFilter::All;
-        self.billable_filter = BillableFilter::All;
+        self.filters.date = DateFilter::All;
+        self.filters.billable = BillableFilter::All;
         for facet in Facet::ALL {
             *self.facet_active_mut(facet) = all_active(self.facet_all(facet));
         }
@@ -1114,9 +907,9 @@ impl App {
             collect_entry_metadata(&self.file);
         // Only auto-enable names that are brand-new; preserve the user's filter
         // choices, and drop active names that no longer exist.
-        sync_active(&mut self.active_tags, &self.all_tags, &all_tags);
-        sync_active(&mut self.active_projects, &self.all_projects, &all_projects);
-        sync_active(&mut self.active_accounts, &self.all_accounts, &all_accounts);
+        sync_active(&mut self.filters.tags, &self.all_tags, &all_tags);
+        sync_active(&mut self.filters.projects, &self.all_projects, &all_projects);
+        sync_active(&mut self.filters.accounts, &self.all_accounts, &all_accounts);
         self.all_tags = all_tags;
         self.all_projects = all_projects;
         self.all_accounts = all_accounts;
@@ -1363,26 +1156,17 @@ impl App {
         self.live_entry = None;
     }
 
-    fn date_matches_filter_on(&self, date: NaiveDate, today: NaiveDate) -> bool {
-        match self.date_filter {
-            DateFilter::All => true,
-            DateFilter::Today => date == today,
-            DateFilter::Month => month_start(date) == self.filter_month,
-            DateFilter::Week => week_start(date) == self.filter_week,
-        }
-    }
-
     // -- Date range and billable shortcuts -----------------------------------
 
     pub(crate) fn set_month_filter(&mut self, date: NaiveDate) {
-        self.date_filter = DateFilter::Month;
-        self.filter_month = month_start(date);
+        self.filters.date = DateFilter::Month;
+        self.filters.month = month_start(date);
         self.recompute();
     }
 
     pub(crate) fn set_week_filter(&mut self, date: NaiveDate) {
-        self.date_filter = DateFilter::Week;
-        self.filter_week = week_start(date);
+        self.filters.date = DateFilter::Week;
+        self.filters.week = week_start(date);
         self.recompute();
     }
 
@@ -1390,23 +1174,23 @@ impl App {
     /// steppable range active (All, Today) this switches to the month filter
     /// and steps from the remembered month.
     pub(crate) fn step_period(&mut self, delta: i32) {
-        if self.date_filter == DateFilter::Week {
-            self.set_week_filter(self.filter_week + chrono::Duration::weeks(delta as i64));
+        if self.filters.date == DateFilter::Week {
+            self.set_week_filter(self.filters.week + chrono::Duration::weeks(delta as i64));
             return;
         }
         let months = chrono::Months::new(delta.unsigned_abs());
         let stepped = if delta < 0 {
-            self.filter_month.checked_sub_months(months)
+            self.filters.month.checked_sub_months(months)
         } else {
-            self.filter_month.checked_add_months(months)
+            self.filters.month.checked_add_months(months)
         };
-        self.set_month_filter(stepped.unwrap_or(self.filter_month));
+        self.set_month_filter(stepped.unwrap_or(self.filters.month));
     }
 
     /// Cycle billable visibility: all → billable only → non-billable only → all.
     /// The filter badge shows the result, so no message is logged.
     pub(crate) fn cycle_billable(&mut self) {
-        self.billable_filter = match self.billable_filter {
+        self.filters.billable = match self.filters.billable {
             BillableFilter::All => BillableFilter::Billable,
             BillableFilter::Billable => BillableFilter::NonBillable,
             BillableFilter::NonBillable => BillableFilter::All,
@@ -1420,13 +1204,13 @@ impl App {
     /// `Sep 2026 · billable · ACME`, or `None` when nothing is filtered.
     pub(crate) fn filter_summary(&self) -> Option<String> {
         let mut parts = Vec::new();
-        match self.date_filter {
+        match self.filters.date {
             DateFilter::All => {}
-            DateFilter::Month => parts.push(self.filter_month.format("%b %Y").to_string()),
-            DateFilter::Week => parts.push(format!("KW {}", self.filter_week.iso_week().week())),
+            DateFilter::Month => parts.push(self.filters.month.format("%b %Y").to_string()),
+            DateFilter::Week => parts.push(format!("KW {}", self.filters.week.iso_week().week())),
             DateFilter::Today => parts.push("Today".to_string()),
         }
-        match self.billable_filter {
+        match self.filters.billable {
             BillableFilter::All => {}
             BillableFilter::Billable => parts.push("billable".to_string()),
             BillableFilter::NonBillable => parts.push("non-billable".to_string()),
@@ -1477,13 +1261,7 @@ impl App {
         selected_entry_index: Option<usize>,
     ) -> ReloadContext {
         ReloadContext {
-            date_filter: self.date_filter,
-            filter_month: self.filter_month,
-            filter_week: self.filter_week,
-            active_tags: self.active_tags.clone(),
-            active_projects: self.active_projects.clone(),
-            active_accounts: self.active_accounts.clone(),
-            billable_filter: self.billable_filter,
+            filters: self.filters.clone(),
             known_tags: self.all_tags.iter().cloned().collect(),
             known_projects: self.all_projects.iter().cloned().collect(),
             known_accounts: self.all_accounts.iter().cloned().collect(),
@@ -1494,29 +1272,29 @@ impl App {
     }
 
     fn restore_reload_context(&mut self, ctx: ReloadContext) {
-        self.date_filter = ctx.date_filter;
-        self.filter_month = ctx.filter_month;
-        self.filter_week = ctx.filter_week;
-        self.billable_filter = ctx.billable_filter;
+        self.filters.date = ctx.filters.date;
+        self.filters.month = ctx.filters.month;
+        self.filters.week = ctx.filters.week;
+        self.filters.billable = ctx.filters.billable;
 
-        self.active_tags = ctx.active_tags;
+        self.filters.tags = ctx.filters.tags;
         for tag in &self.all_tags {
             if !ctx.known_tags.contains(tag) {
-                self.active_tags.insert(tag.clone());
+                self.filters.tags.insert(tag.clone());
             }
         }
 
-        self.active_projects = ctx.active_projects;
+        self.filters.projects = ctx.filters.projects;
         for project in &self.all_projects {
             if !ctx.known_projects.contains(project) {
-                self.active_projects.insert(project.clone());
+                self.filters.projects.insert(project.clone());
             }
         }
 
-        self.active_accounts = ctx.active_accounts;
+        self.filters.accounts = ctx.filters.accounts;
         for account in &self.all_accounts {
             if !ctx.known_accounts.contains(account) {
-                self.active_accounts.insert(account.clone());
+                self.filters.accounts.insert(account.clone());
             }
         }
 
@@ -1850,10 +1628,10 @@ mod bar_tests {
 #[cfg(test)]
 mod creation_flow_tests {
 
-    use chrono::NaiveDate;
+    use chrono::{NaiveDate, Timelike};
 
-    use crate::edit::last_entry_defaults;
-    use crate::model::{TimeEntry, TimesheetFile};
+    use rtime::edit::last_entry_defaults;
+    use rtime::model::{TimeEntry, TimesheetFile};
     use crate::tui::edit::widgets::FieldWidget;
 
     use super::*;
@@ -1864,13 +1642,7 @@ mod creation_flow_tests {
                 days: Default::default(),
             },
             path: std::env::temp_dir().join("rtime_tui_test.yaml"),
-            date_filter: DateFilter::All,
-            filter_month: chrono::NaiveDate::default(),
-            filter_week: crate::tui::state::week_start(chrono::NaiveDate::default()),
-            active_tags: BTreeSet::from([String::new()]),
-            active_projects: BTreeSet::from([String::new()]),
-            active_accounts: BTreeSet::from([String::new()]),
-            billable_filter: BillableFilter::All,
+            filters: Filters::new(chrono::NaiveDate::default(), &[], &[], &[]),
             theme: Theme::default(),
             focus: Panel::Entries,
             filter_cursor: 0,
@@ -1890,7 +1662,7 @@ mod creation_flow_tests {
             all_projects: Vec::new(),
             all_accounts: Vec::new(),
             all_descriptions: Vec::new(),
-            favorites: crate::config::FavoritesSource::default(),
+            favorites: rtime::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -1948,7 +1720,7 @@ mod creation_flow_tests {
         app.file.days.insert(
             prior_date,
             vec![TimeEntry {
-                id: crate::model::EntryId::fresh(),
+                id: rtime::model::EntryId::fresh(),
                 project: "Alpha".into(),
                 account: "ACC-1".into(),
                 start: "10:00".into(),
@@ -1972,7 +1744,7 @@ mod creation_flow_tests {
 
     #[test]
     fn add_entry_seeds_start_from_rounded_now() {
-        use crate::edit::round_to_nearest_quarter_hour;
+        use rtime::edit::round_to_nearest_quarter_hour;
 
         let now = chrono::Local::now().time();
         let expected_start = format!(
@@ -2068,7 +1840,7 @@ mod creation_flow_tests {
     #[test]
     fn date_outside_filter_pushes_warning_on_save() {
         let mut app = test_app();
-        app.date_filter = DateFilter::Today;
+        app.filters.date = DateFilter::Today;
         app.add_entry_and_start_edit(DATE);
         app.save_edit();
 
@@ -2091,7 +1863,7 @@ mod creation_flow_tests {
         assert!(!warned(&app), "visible entry must not warn");
 
         // The draft has no account; hide entries without one.
-        app.active_accounts.clear();
+        app.filters.accounts.clear();
         app.add_entry_and_start_edit(DATE);
         app.save_edit();
         assert!(warned(&app), "expected a warning for an entry hidden by the account filter");
@@ -2140,7 +1912,7 @@ mod edit_session_tests {
 
     use chrono::NaiveDate;
 
-    use crate::model::{TimeEntry, TimesheetFile};
+    use rtime::model::{TimeEntry, TimesheetFile};
 
     use super::*;
 
@@ -2151,7 +1923,7 @@ mod edit_session_tests {
 
     fn sample_entry() -> TimeEntry {
         TimeEntry {
-            id: crate::model::EntryId::fresh(),
+            id: rtime::model::EntryId::fresh(),
             project: "P".into(),
             account: "A".into(),
             start: "09:00".into(),
@@ -2169,17 +1941,11 @@ mod edit_session_tests {
         };
         file.days.insert(DATE, vec![sample_entry()]);
         let (all_tags, all_projects, all_accounts, all_descriptions) =
-            crate::edit::collect_entry_metadata(&file);
+            rtime::edit::collect_entry_metadata(&file);
         let mut app = App {
             file,
             path: std::env::temp_dir().join("rtime_tui_test.yaml"),
-            date_filter: DateFilter::All,
-            filter_month: chrono::NaiveDate::default(),
-            filter_week: crate::tui::state::week_start(chrono::NaiveDate::default()),
-            active_tags: all_active(&all_tags),
-            active_projects: all_active(&all_projects),
-            active_accounts: all_active(&all_accounts),
-            billable_filter: BillableFilter::All,
+            filters: Filters::new(chrono::NaiveDate::default(), &all_accounts, &all_projects, &all_tags),
             theme: Theme::default(),
             focus: Panel::Entries,
             filter_cursor: 0,
@@ -2199,7 +1965,7 @@ mod edit_session_tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            favorites: crate::config::FavoritesSource::default(),
+            favorites: rtime::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -2258,7 +2024,7 @@ mod quick_action_tests {
 
     use chrono::NaiveDate;
 
-    use crate::model::{TimeEntry, TimesheetFile};
+    use rtime::model::{TimeEntry, TimesheetFile};
 
     use super::*;
 
@@ -2269,7 +2035,7 @@ mod quick_action_tests {
 
     fn completed(start: &str, end: &str, description: &str) -> TimeEntry {
         TimeEntry {
-            id: crate::model::EntryId::fresh(),
+            id: rtime::model::EntryId::fresh(),
             project: "Alpha".into(),
             account: "A".into(),
             start: start.into(),
@@ -2283,7 +2049,7 @@ mod quick_action_tests {
 
     fn live_open(start: &str) -> TimeEntry {
         TimeEntry {
-            id: crate::model::EntryId::fresh(),
+            id: rtime::model::EntryId::fresh(),
             project: "Beta".into(),
             account: "A".into(),
             start: start.into(),
@@ -2301,17 +2067,11 @@ mod quick_action_tests {
         };
         file.days.insert(DATE, entries);
         let (all_tags, all_projects, all_accounts, all_descriptions) =
-            crate::edit::collect_entry_metadata(&file);
+            rtime::edit::collect_entry_metadata(&file);
         let mut app = App {
             file,
             path: std::env::temp_dir().join("rtime_tui_test.yaml"),
-            date_filter: DateFilter::All,
-            filter_month: chrono::NaiveDate::default(),
-            filter_week: crate::tui::state::week_start(chrono::NaiveDate::default()),
-            active_tags: all_active(&all_tags),
-            active_projects: all_active(&all_projects),
-            active_accounts: all_active(&all_accounts),
-            billable_filter: BillableFilter::All,
+            filters: Filters::new(chrono::NaiveDate::default(), &all_accounts, &all_projects, &all_tags),
             theme: Theme::default(),
             focus: Panel::Entries,
             filter_cursor: 0,
@@ -2331,7 +2091,7 @@ mod quick_action_tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            favorites: crate::config::FavoritesSource::default(),
+            favorites: rtime::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -2509,7 +2269,7 @@ mod quick_action_tests {
 mod sort_index_invariant_tests {
     use chrono::{NaiveDate, NaiveTime};
 
-    use crate::model::{TimeEntry, TimesheetFile};
+    use rtime::model::{TimeEntry, TimesheetFile};
     use crate::tui::edit::widgets::FieldWidget;
     use crate::tui::edit::EditField;
 
@@ -2526,7 +2286,7 @@ mod sort_index_invariant_tests {
 
     fn entry(start: &str, end: Option<&str>, description: &str) -> TimeEntry {
         TimeEntry {
-            id: crate::model::EntryId::fresh(),
+            id: rtime::model::EntryId::fresh(),
             project: "P".into(),
             account: "A".into(),
             start: start.into(),
@@ -2546,18 +2306,12 @@ mod sort_index_invariant_tests {
             file.days.insert(date, entries);
         }
         let (all_tags, all_projects, all_accounts, all_descriptions) =
-            crate::edit::collect_entry_metadata(&file);
+            rtime::edit::collect_entry_metadata(&file);
         let path = std::env::temp_dir().join("rtime_sort_invariant_test.yaml");
         let mut app = App {
             file,
             path: path.clone(),
-            date_filter: DateFilter::All,
-            filter_month: chrono::NaiveDate::default(),
-            filter_week: crate::tui::state::week_start(chrono::NaiveDate::default()),
-            active_tags: all_active(&all_tags),
-            active_projects: all_active(&all_projects),
-            active_accounts: all_active(&all_accounts),
-            billable_filter: BillableFilter::All,
+            filters: Filters::new(chrono::NaiveDate::default(), &all_accounts, &all_projects, &all_tags),
             theme: Theme::default(),
             focus: Panel::Entries,
             filter_cursor: 0,
@@ -2577,7 +2331,7 @@ mod sort_index_invariant_tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            favorites: crate::config::FavoritesSource::default(),
+            favorites: rtime::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -2827,8 +2581,8 @@ mod accordion_tests {
 
     use chrono::NaiveDate;
 
-    use crate::edit::collect_entry_metadata;
-    use crate::model::{TimeEntry, TimesheetFile};
+    use rtime::edit::collect_entry_metadata;
+    use rtime::model::{TimeEntry, TimesheetFile};
 
     use super::*;
 
@@ -2843,13 +2597,7 @@ mod accordion_tests {
         let mut app = App {
             file,
             path: std::env::temp_dir().join("rtime_tui_test.yaml"),
-            date_filter: DateFilter::All,
-            filter_month: chrono::NaiveDate::default(),
-            filter_week: crate::tui::state::week_start(chrono::NaiveDate::default()),
-            active_tags: all_active(&all_tags),
-            active_projects: all_active(&all_projects),
-            active_accounts: all_active(&all_accounts),
-            billable_filter: BillableFilter::All,
+            filters: Filters::new(chrono::NaiveDate::default(), &all_accounts, &all_projects, &all_tags),
             theme: Theme::default(),
             focus: Panel::Entries,
             filter_cursor: 0,
@@ -2869,7 +2617,7 @@ mod accordion_tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            favorites: crate::config::FavoritesSource::default(),
+            favorites: rtime::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -2890,7 +2638,7 @@ mod accordion_tests {
 
     fn sample_entry() -> TimeEntry {
         TimeEntry {
-            id: crate::model::EntryId::fresh(),
+            id: rtime::model::EntryId::fresh(),
             project: "P".into(),
             account: "A".into(),
             start: "09:00".into(),
@@ -2952,7 +2700,7 @@ mod accordion_tests {
     #[test]
     fn newest_first_reverses_within_day_entry_order() {
         let later = TimeEntry {
-            id: crate::model::EntryId::fresh(),
+            id: rtime::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -2993,7 +2741,7 @@ mod accordion_tests {
     #[test]
     fn start_time_edit_reorders_entries_in_file() {
         let later = TimeEntry {
-            id: crate::model::EntryId::fresh(),
+            id: rtime::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -3013,7 +2761,7 @@ mod accordion_tests {
     #[test]
     fn live_entry_id_survives_start_time_sort() {
         let later = TimeEntry {
-            id: crate::model::EntryId::fresh(),
+            id: rtime::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -3035,7 +2783,7 @@ mod accordion_tests {
     #[test]
     fn toggle_entries_sort_preserves_selection() {
         let second = TimeEntry {
-            id: crate::model::EntryId::fresh(),
+            id: rtime::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -3124,7 +2872,7 @@ mod accordion_tests {
     #[test]
     fn delete_entry_adjusts_live_index() {
         let second = TimeEntry {
-            id: crate::model::EntryId::fresh(),
+            id: rtime::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -3144,7 +2892,7 @@ mod accordion_tests {
     #[test]
     fn undo_delete_restores_live_index() {
         let second = TimeEntry {
-            id: crate::model::EntryId::fresh(),
+            id: rtime::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -3169,7 +2917,7 @@ mod accordion_tests {
         let first = sample_entry();
         let other_id = first.id;
         let second = TimeEntry {
-            id: crate::model::EntryId::fresh(),
+            id: rtime::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -3191,7 +2939,7 @@ mod accordion_tests {
 mod filter_tests {
     use chrono::NaiveDate;
 
-    use crate::model::{EntryId, TimeEntry};
+    use rtime::model::{EntryId, TimeEntry};
 
     use super::sort_index_invariant_tests::app_with_days;
     use super::*;
@@ -3251,7 +2999,7 @@ mod filter_tests {
     fn month_filter_keeps_only_that_month() {
         let mut app = billing_app();
         app.set_month_filter(date(2026, 9, 20));
-        assert_eq!(app.filter_month, date(2026, 9, 1));
+        assert_eq!(app.filters.month, date(2026, 9, 1));
         assert_eq!(
             visible_dates(&app),
             vec![date(2026, 9, 7), date(2026, 9, 13), date(2026, 9, 14)]
@@ -3263,18 +3011,18 @@ mod filter_tests {
         let mut app = billing_app();
         app.set_month_filter(date(2026, 12, 5));
         app.step_period(1);
-        assert_eq!(app.filter_month, date(2027, 1, 1));
+        assert_eq!(app.filters.month, date(2027, 1, 1));
         app.step_period(-1);
-        assert_eq!(app.filter_month, date(2026, 12, 1));
+        assert_eq!(app.filters.month, date(2026, 12, 1));
     }
 
     #[test]
     fn step_period_from_all_switches_to_month() {
         let mut app = billing_app();
-        app.filter_month = date(2026, 10, 1);
+        app.filters.month = date(2026, 10, 1);
         app.step_period(-1);
-        assert_eq!(app.date_filter, DateFilter::Month);
-        assert_eq!(app.filter_month, date(2026, 9, 1));
+        assert_eq!(app.filters.date, DateFilter::Month);
+        assert_eq!(app.filters.month, date(2026, 9, 1));
     }
 
     #[test]
@@ -3282,9 +3030,9 @@ mod filter_tests {
         let mut app = billing_app();
         // Thursday 17.09. lies in the week after 07.–13.09.
         app.set_week_filter(date(2026, 9, 17));
-        assert_eq!(app.filter_week, date(2026, 9, 14));
+        assert_eq!(app.filters.week, date(2026, 9, 14));
         app.step_period(-1);
-        assert_eq!(app.filter_week, date(2026, 9, 7));
+        assert_eq!(app.filters.week, date(2026, 9, 7));
         // Sunday 13.09. still belongs to that week, Monday 14.09. does not.
         assert_eq!(visible_dates(&app), vec![date(2026, 9, 7), date(2026, 9, 13)]);
     }
@@ -3298,7 +3046,7 @@ mod filter_tests {
             BillableFilter::All,
         ] {
             app.cycle_billable();
-            assert_eq!(app.billable_filter, expected);
+            assert_eq!(app.filters.billable, expected);
         }
         // The badge shows the state; `b` must not pop the messages panel open.
         assert!(app.message_log.is_empty());
@@ -3309,7 +3057,7 @@ mod filter_tests {
         let mut app = billing_app();
         put_cursor_on(&mut app, "Non-billable");
         app.toggle_current_filter();
-        assert_eq!(app.billable_filter, BillableFilter::NonBillable);
+        assert_eq!(app.filters.billable, BillableFilter::NonBillable);
         assert!(app.filtered_rows.iter().all(|r| !r.billable));
     }
 
@@ -3397,9 +3145,9 @@ mod filter_tests {
         let mut app = billing_app();
         put_cursor_on(&mut app, "INT");
         app.isolate_current_filter();
-        assert_eq!(app.active_accounts, BTreeSet::from(["INT".to_string()]));
+        assert_eq!(app.filters.accounts, BTreeSet::from(["INT".to_string()]));
         app.isolate_current_filter();
-        assert_eq!(app.active_accounts, all_active(&app.all_accounts));
+        assert_eq!(app.filters.accounts, all_active(&app.all_accounts));
     }
 
     #[test]
@@ -3502,7 +3250,7 @@ mod filter_tests {
 
         app.drill_into_selected_account();
         assert!(!app.group_by_account);
-        assert_eq!(app.date_filter, DateFilter::Month, "date filter is kept");
+        assert_eq!(app.filters.date, DateFilter::Month, "date filter is kept");
         assert!(app.filtered_rows.iter().all(|r| r.account == "OTHER"));
         assert_eq!(app.collapsed_table_state.selected(), Some(0));
     }
@@ -3547,7 +3295,7 @@ mod filter_tests {
     const EXAMPLE: &str = include_str!("../../examples/timesheet.yaml");
 
     fn example_app() -> App {
-        let file: crate::model::TimesheetFile = serde_saphyr::from_str(EXAMPLE).unwrap();
+        let file: rtime::model::TimesheetFile = serde_saphyr::from_str(EXAMPLE).unwrap();
         app_with_days(file.days.into_iter().collect())
     }
 
@@ -3556,8 +3304,8 @@ mod filter_tests {
     /// in rtime's own save format is checked by `model::tests::round_trip_serialization`.
     #[test]
     fn example_stays_a_complete_filter_demo() {
-        let file: crate::model::TimesheetFile = serde_saphyr::from_str(EXAMPLE).unwrap();
-        assert!(crate::model::validate_timesheet(&file).is_empty(), "example has overlaps");
+        let file: rtime::model::TimesheetFile = serde_saphyr::from_str(EXAMPLE).unwrap();
+        assert!(rtime::model::validate_timesheet(&file).is_empty(), "example has overlaps");
 
         let mut app = example_app();
         for facet in Facet::ALL {
@@ -3607,14 +3355,14 @@ mod filter_tests {
     #[test]
     fn arrow_keys_step_only_on_period_radios() {
         let mut app = billing_app();
-        app.filter_month = date(2026, 10, 1);
+        app.filters.month = date(2026, 10, 1);
         put_cursor_on(&mut app, "Oct 2026");
         app.step_period_at_cursor(-1);
-        assert_eq!(app.date_filter, DateFilter::Month);
-        assert_eq!(app.filter_month, date(2026, 9, 1));
+        assert_eq!(app.filters.date, DateFilter::Month);
+        assert_eq!(app.filters.month, date(2026, 9, 1));
 
         put_cursor_on(&mut app, "ACME");
         app.step_period_at_cursor(-1);
-        assert_eq!(app.filter_month, date(2026, 9, 1));
+        assert_eq!(app.filters.month, date(2026, 9, 1));
     }
 }

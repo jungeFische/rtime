@@ -1,11 +1,5 @@
-mod config;
-mod edit;
-mod editor;
-mod model;
 mod plain;
-mod suggest;
 mod tui;
-mod watcher;
 
 use std::fs;
 use std::ffi::OsString;
@@ -16,9 +10,9 @@ use std::env;
 use chrono::Local;
 use clap::Parser;
 
-use config::FavoritesSource;
-use edit::seed_today_if_empty;
-use model::{sort_timesheet_by_start, TimesheetFile};
+use rtime::config::{self, FavoritesSource};
+use rtime::edit::seed_today_if_empty;
+use rtime::model::{sort_timesheet_by_start, TimesheetFile};
 use tui::ThemeMode;
 
 #[derive(Parser)]

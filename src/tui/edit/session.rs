@@ -1,6 +1,6 @@
 use chrono::NaiveDate;
 
-use crate::model::{EntryId, TimeEntry};
+use rtime::model::{EntryId, TimeEntry};
 use crate::tui::state::App;
 
 use super::field::{EditField, ALL_FIELDS};
@@ -327,7 +327,7 @@ impl EditSession {
                 entries.len() - 1
             }
         };
-        let issues = crate::model::validate_timesheet(&crate::model::TimesheetFile {
+        let issues = rtime::model::validate_timesheet(&rtime::model::TimesheetFile {
             days: std::collections::BTreeMap::from([(self.date, entries)]),
         });
         issues

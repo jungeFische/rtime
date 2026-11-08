@@ -1,5 +1,5 @@
-use crate::edit::clamp_break_minutes;
-use crate::model::TimeEntry;
+use rtime::edit::clamp_break_minutes;
+use rtime::model::TimeEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EditField {
