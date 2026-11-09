@@ -16,6 +16,7 @@ core/src/          rtime-core
 ├── edit.rs        Edit widget helpers, metadata collection, entry defaults
 ├── filter.rs      Filters (date range, billable, facets), FlatRow, day/account totals
 ├── model.rs       Shared data types and helpers
+├── session.rs     Session: open file, view, safe saves; the API for app front ends
 ├── suggest.rs     Description history per account, suggestion ranking and search
 └── watcher.rs     File modification time polling for auto-reload
 
@@ -59,6 +60,20 @@ main.rs
 ```
 
 `plain.rs` and `tui/` are independent of each other — they both consume `model.rs` types but never reference each other.
+
+### `session.rs` -- API for app front ends
+
+`Session` owns an open timesheet, its `Filters` and a `FileWatch`. A front end asks
+for a `View` (rows, day/account totals, overlaps as `EntryRef`s, warnings, filter
+names, whether "(no …)" entries exist) and changes entries through `save_entry` /
+`delete_entry`, which address an entry by `EntryRef { date, index }`. Every change is
+applied to a copy of the file and saved; the session only takes it over when the
+write succeeded. `poll_external_change()` reports changes made by someone else, and
+`reload()` reads the file again while keeping the filters.
+
+`today` and `now` are parameters, never read from the clock inside the core. Errors
+are user-facing `String`s. The TUI does not use `Session`; it keeps its own `App`
+state, which also covers in-progress edits, live entries and the sidebar cursor.
 
 ---
 

@@ -7,5 +7,6 @@ pub mod config;
 pub mod edit;
 pub mod filter;
 pub mod model;
+pub mod session;
 pub mod suggest;
 pub mod watcher;
