@@ -11,3 +11,6 @@ description = "Timesheet model, filters and editing logic shared by every rtime 
 chrono.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
+
+[dev-dependencies]
+serde_json = "1"
