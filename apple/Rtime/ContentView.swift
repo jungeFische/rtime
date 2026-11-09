@@ -32,9 +32,37 @@ struct ContentView: View {
                         .help("Read the file again")
                 }
             }
+            if model.overview != nil {
+                ToolbarItem {
+                    Button("New Entry", systemImage: "plus") { model.add() }
+                        .help("New entry today (⌘N)")
+                }
+            }
             ToolbarItem {
                 Button("Open…", systemImage: "folder") { choosingFile = true }
             }
+        }
+        .sheet(item: $model.form) { form in
+            if let names = model.overview?.names {
+                EntryFormView(
+                    form: form,
+                    names: names,
+                    onSave: { model.save($0) },
+                    onDelete: { model.delete($0) },
+                    onCancel: { model.closeForm() }
+                )
+            }
+        }
+        .confirmationDialog(
+            "Delete this entry?",
+            isPresented: Binding(get: { model.pendingDelete != nil }, set: { if !$0 { model.pendingDelete = nil } })
+        ) {
+            Button("Delete", role: .destructive) {
+                if let key = model.pendingDelete { model.delete(key) }
+                model.pendingDelete = nil
+            }
+        } message: {
+            Text("It is removed from the file right away.")
         }
         .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.yaml, .plainText]) { result in
             if case .success(let url) = result {
@@ -57,7 +85,12 @@ struct ContentView: View {
             Divider()
             switch model.mode {
             case .days:
-                DayTable(days: overview.days)
+                DayTable(
+                    days: overview.days,
+                    onEdit: { model.edit($0) },
+                    onAdd: { model.add(on: $0) },
+                    onDelete: { model.pendingDelete = $0 }
+                )
             case .accounts:
                 AccountTable(accounts: overview.accounts) { model.showAccount($0) }
             }

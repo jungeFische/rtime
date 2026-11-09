@@ -10,5 +10,12 @@ struct RtimeApp: App {
                 .frame(minWidth: 900, minHeight: 500)
                 .task { model.openInitialFile() }
         }
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New Entry") { model.add() }
+                    .keyboardShortcut("n")
+                    .disabled(model.overview == nil)
+            }
+        }
     }
 }

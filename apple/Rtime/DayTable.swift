@@ -1,15 +1,20 @@
 import SwiftUI
 
-/// Days with their totals; each day expands to its entries.
+/// Days with their totals; each day expands to its entries. Double-click an
+/// entry to edit it; the context menu also adds and deletes.
 struct DayTable: View {
     let days: [DayRow]
+    let onEdit: (EntryKey) -> Void
+    let onAdd: (String) -> Void
+    let onDelete: (EntryKey) -> Void
     @State private var newestFirst = true
+    @State private var selection: DayTableRow.ID?
 
     var body: some View {
         if days.isEmpty {
             ContentUnavailableView("No entries match the filters", systemImage: "line.3.horizontal.decrease.circle")
         } else {
-            Table(rows, children: \.children) {
+            Table(rows, children: \.children, selection: $selection) {
                 TableColumn("Date / time") { row in
                     switch row.kind {
                     case .day(let day):
@@ -60,6 +65,15 @@ struct DayTable: View {
                 .width(min: 50, ideal: 60)
                 .alignment(.trailing)
 
+                TableColumn("") { row in
+                    if case .day(let day) = row.kind {
+                        Button { onAdd(day.date) } label: { Image(systemName: "plus") }
+                            .buttonStyle(.borderless)
+                            .help("New entry on this day")
+                    }
+                }
+                .width(24)
+
                 TableColumn("Projects / description") { row in
                     switch row.kind {
                     case .day(let day):
@@ -77,6 +91,28 @@ struct DayTable: View {
                     }
                 }
             }
+            .contextMenu(forSelectionType: DayTableRow.ID.self) { ids in
+                if let row = ids.first.flatMap(row(for:)) {
+                    switch row.kind {
+                    case .day(let day):
+                        Button("New Entry on This Day") { onAdd(day.date) }
+                    case .entry(let entry):
+                        Button("Edit…") { onEdit(entry.key) }
+                        Button("New Entry on This Day") { onAdd(entry.key.date) }
+                        Divider()
+                        Button("Delete…", role: .destructive) { onDelete(entry.key) }
+                    }
+                }
+            } primaryAction: { ids in
+                if case .entry(let entry)? = ids.first.flatMap(row(for:))?.kind {
+                    onEdit(entry.key)
+                }
+            }
+            .onDeleteCommand {
+                if case .entry(let entry)? = selection.flatMap(row(for:))?.kind {
+                    onDelete(entry.key)
+                }
+            }
             .safeAreaInset(edge: .top, spacing: 0) {
                 HStack {
                     Spacer()
@@ -90,6 +126,14 @@ struct DayTable: View {
                 .padding(.vertical, 4)
             }
         }
+    }
+
+    private func row(for id: DayTableRow.ID) -> DayTableRow? {
+        for day in rows {
+            if day.id == id { return day }
+            if let entry = day.children?.first(where: { $0.id == id }) { return entry }
+        }
+        return nil
     }
 
     private var rows: [DayTableRow] {

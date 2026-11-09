@@ -13,10 +13,23 @@ final class TimesheetModel {
         var id: Self { self }
     }
 
+    /// The entry dialog: `key` is nil for a new entry.
+    struct EntryForm: Identifiable {
+        let id = UUID()
+        let key: EntryKey?
+        var draft: EntryDraft
+        var error: String?
+    }
+
     private(set) var overview: Overview?
     var error: String?
     var notice: String?
     var mode: Mode = .days
+    var form: EntryForm?
+    /// Entry waiting for the delete confirmation.
+    var pendingDelete: EntryKey?
+    /// The file changed while the form was open; reload once it closes.
+    private var reloadPending = false
 
     private var sheet: Timesheet?
     private var watch: Task<Void, Never>?
@@ -75,6 +88,60 @@ final class TimesheetModel {
         mode = .days
     }
 
+    // MARK: Entries
+
+    func edit(_ key: EntryKey) {
+        guard let sheet else { return }
+        do {
+            form = EntryForm(key: key, draft: try sheet.entry(key: key))
+        } catch {
+            self.error = "\(error)"
+        }
+    }
+
+    /// New entry on `date` (default: today), prefilled like `n` in the TUI.
+    func add(on date: String? = nil) {
+        guard let sheet, let overview else { return }
+        do {
+            form = EntryForm(key: nil, draft: try sheet.newEntry(date: date ?? overview.today))
+        } catch {
+            self.error = "\(error)"
+        }
+    }
+
+    /// Save the form; it stays open with the message when the core refuses.
+    func save(_ draft: EntryDraft) {
+        guard let sheet, let current = form else { return }
+        do {
+            try sheet.saveEntry(key: current.key, draft: draft)
+            overview = sheet.overview()
+            closeForm()
+        } catch {
+            form?.draft = draft
+            form?.error = "\(error)"
+        }
+    }
+
+    func delete(_ key: EntryKey) {
+        guard let sheet else { return }
+        do {
+            try sheet.deleteEntry(key: key)
+            overview = sheet.overview()
+            if form?.key == key { closeForm() }
+        } catch {
+            if form != nil { form?.error = "\(error)" } else { self.error = "\(error)" }
+        }
+    }
+
+    func closeForm() {
+        form = nil
+        if reloadPending {
+            reloadPending = false
+            reload()
+            notice = "Reloaded after an external change."
+        }
+    }
+
     private func update(_ change: (Timesheet) -> Void) {
         guard let sheet else { return }
         change(sheet)
@@ -90,7 +157,12 @@ final class TimesheetModel {
             while !Task.isCancelled {
                 try? await Task.sleep(for: Self.pollInterval)
                 guard let self, let sheet = self.sheet else { return }
-                if sheet.pollExternalChange() {
+                guard sheet.pollExternalChange() else { continue }
+                if self.form != nil {
+                    // Entry keys in the open form may no longer match the file.
+                    self.reloadPending = true
+                    self.notice = "The file changed on disk. It reloads when you close the form."
+                } else {
                     self.reload()
                     self.notice = "Reloaded after an external change."
                 }
