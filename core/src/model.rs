@@ -20,6 +20,17 @@ impl EntryId {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
+
+    /// The id as a number, for front ends that hand it across a language
+    /// boundary and back ([`EntryId::from_raw`]).
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+
+    /// Only for numbers obtained from [`EntryId::raw`]; never invent ids.
+    pub fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -268,11 +279,13 @@ pub fn format_hm(total_minutes: i64) -> String {
 }
 
 pub fn save_timesheet(path: &Path, file: &mut TimesheetFile) -> io::Result<()> {
+    std::fs::write(path, timesheet_yaml(file)?)
+}
+
+/// The file contents [`save_timesheet`] writes (it sorts `file` first).
+pub fn timesheet_yaml(file: &mut TimesheetFile) -> io::Result<String> {
     sort_timesheet_by_start(file);
-    let yaml = serde_saphyr::to_string(file)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    std::fs::write(path, yaml)?;
-    Ok(())
+    serde_saphyr::to_string(file).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
 }
 
 #[cfg(test)]

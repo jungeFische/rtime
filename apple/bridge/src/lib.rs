@@ -117,12 +117,14 @@ pub struct FilterState {
 
 // -- View ----------------------------------------------------------------------
 
-/// Addresses an entry by its day and position within that day.
+/// Identifies an entry while the file stays loaded. After a reload every
+/// entry gets a new id, so an old key finds nothing rather than a different
+/// entry that moved into its place.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct EntryKey {
-    /// ISO date (`2026-11-09`).
+    pub id: u64,
+    /// ISO date (`2026-11-09`) of the entry's day.
     pub date: String,
-    pub index: u32,
 }
 
 #[derive(uniffi::Record)]
@@ -338,8 +340,8 @@ impl Timesheet {
     // Entries. Changes are saved to the file right away.
 
     pub fn entry(&self, key: EntryKey) -> Result<EntryDraft, RtimeError> {
-        let at = entry_ref(&key)?;
         let session = self.session();
+        let at = resolve(&session, &key)?;
         Ok(draft(at.date, session.entry(at)?))
     }
 
@@ -354,23 +356,35 @@ impl Timesheet {
     /// Create (`key` is `None`) or replace the entry at `key`; returns where
     /// it ended up.
     pub fn save_entry(&self, key: Option<EntryKey>, draft: EntryDraft) -> Result<EntryKey, RtimeError> {
-        let at = key.as_ref().map(entry_ref).transpose()?;
+        let mut session = self.session();
+        let at = key.map(|k| resolve(&session, &k)).transpose()?;
         let date = parse_date(&draft.date)?;
-        let entry = time_entry(draft);
-        Ok(entry_key(self.session().save_entry(at, date, entry)?))
+        let at = session.save_entry(at, date, time_entry(draft))?;
+        Ok(entry_key(&session, at))
+    }
+
+    /// Save a new entry and track it from now on, in one write: the end of
+    /// Switch Project.
+    pub fn save_new_live(&self, draft: EntryDraft) -> Result<EntryKey, RtimeError> {
+        let mut session = self.session();
+        let date = parse_date(&draft.date)?;
+        let at = session.save_new_live(date, time_entry(draft))?;
+        Ok(entry_key(&session, at))
     }
 
     pub fn delete_entry(&self, key: EntryKey) -> Result<(), RtimeError> {
-        let at = entry_ref(&key)?;
-        Ok(self.session().delete_entry(at)?)
+        let mut session = self.session();
+        let at = resolve(&session, &key)?;
+        Ok(session.delete_entry(at)?)
     }
 
     // Live tracking, as in the TUI.
 
     /// Track this entry from now on (it loses its end); stops any other.
     pub fn start_live(&self, key: EntryKey) -> Result<(), RtimeError> {
-        let at = entry_ref(&key)?;
-        Ok(self.session().start_live(at)?)
+        let mut session = self.session();
+        let at = resolve(&session, &key)?;
+        Ok(session.start_live(at)?)
     }
 
     pub fn stop_live(&self) -> Result<(), RtimeError> {
@@ -379,7 +393,7 @@ impl Timesheet {
 
     /// `p` in the TUI: stops the live entry and returns a draft for the next
     /// one (today, starting now, no end, same account, no project or
-    /// description). Save it, then `start_live` with the returned key.
+    /// description). Save it with `save_new_live`.
     pub fn switch_project(&self) -> Result<EntryDraft, RtimeError> {
         let (date, entry) = self.session().switch_project()?;
         Ok(draft(date, &entry))
@@ -409,17 +423,23 @@ impl Timesheet {
     }
 }
 
-fn entry_key(at: EntryRef) -> EntryKey {
-    EntryKey { date: at.date.to_string(), index: at.index as u32 }
+fn entry_key(session: &Session, at: EntryRef) -> EntryKey {
+    let id = session.entry(at).map(|e| e.id.raw()).unwrap_or_default();
+    EntryKey { id, date: at.date.to_string() }
+}
+
+fn resolve(session: &Session, key: &EntryKey) -> Result<EntryRef, RtimeError> {
+    session.find(EntryId::from_raw(key.id)).ok_or_else(|| {
+        RtimeError::from(
+            "This entry changed in the meantime (the file was reloaded). Nothing was changed; please try again."
+                .to_string(),
+        )
+    })
 }
 
 fn parse_date(iso: &str) -> Result<NaiveDate, RtimeError> {
     iso.parse()
         .map_err(|_| RtimeError::from(format!("Invalid date '{iso}', use YYYY-MM-DD")))
-}
-
-fn entry_ref(key: &EntryKey) -> Result<EntryRef, RtimeError> {
-    Ok(EntryRef { date: parse_date(&key.date)?, index: key.index as usize })
 }
 
 fn draft(date: NaiveDate, e: &TimeEntry) -> EntryDraft {
@@ -482,7 +502,7 @@ fn build_overview(session: &Session) -> Overview {
                 .iter()
                 .filter(|r| r.date == d.date)
                 .map(|r| EntryRow {
-                    key: EntryKey { date: r.date.to_string(), index: r.entry_index as u32 },
+                    key: entry_key(session, EntryRef { date: r.date, index: r.entry_index }),
                     start: r.start.clone(),
                     end: r.end_time.clone(),
                     project: r.project.clone(),
@@ -548,7 +568,7 @@ fn build_overview(session: &Session) -> Overview {
             let entry = session.entry(at).ok()?;
             let now = local_now().time();
             Some(LiveEntry {
-                key: entry_key(at),
+                key: entry_key(session, at),
                 project: entry.project.clone(),
                 account: entry.account.clone(),
                 description: entry.description.clone(),
@@ -604,7 +624,7 @@ mod tests {
         d.tags = vec![" dev ".into(), "".into()];
         d.end = " ".into();
 
-        t.save_entry(Some(key.clone()), d).unwrap();
+        let key = t.save_entry(Some(key), d).unwrap();
         let saved = t.entry(key).unwrap();
         assert_eq!(saved.description, "Review");
         assert_eq!(saved.tags, vec!["dev".to_string()]);
@@ -653,8 +673,7 @@ mod tests {
         assert!(d.end.is_empty() && d.project.is_empty() && d.description.is_empty());
         d.project = "Next".into();
 
-        let key = t.save_entry(None, d).unwrap();
-        t.start_live(key.clone()).unwrap();
+        let key = t.save_new_live(d).unwrap();
         let o = t.overview();
         let live = o.live.expect("live entry");
         assert_eq!((live.key, live.project.as_str()), (key.clone(), "Next"));
@@ -671,5 +690,16 @@ mod tests {
         let t = open("suggest");
         let found = t.suggestions("".into(), "schulung".into());
         assert!(found.iter().any(|s| s.text == "Security-Schulung"));
+    }
+
+    #[test]
+    fn keys_from_before_a_reload_change_nothing() {
+        let t = open("stale");
+        let key = first_key(&t);
+        let before = t.overview().total_entries;
+        t.reload().unwrap();
+        assert!(t.delete_entry(key.clone()).is_err());
+        assert!(t.entry(key).is_err());
+        assert_eq!(t.overview().total_entries, before);
     }
 }
