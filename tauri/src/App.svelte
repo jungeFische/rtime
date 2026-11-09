@@ -3,7 +3,7 @@
   import { listen } from '@tauri-apps/api/event';
   import { open } from '@tauri-apps/plugin-dialog';
   import { api } from './lib/api.js';
-  import { formatHm, NO_VALUE } from './lib/format.js';
+  import { formatHm } from './lib/format.js';
   import FilterSidebar from './lib/FilterSidebar.svelte';
   import DayTable from './lib/DayTable.svelte';
   import AccountTable from './lib/AccountTable.svelte';
@@ -70,24 +70,13 @@
     return { total, billable, hidden: view.total_entries - view.rows.length };
   });
 
-  const setFilters = (filters) => apply(api.setFilters(filters));
-
-  function resetFilters() {
-    const all = (names) => [...names, NO_VALUE];
-    setFilters({
-      ...view.filters,
-      date: 'all',
-      billable: 'all',
-      accounts: all(view.names.accounts),
-      projects: all(view.names.projects),
-      tags: all(view.names.tags),
-    });
-  }
+  /** Run a filter command, e.g. `filter((a) => a.setBillable('billable'))`. */
+  const filter = (command) => apply(command(api));
+  const resetFilters = () => filter((a) => a.resetFilters());
 
   /** Account view → day view with only that account, like Enter in the TUI. */
-  function showAccount(account) {
-    setFilters({ ...view.filters, accounts: [account] });
-    mode = 'days';
+  async function showAccount(account) {
+    if (await filter((a) => a.showAccount(account))) mode = 'days';
   }
 
   async function editEntry(at) {
@@ -154,7 +143,7 @@
 
   {#if view}
     <div class="body">
-      <FilterSidebar {view} onchange={setFilters} onreset={resetFilters} />
+      <FilterSidebar {view} onfilter={filter} />
       <main>
         <div class="summary">
           <span>Total <b>{formatHm(totals.total)}</b></span>

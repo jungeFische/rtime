@@ -76,7 +76,7 @@ final class TimesheetModel {
     // MARK: Filters
 
     func setDateRange(_ range: DateRange) { update { $0.setDateRange(range: range) } }
-    func stepPeriod(_ delta: Int32) { update { $0.stepPeriod(delta: delta) } }
+    func stepPeriod(_ range: DateRange, _ delta: Int32) { update { $0.stepPeriod(range: range, delta: delta) } }
     func setBillable(_ billable: Billable) { update { $0.setBillable(billable: billable) } }
     func toggle(_ facet: FilterFacet, _ name: String) { update { $0.toggleValue(facet: facet, name: name) } }
     func isolate(_ facet: FilterFacet, _ name: String) { update { $0.isolateValue(facet: facet, name: name) } }

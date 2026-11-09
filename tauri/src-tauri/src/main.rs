@@ -14,7 +14,7 @@ use std::time::Duration;
 use chrono::{Local, NaiveDate};
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use rtime_core::filter::Filters;
+use rtime_core::filter::{BillableFilter, DateFilter, Facet};
 use rtime_core::model::TimeEntry;
 use rtime_core::session::{EntryRef, Session, SessionResult, View};
 
@@ -65,10 +65,66 @@ fn reload(state: State<AppState>) -> SessionResult<View> {
     with_session(&state, Session::reload)
 }
 
+// Filters: each command changes one thing and returns the new view. The rules
+// (what "only" or "reset" means) live in rtime-core, shared with the TUI.
+
 #[tauri::command]
-fn set_filters(state: State<AppState>, filters: Filters) -> SessionResult<View> {
+fn set_date_range(state: State<AppState>, range: DateFilter) -> SessionResult<View> {
     with_session(&state, |s| {
-        s.set_filters(filters);
+        s.filters_mut().date = range;
+        Ok(())
+    })
+}
+
+/// Select `range` (month or week) and step it back (`-1`) or forward (`1`).
+#[tauri::command]
+fn step_period(state: State<AppState>, range: DateFilter, delta: i32) -> SessionResult<View> {
+    with_session(&state, |s| {
+        let filters = s.filters_mut();
+        filters.date = range;
+        filters.step_period(delta);
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn set_billable(state: State<AppState>, billable: BillableFilter) -> SessionResult<View> {
+    with_session(&state, |s| {
+        s.filters_mut().billable = billable;
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn toggle_value(state: State<AppState>, facet: Facet, name: String) -> SessionResult<View> {
+    with_session(&state, |s| {
+        s.filters_mut().toggle(facet, &name);
+        Ok(())
+    })
+}
+
+/// Only `name`, or the whole section again if it already is the only one.
+#[tauri::command]
+fn isolate_value(state: State<AppState>, facet: Facet, name: String) -> SessionResult<View> {
+    with_session(&state, |s| {
+        s.isolate(facet, &name);
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn reset_filters(state: State<AppState>) -> SessionResult<View> {
+    with_session(&state, |s| {
+        s.reset_filters();
+        Ok(())
+    })
+}
+
+/// Only this account's entries (the account view's drill-down).
+#[tauri::command]
+fn show_account(state: State<AppState>, account: String) -> SessionResult<View> {
+    with_session(&state, |s| {
+        s.filters_mut().show_only(Facet::Account, &account);
         Ok(())
     })
 }
@@ -162,7 +218,13 @@ fn main() {
             current,
             open_file,
             reload,
-            set_filters,
+            set_date_range,
+            step_period,
+            set_billable,
+            toggle_value,
+            isolate_value,
+            reset_filters,
+            show_account,
             get_entry,
             new_entry,
             save_entry,

@@ -13,12 +13,12 @@ struct FilterSidebar: View {
                 RadioRow(label: filters.monthLabel, selected: filters.date == .month) {
                     model.setDateRange(.month)
                 } accessory: {
-                    Stepper(filters.date == .month) { model.stepPeriod($0) }
+                    Stepper(filters.date == .month) { model.stepPeriod(.month, $0) }
                 }
                 RadioRow(label: filters.weekLabel, selected: filters.date == .week) {
                     model.setDateRange(.week)
                 } accessory: {
-                    Stepper(filters.date == .week) { model.stepPeriod($0) }
+                    Stepper(filters.date == .week) { model.stepPeriod(.week, $0) }
                 }
                 RadioRow(label: "Today", selected: filters.date == .today) { model.setDateRange(.today) }
             } header: {

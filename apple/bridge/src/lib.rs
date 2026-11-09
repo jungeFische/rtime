@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Local, NaiveDate};
 use rtime_core::filter::{BillableFilter, DateFilter, Facet, Filters};
 use rtime_core::model::{EntryId, TimeEntry};
 use rtime_core::session::{EntryRef, Session};
@@ -60,6 +60,17 @@ pub enum FilterFacet {
     Account,
     Project,
     Tag,
+}
+
+impl From<DateRange> for DateFilter {
+    fn from(r: DateRange) -> Self {
+        match r {
+            DateRange::All => DateFilter::All,
+            DateRange::Month => DateFilter::Month,
+            DateRange::Week => DateFilter::Week,
+            DateRange::Today => DateFilter::Today,
+        }
+    }
 }
 
 impl From<FilterFacet> for Facet {
@@ -246,20 +257,15 @@ impl Timesheet {
     // Filters. Each returns nothing; call `overview()` afterwards.
 
     pub fn set_date_range(&self, range: DateRange) {
-        self.change_filters(|f| {
-            f.date = match range {
-                DateRange::All => DateFilter::All,
-                DateRange::Month => DateFilter::Month,
-                DateRange::Week => DateFilter::Week,
-                DateRange::Today => DateFilter::Today,
-            }
-        });
+        self.change_filters(|f| f.date = range.into());
     }
 
-    /// Previous (`-1`) or next (`1`) week or month; switches to the month
-    /// range when neither is active.
-    pub fn step_period(&self, delta: i32) {
-        self.change_filters(|f| f.step_period(delta));
+    /// Select `range` (month or week) and step it back (`-1`) or forward (`1`).
+    pub fn step_period(&self, range: DateRange, delta: i32) {
+        self.change_filters(|f| {
+            f.date = range.into();
+            f.step_period(delta);
+        });
     }
 
     pub fn set_billable(&self, billable: Billable) {
@@ -283,7 +289,7 @@ impl Timesheet {
 
     /// Only this account's entries (the account view's drill-down).
     pub fn show_account(&self, account: String) {
-        self.change_filters(|f| f.accounts = [account].into());
+        self.change_filters(|f| f.show_only(Facet::Account, &account));
     }
 
     pub fn reset_filters(&self) {
@@ -417,28 +423,22 @@ fn build_overview(session: &Session, today: NaiveDate) -> Overview {
         })
         .collect();
 
-    let sections = Facet::ALL
-        .into_iter()
-        .map(|facet| {
-            let offered = session.offered(facet);
-            let active = filters.active(facet);
-            FacetSection {
-                facet: match facet {
-                    Facet::Account => FilterFacet::Account,
-                    Facet::Project => FilterFacet::Project,
-                    Facet::Tag => FilterFacet::Tag,
-                },
-                title: facet.title().to_string(),
-                restricting: filters.active_count(facet, &offered) < offered.len(),
-                values: offered
-                    .iter()
-                    .map(|name| FacetValue {
-                        name: name.clone(),
-                        label: facet.display(name).to_string(),
-                        active: active.contains(name),
-                    })
-                    .collect(),
-            }
+    let sections = view
+        .sections
+        .iter()
+        .map(|section| FacetSection {
+            facet: match section.facet {
+                Facet::Account => FilterFacet::Account,
+                Facet::Project => FilterFacet::Project,
+                Facet::Tag => FilterFacet::Tag,
+            },
+            title: section.title.clone(),
+            restricting: section.restricting,
+            values: section
+                .values
+                .iter()
+                .map(|v| FacetValue { name: v.name.clone(), label: v.label.clone(), active: v.active })
+                .collect(),
         })
         .collect();
 
@@ -463,12 +463,8 @@ fn build_overview(session: &Session, today: NaiveDate) -> Overview {
                 DateFilter::Week => DateRange::Week,
                 DateFilter::Today => DateRange::Today,
             },
-            month_label: filters.month.format("%b %Y").to_string(),
-            week_label: format!(
-                "KW {} ({})",
-                filters.week.iso_week().week(),
-                filters.week.format("%d.%m.")
-            ),
+            month_label: view.labels.month.clone(),
+            week_label: view.labels.week.clone(),
             billable: match filters.billable {
                 BillableFilter::All => Billable::All,
                 BillableFilter::Billable => Billable::Billable,
