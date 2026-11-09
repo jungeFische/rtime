@@ -93,7 +93,7 @@ Preview without modifying [`CHANGELOG.md`](../CHANGELOG.md):
 ./scripts/changelog.sh 0.2.0 --dry-run
 ```
 
-The script collects commits since the latest git tag (or all history if no tag exists yet), maps `feat`/`fix`/`perf` prefixes to Keep a Changelog sections via [`cliff.toml`](../cliff.toml), and inserts `## [0.2.0] - YYYY-MM-DD` below `[Unreleased]`.
+The script collects commits since the latest CLI tag `vX.Y.Z` (or all history if no tag exists yet), skips commits scoped to an app front end (`feat(tauri): …`, `fix(apple): …`), maps `feat`/`fix`/`perf` prefixes to Keep a Changelog sections via [`cliff.toml`](../cliff.toml), and inserts `## [0.2.0] - YYYY-MM-DD` below `[Unreleased]`.
 
 Review the generated entry: reword bullets, add context, or drop entries that should not ship. Then commit the changelog **before** running the release script:
 
@@ -193,6 +193,20 @@ https://<host>/api/v4/projects/<project>/packages/generic/rtime/<tag>/rtime-<pla
 ```
 
 The [`scripts/install.sh`](../scripts/install.sh) script resolves the correct asset for the user's OS and architecture.
+
+## App front ends
+
+This guide, `CHANGELOG.md`, the scripts and the CI pipeline cover the `rtime` CLI
+only. The desktop apps in [`tauri/`](../tauri/) and, later, `apple/` will be
+released on their own, with their own version, changelog and tag prefix
+(`tauri-vX.Y.Z`, `apple-vX.Y.Z`). That process is not set up yet; until then:
+
+- CLI CI jobs run only for tags matching `^v\d`, so an app tag never builds or
+  publishes CLI binaries, and `changelog.sh` ignores app tags.
+- Commits scoped `tauri` or `apple` stay out of the CLI changelog. Changes to the
+  shared core (scope `core`) appear in it.
+- Branch and merge request pipelines run `cargo test` only when `Cargo.*`,
+  `core/`, `src/`, `examples/` or `.gitlab-ci.yml` change.
 
 ## First release checklist
 

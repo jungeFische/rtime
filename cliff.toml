@@ -30,6 +30,9 @@ trim = true
 conventional_commits = true
 filter_unconventional = false
 commit_parsers = [
+  # This changelog is the CLI's (core changes ship in it too); app front ends
+  # (scopes tauri, apple) are released and described separately.
+  { message = "^[a-z]+\\((tauri|apple)\\)!?:", skip = true },
   { message = "^release:", skip = true },
   { message = "^chore", skip = true },
   { message = "^ci", skip = true },
@@ -44,6 +47,7 @@ commit_parsers = [
   { message = ".*", group = "⚙️ Miscellaneous" },
 ]
 filter_commits = false
-tag_pattern = "v[0-9].*"
+# Anchored: app tags (tauri-v…, apple-v…) must not end a CLI release range.
+tag_pattern = "^v[0-9].*"
 topo_order = false
 sort_commits = "oldest"

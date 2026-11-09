@@ -25,9 +25,18 @@ test:
   script:
     - cargo test --locked
   rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH
-    - if: $CI_COMMIT_TAG
+    # CLI release tags only (v1.2.3); app tags (tauri-v…, apple-v…) must not
+    # trigger a CLI release.
+    - if: $CI_COMMIT_TAG =~ /^v\d/
+    # Commits that only touch an app front end (tauri/, apple/) or docs skip this.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH
+      changes:
+        - Cargo.toml
+        - Cargo.lock
+        - core/**/*
+        - src/**/*
+        - examples/**/*
+        - .gitlab-ci.yml
 
 test:tag-version:
   stage: test
@@ -40,7 +49,7 @@ test:tag-version:
         exit 1
       }
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG =~ /^v\d/
 
 .upload_package: &upload_package
   - |
@@ -53,7 +62,7 @@ test:tag-version:
   stage: build
   extends: .cache
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG =~ /^v\d/
   artifacts:
     expire_in: 4 weeks
     paths:
@@ -123,7 +132,7 @@ release:
     - build:darwin-aarch64
     - build:darwin-x86_64
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG =~ /^v\d/
   script:
     - echo "Creating GitLab release for ${CI_COMMIT_TAG}"
   release:

@@ -75,7 +75,8 @@ fi
 TAG="v${VERSION}"
 CLIFF_ARGS=(--config cliff.toml --tag "$TAG" --strip all)
 
-LAST_TAG="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+# CLI tags only; app tags (tauri-v…, apple-v…) have their own releases.
+LAST_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
 if [[ -n "$LAST_TAG" ]]; then
   CLIFF_RANGE="${LAST_TAG}..HEAD"
 else
