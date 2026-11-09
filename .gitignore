@@ -1,5 +1,7 @@
 /target
 testfiles
+# Local scratch files (test copies of timesheets etc.)
+/tmp/
 *.pyc
 
 # Tauri app (tauri/)
