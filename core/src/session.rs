@@ -148,12 +148,6 @@ impl Session {
         values
     }
 
-    /// Show only `name` in `facet`, or everything again; see [`Filters::isolate`].
-    pub fn isolate(&mut self, facet: Facet, name: &str) {
-        let offered = self.offered(facet);
-        self.filters.isolate(facet, name, &offered);
-    }
-
     /// Every value of `facet` again (the "All" choice of a filter section).
     pub fn show_all(&mut self, facet: Facet) {
         let offered = self.offered(facet);
@@ -465,10 +459,10 @@ mod tests {
     }
 
     #[test]
-    fn isolating_and_resetting_go_through_the_offered_values() {
-        let mut s = session("isolate");
+    fn showing_one_account_and_resetting() {
+        let mut s = session("show-only");
         let account = s.names.accounts[0].clone();
-        s.isolate(Facet::Account, &account);
+        s.filters_mut().show_only(Facet::Account, &account);
         let view = s.view(today());
         assert!(view.rows.iter().all(|r| r.account == account));
         assert!(view.rows.len() < view.total_entries);

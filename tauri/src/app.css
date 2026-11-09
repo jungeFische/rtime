@@ -129,12 +129,9 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; padding: 12
 .period { display: flex; align-items: center; gap: 2px; }
 .period label { flex: 1; }
 .step { padding: 0 7px; line-height: 1.4; }
-.value { display: flex; align-items: center; }
-.value label { flex: 1; min-width: 0; }
-.value label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.value { min-width: 0; }
+.value span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .value .none { color: var(--muted); font-style: italic; }
-.only { visibility: hidden; font-size: 11px; padding: 0 6px; }
-.value:hover .only { visibility: visible; }
 .reset { width: 100%; }
 
 /* Summary + toolbar */

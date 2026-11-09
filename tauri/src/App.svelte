@@ -76,7 +76,7 @@
 
   /** Account view → day view with only that account, like Enter in the TUI. */
   async function showAccount(account) {
-    if (await filter((a) => a.showAccount(account))) mode = 'days';
+    if (await filter((a) => a.showOnly('account', account))) mode = 'days';
   }
 
   async function editEntry(at) {

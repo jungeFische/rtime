@@ -282,14 +282,14 @@ impl Timesheet {
         self.change_filters(|f| f.toggle(facet.into(), &name));
     }
 
-    /// Show only `name`, or the whole section again if it already is the only one.
-    pub fn isolate_value(&self, facet: FilterFacet, name: String) {
-        self.session().isolate(facet.into(), &name);
+    /// Only `name` in this section (a plain click; also the account view's drill-down).
+    pub fn show_only(&self, facet: FilterFacet, name: String) {
+        self.change_filters(|f| f.show_only(facet.into(), &name));
     }
 
-    /// Only this account's entries (the account view's drill-down).
-    pub fn show_account(&self, account: String) {
-        self.change_filters(|f| f.show_only(Facet::Account, &account));
+    /// Every value of this section (its "All" choice).
+    pub fn show_all(&self, facet: FilterFacet) {
+        self.session().show_all(facet.into());
     }
 
     pub fn reset_filters(&self) {

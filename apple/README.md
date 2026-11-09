@@ -7,8 +7,8 @@ reuse the bridge.
 
 **Status: experiment.** It shows the day table (each day expands to its
 entries) and the account view, with the same filters as the TUI's sidebar
-(date range with month/week stepping, billable, accounts/projects/tags with
-"only"), the same totals, overlap warnings, and reloads when the file changes
+(date range with month/week stepping, billable, accounts/projects/tags where
+a click shows only that value and ⌘-click adds or removes one), the same totals, overlap warnings, and reloads when the file changes
 on disk. Entries can be created (⌘N, or + on a day, prefilled like `n` in the
 TUI), edited (double-click) and deleted (context menu or ⌫); every change is
 saved to the file right away. If the file changes on disk while the entry
