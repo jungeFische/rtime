@@ -8,6 +8,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{Local, NaiveDate};
+use rtime_core::config::{self, FavoritesSource};
 use rtime_core::filter::{BillableFilter, DateFilter, Facet, Filters};
 use rtime_core::model::{EntryId, TimeEntry};
 use rtime_core::session::{EntryRef, Session};
@@ -138,6 +139,8 @@ pub struct EntryRow {
     pub billable: bool,
     /// Overlaps another entry on the same day.
     pub invalid: bool,
+    /// Being tracked right now; `end` is the current time.
+    pub live: bool,
 }
 
 #[derive(uniffi::Record)]
@@ -192,6 +195,29 @@ pub struct KnownNames {
     pub tags: Vec<String>,
 }
 
+/// The entry being tracked, shown even when the filters hide it.
+#[derive(uniffi::Record)]
+pub struct LiveEntry {
+    pub key: EntryKey,
+    pub project: String,
+    pub account: String,
+    pub description: String,
+    pub start: String,
+    /// Tracked so far, without the break.
+    pub minutes: i64,
+}
+
+/// A description the entry form can offer.
+#[derive(uniffi::Record)]
+pub struct DescriptionSuggestion {
+    pub text: String,
+    /// From the favorites in the rtime config file.
+    pub favorite: bool,
+    /// Set when it was last used on a different account.
+    pub other_account: Option<String>,
+    pub count: u32,
+}
+
 #[derive(uniffi::Record)]
 pub struct Overview {
     pub path: String,
@@ -207,6 +233,7 @@ pub struct Overview {
     pub accounts: Vec<AccountRow>,
     pub warnings: Vec<String>,
     pub filters: FilterState,
+    pub live: Option<LiveEntry>,
 }
 
 // -- Timesheet -----------------------------------------------------------------
@@ -217,8 +244,8 @@ pub struct Timesheet {
     session: Mutex<Session>,
 }
 
-fn today() -> NaiveDate {
-    Local::now().date_naive()
+fn local_now() -> chrono::NaiveDateTime {
+    Local::now().naive_local()
 }
 
 impl Timesheet {
@@ -236,13 +263,25 @@ impl Timesheet {
 impl Timesheet {
     #[uniffi::constructor]
     pub fn open(path: String) -> Result<Arc<Self>, RtimeError> {
-        let session = Session::open(path, today())?;
+        let mut session = Session::open(path, Box::new(local_now))?;
+        // Same config file as the CLI: RTIME_CONFIG, else ~/.config/rtime/config.yaml.
+        session.set_favorites(FavoritesSource::new(config::config_path(
+            std::env::var_os(config::CONFIG_ENV_VAR),
+            std::env::var_os("XDG_CONFIG_HOME"),
+            std::env::var_os("HOME"),
+        )));
         Ok(Arc::new(Self { session: Mutex::new(session) }))
     }
 
     pub fn overview(&self) -> Overview {
         let session = self.session();
-        build_overview(&session, today())
+        build_overview(&session)
+    }
+
+    /// Call every few seconds: while an entry is live, saves the file once a
+    /// minute so it holds the time tracked so far. Returns whether it saved.
+    pub fn tick(&self) -> Result<bool, RtimeError> {
+        Ok(self.session().tick()?)
     }
 
     pub fn reload(&self) -> Result<(), RtimeError> {
@@ -308,22 +347,70 @@ impl Timesheet {
     /// that day's last entry, else the most recent values, starting now.
     pub fn new_entry(&self, date: String) -> Result<EntryDraft, RtimeError> {
         let date = parse_date(&date)?;
-        let entry = self.session().new_entry(date, Local::now().time());
+        let entry = self.session().new_entry(date);
         Ok(draft(date, &entry))
     }
 
-    /// Create (`key` is `None`) or replace the entry at `key`.
-    pub fn save_entry(&self, key: Option<EntryKey>, draft: EntryDraft) -> Result<(), RtimeError> {
+    /// Create (`key` is `None`) or replace the entry at `key`; returns where
+    /// it ended up.
+    pub fn save_entry(&self, key: Option<EntryKey>, draft: EntryDraft) -> Result<EntryKey, RtimeError> {
         let at = key.as_ref().map(entry_ref).transpose()?;
         let date = parse_date(&draft.date)?;
         let entry = time_entry(draft);
-        Ok(self.session().save_entry(at, date, entry)?)
+        Ok(entry_key(self.session().save_entry(at, date, entry)?))
     }
 
     pub fn delete_entry(&self, key: EntryKey) -> Result<(), RtimeError> {
         let at = entry_ref(&key)?;
         Ok(self.session().delete_entry(at)?)
     }
+
+    // Live tracking, as in the TUI.
+
+    /// Track this entry from now on (it loses its end); stops any other.
+    pub fn start_live(&self, key: EntryKey) -> Result<(), RtimeError> {
+        let at = entry_ref(&key)?;
+        Ok(self.session().start_live(at)?)
+    }
+
+    pub fn stop_live(&self) -> Result<(), RtimeError> {
+        Ok(self.session().stop_live()?)
+    }
+
+    /// `p` in the TUI: stops the live entry and returns a draft for the next
+    /// one (today, starting now, no end, same account, no project or
+    /// description). Save it, then `start_live` with the returned key.
+    pub fn switch_project(&self) -> Result<EntryDraft, RtimeError> {
+        let (date, entry) = self.session().switch_project()?;
+        Ok(draft(date, &entry))
+    }
+
+    // Description suggestions, as in the TUI's description picker.
+
+    /// Re-read the favorites file (call when an entry form opens). Returns a
+    /// message when it is broken.
+    pub fn refresh_favorites(&self) -> Option<String> {
+        self.session().refresh_favorites()
+    }
+
+    /// Favorites and recent descriptions for `account`; with a `query`, every
+    /// match on any account.
+    pub fn suggestions(&self, account: String, query: String) -> Vec<DescriptionSuggestion> {
+        self.session()
+            .suggestions(account.trim(), &query)
+            .into_iter()
+            .map(|s| DescriptionSuggestion {
+                text: s.text,
+                favorite: s.favorite,
+                other_account: s.other_account,
+                count: s.count as u32,
+            })
+            .collect()
+    }
+}
+
+fn entry_key(at: EntryRef) -> EntryKey {
+    EntryKey { date: at.date.to_string(), index: at.index as u32 }
 }
 
 fn parse_date(iso: &str) -> Result<NaiveDate, RtimeError> {
@@ -370,8 +457,9 @@ fn time_entry(d: EntryDraft) -> TimeEntry {
     }
 }
 
-fn build_overview(session: &Session, today: NaiveDate) -> Overview {
-    let view = session.view(today);
+fn build_overview(session: &Session) -> Overview {
+    let view = session.view();
+    let today = view.today;
     let filters = session.filters();
     let invalid: std::collections::HashSet<(NaiveDate, usize)> =
         view.invalid.iter().map(|r| (r.date, r.index)).collect();
@@ -405,6 +493,7 @@ fn build_overview(session: &Session, today: NaiveDate) -> Overview {
                     break_minutes: r.break_mins,
                     billable: r.billable,
                     invalid: invalid.contains(&(r.date, r.entry_index)),
+                    live: view.live == Some(EntryRef { date: r.date, index: r.entry_index }),
                 })
                 .collect(),
         })
@@ -455,6 +544,18 @@ fn build_overview(session: &Session, today: NaiveDate) -> Overview {
         billable_minutes: view.days.iter().map(|d| d.billable_minutes).sum(),
         days,
         accounts,
+        live: view.live.and_then(|at| {
+            let entry = session.entry(at).ok()?;
+            let now = local_now().time();
+            Some(LiveEntry {
+                key: entry_key(at),
+                project: entry.project.clone(),
+                account: entry.account.clone(),
+                description: entry.description.clone(),
+                start: entry.start.clone(),
+                minutes: entry.net_minutes_until(now).unwrap_or(0),
+            })
+        }),
         warnings: view.warnings,
         filters: FilterState {
             date: match filters.date {
@@ -543,5 +644,32 @@ mod tests {
         let before = t.overview().total_entries;
         t.delete_entry(first_key(&t)).unwrap();
         assert_eq!(t.overview().total_entries, before - 1);
+    }
+
+    #[test]
+    fn switch_project_then_start_live_shows_the_running_entry() {
+        let t = open("switch");
+        let mut d = t.switch_project().unwrap();
+        assert!(d.end.is_empty() && d.project.is_empty() && d.description.is_empty());
+        d.project = "Next".into();
+
+        let key = t.save_entry(None, d).unwrap();
+        t.start_live(key.clone()).unwrap();
+        let o = t.overview();
+        let live = o.live.expect("live entry");
+        assert_eq!((live.key, live.project.as_str()), (key.clone(), "Next"));
+        let row = o.days[0].entries.iter().find(|e| e.key == key).unwrap();
+        assert!(row.live);
+
+        t.stop_live().unwrap();
+        assert!(t.overview().live.is_none());
+        assert!(!t.entry(key).unwrap().end.is_empty());
+    }
+
+    #[test]
+    fn suggestions_offer_descriptions_used_before() {
+        let t = open("suggest");
+        let found = t.suggestions("".into(), "schulung".into());
+        assert!(found.iter().any(|s| s.text == "Security-Schulung"));
     }
 }
