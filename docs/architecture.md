@@ -260,6 +260,8 @@ User toggles filter / changes date range
 toggle_current_filter(), isolate_current_filter(), set_month_filter() /
 set_week_filter() / step_period(), cycle_billable(), reset_filters(),
 or direct filters.date assignment
+(each delegates to Filters::toggle / isolate / set_month / set_week /
+step_period / reset in rtime-core)
         │
         v
 recompute()
@@ -298,7 +300,7 @@ recompute()
          Ensure collapsed_table_state stays within bounds
 ```
 
-`Filters::matches_entry()` facet logic (in `filter.rs`): accounts, projects and tags are **facets** (`Facet::{Account, Project, Tag}`). A blank account or project, or an entry without tags, is matched against `NO_VALUE` (the empty string) in the facet's active set, which the sidebar shows as `(no account)` / `(no project)` / `(no tags)` — only when such entries exist. Entries with tags must have at least one tag in `filters.tags`. `NO_VALUE` never enters the `all_*` name lists, because those also feed the editor's pickers; `all_active(names)` builds a fully enabled set including it, and `sync_active()` leaves it as the user set it.
+`Filters::matches_entry()` facet logic (in `filter.rs`): accounts, projects and tags are **facets** (`Facet::{Account, Project, Tag}`, also in `filter.rs`, with their titles and `(no …)` labels). The operations on them (`toggle`, `isolate`, `reset`, `set_month`/`set_week`, `step_period`) are methods of `Filters`, so the TUI and the app front ends behave the same. A blank account or project, or an entry without tags, is matched against `NO_VALUE` (the empty string) in the facet's active set, which the sidebar shows as `(no account)` / `(no project)` / `(no tags)` — only when such entries exist. Entries with tags must have at least one tag in `filters.tags`. `NO_VALUE` never enters the `all_*` name lists, because those also feed the editor's pickers; `all_active(names)` builds a fully enabled set including it, and `sync_active()` leaves it as the user set it.
 
 All sections are ANDed; within a checkbox section the active values are ORed. Every derived view (day summaries, summary bar totals, validation "hidden" count) reads `filtered_rows`, so the totals always match what the filters show.
 
@@ -589,7 +591,7 @@ See [usage.md](usage.md) for keybindings.
 1. Add a variant to `FilterKind` enum in `state.rs`
 2. Add the state to `Filters` in `filter.rs` (and its default to `Filters::new`)
 3. Add items in `build_filter_items()`, with a `restricting` heading when the section narrows the view
-4. Handle the new kind in `toggle_current_filter()`; a new per-entry value filter is best added as a `Facet` variant, which gets the sidebar section, `i`, `R` and the badge for free
+4. Handle the new kind in `toggle_current_filter()`; a new per-entry value filter is best added as a `Facet` variant (in `filter.rs`), which gets the sidebar section, `i`, `R` and the badge for free
 5. Add the filter check in `Filters::matches_entry()` (or `Filters::matches_date()` for date ranges)
 6. Describe it in `filter_summary()` so the filtered badge and `FILTERED` marker pick it up
 7. For name lists, carry new names through `refresh_metadata()` and `restore_reload_context()` (the rest of `Filters` is restored as a whole)
