@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeDelta};
+use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
 use serde::{Deserialize, Serialize};
 
 use crate::config::FavoritesSource;
@@ -21,14 +21,16 @@ use crate::edit::{
     clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date, resumes_in_place,
 };
 use crate::filter::{
-    account_summaries, day_summaries, flatten, sync_active, AccountSummary, DaySummary, Facet,
-    Filters, FlatRow, NO_VALUE,
+    account_summaries, day_summaries, flatten, offered, sync_active, AccountSummary, DaySummary,
+    Facet, Filters, FlatRow,
 };
 use crate::model::{
     collect_overlap_warnings, sort_timesheet_by_start, timesheet_yaml, validate_timesheet, EntryId,
     TimeEntry, TimesheetFile,
 };
-use crate::suggest::{collect_description_history, rank_suggestions, visible_suggestions, Suggestion};
+use crate::suggest::{
+    collect_description_history, rank_suggestions, visible_suggestions, DescriptionUse, Suggestion,
+};
 use crate::watcher::{FileWatch, WatchEvent};
 
 /// Errors are messages meant for the user.
@@ -64,7 +66,7 @@ pub struct Names {
 /// One value of a filter section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FacetValue {
-    /// [`NO_VALUE`] for "(no account)" etc.; pass it back unchanged.
+    /// [`crate::filter::NO_VALUE`] for "(no account)" etc.; pass it back unchanged.
     pub name: String,
     pub label: String,
     pub active: bool,
@@ -75,7 +77,7 @@ pub struct FacetValue {
 pub struct FacetSection {
     pub facet: Facet,
     pub title: String,
-    /// Every name in the file, then [`NO_VALUE`] when some entry lacks one.
+    /// Every name in the file, then [`crate::filter::NO_VALUE`] when some entry lacks one.
     pub values: Vec<FacetValue>,
     /// Some values are switched off.
     pub restricting: bool,
@@ -118,6 +120,8 @@ pub struct Session {
     file: TimesheetFile,
     filters: Filters,
     names: Names,
+    /// Every description per account, for suggestions; kept with `names`.
+    history: Vec<DescriptionUse>,
     watch: FileWatch,
     clock: Clock,
     /// The entry being tracked. In memory it has no end; every save writes
@@ -137,6 +141,7 @@ impl Session {
         let path = path.into();
         let (file, on_disk) = load(&path)?;
         let names = collect_names(&file);
+        let history = collect_description_history(&file);
         let now = clock();
         let filters = Filters::new(now.date(), &names.accounts, &names.projects, &names.tags);
         let watch = FileWatch::new(&path, true);
@@ -145,6 +150,7 @@ impl Session {
             file,
             filters,
             names,
+            history,
             watch,
             clock,
             live: None,
@@ -186,17 +192,14 @@ impl Session {
     }
 
     /// The values a filter list shows for `facet`: every name in the file, plus
-    /// [`NO_VALUE`] when some entry lacks one.
+    /// [`crate::filter::NO_VALUE`] when some entry lacks one.
     pub fn offered(&self, facet: Facet) -> Vec<String> {
-        let mut values = match facet {
-            Facet::Account => self.names.accounts.clone(),
-            Facet::Project => self.names.projects.clone(),
-            Facet::Tag => self.names.tags.clone(),
+        let names = match facet {
+            Facet::Account => &self.names.accounts,
+            Facet::Project => &self.names.projects,
+            Facet::Tag => &self.names.tags,
         };
-        if self.file.days.values().flatten().any(|e| facet.lacks_value(e)) {
-            values.push(NO_VALUE.to_string());
-        }
-        values
+        offered(facet, names, &self.file)
     }
 
     /// Every value of `facet` again (the "All" choice of a filter section).
@@ -232,12 +235,8 @@ impl Session {
             names: self.names.clone(),
             sections: Facet::ALL.into_iter().map(|f| self.section(f)).collect(),
             labels: FilterLabels {
-                month: self.filters.month.format("%b %Y").to_string(),
-                week: format!(
-                    "KW {} ({})",
-                    self.filters.week.iso_week().week(),
-                    self.filters.week.format("%d.%m.")
-                ),
+                month: self.filters.month_label(),
+                week: self.filters.week_label(),
             },
             live: self.live.and_then(|id| locate(&self.file, id)),
         }
@@ -440,9 +439,8 @@ impl Session {
     /// then this account's recent ones; with a `query`, every match on any
     /// account. Same ranking as the TUI's description picker.
     pub fn suggestions(&self, account: &str, query: &str) -> Vec<Suggestion> {
-        let history = collect_description_history(&self.file);
         let favorites = self.favorites.favorites().for_account(account);
-        let ranked = rank_suggestions(&history, &favorites, account);
+        let ranked = rank_suggestions(&self.history, &favorites, account);
         visible_suggestions(&ranked, query)
             .into_iter()
             .map(|i| ranked[i].clone())
@@ -532,8 +530,10 @@ impl Session {
         self.now().format("%H:%M").to_string()
     }
 
-    /// Pick up names added or removed since the last look; new ones start active.
+    /// Pick up names added or removed since the last look (new ones start
+    /// active) and the description history.
     fn refresh_names(&mut self) {
+        self.history = collect_description_history(&self.file);
         let names = collect_names(&self.file);
         sync_active(&mut self.filters.accounts, &self.names.accounts, &names.accounts);
         sync_active(&mut self.filters.projects, &self.names.projects, &names.projects);
@@ -587,6 +587,7 @@ fn remove_entry(file: &mut TimesheetFile, at: EntryRef) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter::NO_VALUE;
 
     const EXAMPLE: &str = include_str!("../../examples/timesheet.yaml");
 
@@ -999,5 +1000,15 @@ mod tests {
         let found = s.suggestions(account, "schulung");
         assert!(!found.is_empty());
         assert!(found.iter().all(|x| x.text.to_lowercase().contains("schulung")));
+    }
+
+    #[test]
+    fn a_saved_description_is_suggested_right_away() {
+        let mut s = session("suggest-new");
+        let mut entry = s.new_entry(date(11));
+        entry.description = "Brandneue Aufgabe".into();
+        let account = entry.account.clone();
+        s.save_entry(None, date(11), entry).unwrap();
+        assert!(s.suggestions(&account, "brandneu").iter().any(|x| x.text == "Brandneue Aufgabe"));
     }
 }

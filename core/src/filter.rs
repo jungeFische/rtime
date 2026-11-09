@@ -12,6 +12,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{EntryId, TimeEntry, TimesheetFile};
 
+/// The values a filter section offers for `facet`: the known `names`, plus
+/// [`NO_VALUE`] when some entry of `file` lacks the value.
+pub fn offered(facet: Facet, names: &[String], file: &TimesheetFile) -> Vec<String> {
+    let mut values = names.to_vec();
+    if file.days.values().flatten().any(|e| facet.lacks_value(e)) {
+        values.push(NO_VALUE.to_string());
+    }
+    values
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DateFilter {
@@ -233,6 +243,21 @@ impl Filters {
         self.accounts = all_active(accounts);
         self.projects = all_active(projects);
         self.tags = all_active(tags);
+    }
+
+    /// The month range's label, e.g. "Sep 2026".
+    pub fn month_label(&self) -> String {
+        self.month.format("%b %Y").to_string()
+    }
+
+    /// The week range's label, e.g. "KW 38 (14.09.)".
+    pub fn week_label(&self) -> String {
+        format!("{} ({})", self.week_number_label(), self.week.format("%d.%m."))
+    }
+
+    /// The ISO week alone, e.g. "KW 38".
+    pub fn week_number_label(&self) -> String {
+        format!("KW {}", self.week.iso_week().week())
     }
 
     /// Show the month containing `date`.

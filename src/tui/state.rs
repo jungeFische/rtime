@@ -3,7 +3,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Local, NaiveDate};
 use ratatui::{
     DefaultTerminal,
     widgets::TableState,
@@ -16,8 +16,8 @@ use rtime_core::edit::{
 use crate::editor;
 pub(crate) use rtime_core::filter::Facet;
 use rtime_core::filter::{
-    account_summaries, day_summaries, flatten, sync_active, AccountSummary,
-    BillableFilter, DateFilter, DaySummary, Filters, FlatRow, NO_VALUE,
+    account_summaries, day_summaries, flatten, offered, sync_active, AccountSummary,
+    BillableFilter, DateFilter, DaySummary, Filters, FlatRow,
 };
 use rtime_core::model::{
     collect_overlap_warnings, sort_timesheet_by_start,
@@ -86,9 +86,9 @@ use super::edit::{EditField, EditSession};
 
 struct ReloadContext {
     filters: Filters,
-    known_tags: BTreeSet<String>,
-    known_projects: BTreeSet<String>,
-    known_accounts: BTreeSet<String>,
+    known_tags: Vec<String>,
+    known_projects: Vec<String>,
+    known_accounts: Vec<String>,
     expanded_days: BTreeSet<NaiveDate>,
     selected_date: Option<NaiveDate>,
     selected_entry_index: Option<usize>,
@@ -618,14 +618,9 @@ impl App {
         }
     }
 
-    /// The values the sidebar offers for `facet`: every known name, plus
-    /// [`NO_VALUE`] when some entry lacks the value.
+    /// The values the sidebar offers for `facet` (see [`offered`]).
     pub(crate) fn facet_names(&self, facet: Facet) -> Vec<String> {
-        let mut names = self.facet_all(facet).to_vec();
-        if self.file.days.values().flatten().any(|e| facet.lacks_value(e)) {
-            names.push(NO_VALUE.to_string());
-        }
-        names
+        offered(facet, self.facet_all(facet), &self.file)
     }
 
     /// How `facet` narrows the view: `None` when every value is shown, the value
@@ -653,15 +648,10 @@ impl App {
             " Date Range",
             self.filters.date != DateFilter::All,
         ));
-        let week_label = format!(
-            "KW {} ({})",
-            self.filters.week.iso_week().week(),
-            self.filters.week.format("%d.%m.")
-        );
         for (df, label) in [
             (DateFilter::All, "All".to_string()),
-            (DateFilter::Month, self.filters.month.format("%b %Y").to_string()),
-            (DateFilter::Week, week_label),
+            (DateFilter::Month, self.filters.month_label()),
+            (DateFilter::Week, self.filters.week_label()),
             (DateFilter::Today, "Today".to_string()),
         ] {
             let marker = if self.filters.date == df { "◉" } else { "○" };
@@ -1125,8 +1115,8 @@ impl App {
         let mut parts = Vec::new();
         match self.filters.date {
             DateFilter::All => {}
-            DateFilter::Month => parts.push(self.filters.month.format("%b %Y").to_string()),
-            DateFilter::Week => parts.push(format!("KW {}", self.filters.week.iso_week().week())),
+            DateFilter::Month => parts.push(self.filters.month_label()),
+            DateFilter::Week => parts.push(self.filters.week_number_label()),
             DateFilter::Today => parts.push("Today".to_string()),
         }
         match self.filters.billable {
@@ -1181,9 +1171,9 @@ impl App {
     ) -> ReloadContext {
         ReloadContext {
             filters: self.filters.clone(),
-            known_tags: self.all_tags.iter().cloned().collect(),
-            known_projects: self.all_projects.iter().cloned().collect(),
-            known_accounts: self.all_accounts.iter().cloned().collect(),
+            known_tags: self.all_tags.clone(),
+            known_projects: self.all_projects.clone(),
+            known_accounts: self.all_accounts.clone(),
             expanded_days: self.expanded_days.clone(),
             selected_date,
             selected_entry_index,
@@ -1196,26 +1186,13 @@ impl App {
         self.filters.week = ctx.filters.week;
         self.filters.billable = ctx.filters.billable;
 
+        // Keep the user's choices; names new since the snapshot start active.
         self.filters.tags = ctx.filters.tags;
-        for tag in &self.all_tags {
-            if !ctx.known_tags.contains(tag) {
-                self.filters.tags.insert(tag.clone());
-            }
-        }
-
+        sync_active(&mut self.filters.tags, &ctx.known_tags, &self.all_tags);
         self.filters.projects = ctx.filters.projects;
-        for project in &self.all_projects {
-            if !ctx.known_projects.contains(project) {
-                self.filters.projects.insert(project.clone());
-            }
-        }
-
+        sync_active(&mut self.filters.projects, &ctx.known_projects, &self.all_projects);
         self.filters.accounts = ctx.filters.accounts;
-        for account in &self.all_accounts {
-            if !ctx.known_accounts.contains(account) {
-                self.filters.accounts.insert(account.clone());
-            }
-        }
+        sync_active(&mut self.filters.accounts, &ctx.known_accounts, &self.all_accounts);
 
         self.expanded_days = ctx
             .expanded_days
@@ -2902,7 +2879,7 @@ mod accordion_tests {
 mod filter_tests {
     use chrono::NaiveDate;
 
-    use rtime_core::filter::all_active;
+    use rtime_core::filter::{all_active, NO_VALUE};
     use rtime_core::model::{EntryId, TimeEntry};
 
     use super::sort_index_invariant_tests::app_with_days;
