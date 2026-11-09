@@ -7,3 +7,9 @@ tauri/node_modules
 tauri/dist
 tauri/src-tauri/target
 tauri/src-tauri/gen
+
+# Apple apps (apple/); the Xcode project is generated from project.yml
+apple/bridge/target
+apple/Generated
+apple/build
+apple/*.xcodeproj
