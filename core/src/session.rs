@@ -1,20 +1,22 @@
 //! An open timesheet as the app front ends see it.
 //!
-//! A [`Session`] owns the file, the active [`Filters`] and a [`FileWatch`].
-//! Front ends ask it for a [`View`] (rows, totals, warnings, filter names) and
-//! change entries through it; every change is saved right away. Entries are
-//! addressed by day and position within the day ([`EntryRef`]).
+//! A [`Session`] owns the file, the active [`Filters`], a [`FileWatch`], the
+//! live entry and the description favorites. Front ends ask it for a [`View`]
+//! (rows, totals, warnings, filter sections) and change entries through it;
+//! every change is saved right away. Entries are addressed by day and position
+//! within the day ([`EntryRef`]).
 //!
-//! The current date and time are parameters, so the session never reads the
-//! clock itself and front ends and tests decide what "today" is.
+//! The session never reads the system clock: it asks the [`Clock`] it was
+//! opened with, so front ends pass the local time and tests a fixed one.
 //!
 //! The TUI keeps its own state (`App` in the CLI) and does not use this.
 
 use std::path::{Path, PathBuf};
 
-use chrono::{Datelike, NaiveDate, NaiveTime};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeDelta};
 use serde::{Deserialize, Serialize};
 
+use crate::config::FavoritesSource;
 use crate::edit::{clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date};
 use crate::filter::{
     account_summaries, day_summaries, flatten, sync_active, AccountSummary, DaySummary, Facet,
@@ -22,12 +24,20 @@ use crate::filter::{
 };
 use crate::model::{
     collect_overlap_warnings, save_timesheet, sort_timesheet_by_start, validate_timesheet,
-    TimeEntry, TimesheetFile,
+    EntryId, TimeEntry, TimesheetFile,
 };
+use crate::suggest::{collect_description_history, rank_suggestions, visible_suggestions, Suggestion};
 use crate::watcher::{FileWatch, WatchEvent};
 
 /// Errors are messages meant for the user.
 pub type SessionResult<T> = Result<T, String>;
+
+/// The current local date and time.
+pub type Clock = Box<dyn Fn() -> NaiveDateTime + Send>;
+
+/// While an entry is live, the file is saved this often so it shows the time
+/// tracked so far (like the TUI).
+pub const LIVE_SAVE_INTERVAL: TimeDelta = TimeDelta::seconds(60);
 
 /// An entry by its day and position within that day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +102,8 @@ pub struct View {
     pub names: Names,
     pub sections: Vec<FacetSection>,
     pub labels: FilterLabels,
+    /// The entry being tracked; its row runs until now.
+    pub live: Option<EntryRef>,
 }
 
 pub struct Session {
@@ -100,17 +112,43 @@ pub struct Session {
     filters: Filters,
     names: Names,
     watch: FileWatch,
+    clock: Clock,
+    /// The entry being tracked. In memory it has no end; every save writes
+    /// the current time as its end, so the file always holds real times.
+    live: Option<EntryId>,
+    last_save: NaiveDateTime,
+    favorites: FavoritesSource,
 }
 
 impl Session {
-    /// Load `path` with nothing filtered; month and week start at the ones containing `today`.
-    pub fn open(path: impl Into<PathBuf>, today: NaiveDate) -> SessionResult<Self> {
+    /// Load `path` with nothing filtered; month and week start at today's.
+    pub fn open(path: impl Into<PathBuf>, clock: Clock) -> SessionResult<Self> {
         let path = path.into();
         let file = load(&path)?;
         let names = collect_names(&file);
-        let filters = Filters::new(today, &names.accounts, &names.projects, &names.tags);
+        let now = clock();
+        let filters = Filters::new(now.date(), &names.accounts, &names.projects, &names.tags);
         let watch = FileWatch::new(&path, true);
-        Ok(Self { path, file, filters, names, watch })
+        Ok(Self {
+            path,
+            file,
+            filters,
+            names,
+            watch,
+            clock,
+            live: None,
+            last_save: now,
+            favorites: FavoritesSource::default(),
+        })
+    }
+
+    /// Where description favorites come from (see [`crate::config::config_path`]).
+    pub fn set_favorites(&mut self, favorites: FavoritesSource) {
+        self.favorites = favorites;
+    }
+
+    fn now(&self) -> NaiveDateTime {
+        (self.clock)()
     }
 
     pub fn path(&self) -> &Path {
@@ -159,8 +197,11 @@ impl Session {
         self.filters.reset(accounts, projects, tags);
     }
 
-    pub fn view(&self, today: NaiveDate) -> View {
-        let rows = flatten(&self.file, &self.filters, today, None);
+    pub fn view(&self) -> View {
+        let now = self.now();
+        let today = now.date();
+        let live = self.live.map(|id| (id, now.time()));
+        let rows = flatten(&self.file, &self.filters, today, live);
         let all = || self.file.days.values().flatten();
         View {
             path: self.path.display().to_string(),
@@ -185,6 +226,7 @@ impl Session {
                     self.filters.week.format("%d.%m.")
                 ),
             },
+            live: self.live.and_then(|id| locate(&self.file, id)),
         }
     }
 
@@ -215,9 +257,10 @@ impl Session {
     }
 
     /// Defaults for a new entry on `date`, like `n` in the TUI: a copy of that
-    /// day's last entry, else the file's most recent metadata, starting at `now`.
+    /// day's last entry, else the file's most recent metadata, starting now.
     /// Nothing is saved until [`Session::save_entry`].
-    pub fn new_entry(&self, date: NaiveDate, now: NaiveTime) -> TimeEntry {
+    pub fn new_entry(&self, date: NaiveDate) -> TimeEntry {
+        let now = self.now().time();
         match last_entry_on_date(&self.file, date) {
             Some(source) => clone_entry_for_new(&source, now, false),
             None => default_new_entry(&self.file, now),
@@ -225,20 +268,30 @@ impl Session {
     }
 
     /// Create (`at` is `None`) or replace the entry at `at`, storing it on `date`
-    /// (which may differ from `at.date` to move it). Saves the file.
-    pub fn save_entry(&mut self, at: Option<EntryRef>, date: NaiveDate, entry: TimeEntry) -> SessionResult<()> {
+    /// (which may differ from `at.date` to move it). Saves the file and returns
+    /// where the entry ended up. Replacing the live entry keeps it live unless
+    /// the new version has an end.
+    pub fn save_entry(&mut self, at: Option<EntryRef>, date: NaiveDate, entry: TimeEntry) -> SessionResult<EntryRef> {
         entry.try_parse_start()?;
         entry.try_parse_end()?;
-        if let Some(at) = at {
-            self.entry(at)?;
-        }
-        self.update(|file| {
+        let replaces_live = match at {
+            Some(at) => self.live == Some(self.entry(at)?.id),
+            None => false,
+        };
+        let live = if replaces_live {
+            entry.end_time.is_none().then_some(entry.id)
+        } else {
+            self.live
+        };
+        let id = entry.id;
+        self.commit(live, |file| {
             if let Some(at) = at {
                 remove_entry(file, at);
             }
             file.days.entry(date).or_default().push(entry);
             Ok(())
-        })
+        })?;
+        locate(&self.file, id).ok_or_else(|| "Saved entry not found".to_string())
     }
 
     /// Remove the entry at `at`, and its day when it was the last one. Saves the file.
@@ -250,9 +303,103 @@ impl Session {
         })
     }
 
-    /// Read the file again, e.g. after [`Session::poll_external_change`]. Keeps the filters.
+    // -- Live tracking ----------------------------------------------------------
+
+    pub fn live(&self) -> Option<EntryRef> {
+        self.live.and_then(|id| locate(&self.file, id))
+    }
+
+    /// Track the entry at `at` from now on: it loses its end and runs until
+    /// stopped. A different live entry is stopped first.
+    pub fn start_live(&mut self, at: EntryRef) -> SessionResult<()> {
+        let id = self.entry(at)?.id;
+        if self.live == Some(id) {
+            return Ok(());
+        }
+        let end = self.clock_hm();
+        let previous = self.live;
+        self.commit(Some(id), |file| {
+            if let Some(prev) = previous {
+                set_end(file, prev, Some(end));
+            }
+            set_end(file, id, None);
+            Ok(())
+        })
+    }
+
+    /// End the live entry now.
+    pub fn stop_live(&mut self) -> SessionResult<()> {
+        let Some(id) = self.live else {
+            return Ok(());
+        };
+        let end = self.clock_hm();
+        self.commit(None, |file| {
+            set_end(file, id, Some(end));
+            Ok(())
+        })
+    }
+
+    /// `p` in the TUI: stop the live entry (saved right away) and return a draft
+    /// for the next one, on today's date, starting now, with no end, the same
+    /// account and tags but no project or description. Save it with
+    /// [`Session::save_entry`] and pass the result to [`Session::start_live`].
+    pub fn switch_project(&mut self) -> SessionResult<(NaiveDate, TimeEntry)> {
+        let now = self.now();
+        let today = now.date();
+        let source = match self.live.and_then(|id| locate(&self.file, id)) {
+            Some(at) => {
+                let source = self.entry(at)?.clone();
+                self.stop_live()?;
+                source
+            }
+            None => last_entry_on_date(&self.file, today)
+                .unwrap_or_else(|| default_new_entry(&self.file, now.time())),
+        };
+        let mut entry = clone_entry_for_new(&source, now.time(), true);
+        entry.project.clear();
+        entry.description.clear();
+        Ok((today, entry))
+    }
+
+    /// Call periodically (e.g. with [`Session::poll_external_change`]): while an
+    /// entry is live, saves the file every [`LIVE_SAVE_INTERVAL`]. Returns
+    /// whether it saved.
+    pub fn tick(&mut self) -> SessionResult<bool> {
+        if self.live.is_none() || self.now() - self.last_save < LIVE_SAVE_INTERVAL {
+            return Ok(false);
+        }
+        self.update(|_| Ok(()))?;
+        Ok(true)
+    }
+
+    // -- Description suggestions ---------------------------------------------------
+
+    /// Re-read the favorites file, so edits apply without a restart. Returns a
+    /// message when it is broken (once per error).
+    pub fn refresh_favorites(&mut self) -> Option<String> {
+        self.favorites.refresh()
+    }
+
+    /// Descriptions to offer for an entry on `account`, best first: favorites,
+    /// then this account's recent ones; with a `query`, every match on any
+    /// account. Same ranking as the TUI's description picker.
+    pub fn suggestions(&self, account: &str, query: &str) -> Vec<Suggestion> {
+        let history = collect_description_history(&self.file);
+        let favorites = self.favorites.favorites().for_account(account);
+        let ranked = rank_suggestions(&history, &favorites, account);
+        visible_suggestions(&ranked, query)
+            .into_iter()
+            .map(|i| ranked[i].clone())
+            .collect()
+    }
+
+    // -- File ------------------------------------------------------------------------
+
+    /// Read the file again, e.g. after [`Session::poll_external_change`]. Keeps
+    /// the filters; live tracking ends, since the entry may have changed.
     pub fn reload(&mut self) -> SessionResult<()> {
         self.file = load(&self.path)?;
+        self.live = None;
         self.refresh_names();
         self.watch.note_write(&self.path);
         Ok(())
@@ -264,17 +411,38 @@ impl Session {
         self.watch.poll(&self.path) == WatchEvent::Changed
     }
 
-    /// Apply `change` to a copy of the file and save it; the session only
-    /// changes when the write succeeded.
     fn update(&mut self, change: impl FnOnce(&mut TimesheetFile) -> SessionResult<()>) -> SessionResult<()> {
+        self.commit(self.live, change)
+    }
+
+    /// Apply `change` to a copy of the file and save it with `live` as the live
+    /// entry; the session only changes when the write succeeded. On disk the
+    /// live entry ends now; in memory it stays open.
+    fn commit(
+        &mut self,
+        live: Option<EntryId>,
+        change: impl FnOnce(&mut TimesheetFile) -> SessionResult<()>,
+    ) -> SessionResult<()> {
         let mut next = self.file.clone();
         change(&mut next)?;
-        save_timesheet(&self.path, &mut next)
+        let live = live.filter(|id| locate(&next, *id).is_some());
+        let mut on_disk = next.clone();
+        if let Some(id) = live {
+            set_end(&mut on_disk, id, Some(self.clock_hm()));
+        }
+        save_timesheet(&self.path, &mut on_disk)
             .map_err(|e| format!("Could not save '{}': {e}", self.path.display()))?;
+        sort_timesheet_by_start(&mut next);
         self.file = next;
+        self.live = live;
+        self.last_save = self.now();
         self.watch.note_write(&self.path);
         self.refresh_names();
         Ok(())
+    }
+
+    fn clock_hm(&self) -> String {
+        self.now().format("%H:%M").to_string()
     }
 
     /// Pick up names added or removed since the last look; new ones start active.
@@ -299,6 +467,22 @@ fn load(path: &Path) -> SessionResult<TimesheetFile> {
 fn collect_names(file: &TimesheetFile) -> Names {
     let (tags, projects, accounts, _) = collect_entry_metadata(file);
     Names { accounts, projects, tags }
+}
+
+/// Where the entry with `id` is now (positions change when the file is sorted).
+fn locate(file: &TimesheetFile, id: EntryId) -> Option<EntryRef> {
+    file.days.iter().find_map(|(date, entries)| {
+        entries
+            .iter()
+            .position(|e| e.id == id)
+            .map(|index| EntryRef { date: *date, index })
+    })
+}
+
+fn set_end(file: &mut TimesheetFile, id: EntryId, end: Option<String>) {
+    if let Some(entry) = file.days.values_mut().flatten().find(|e| e.id == id) {
+        entry.end_time = end;
+    }
 }
 
 fn remove_entry(file: &mut TimesheetFile, at: EntryRef) {
@@ -326,13 +510,34 @@ mod tests {
         NaiveDate::from_ymd_opt(2030, 2, day).unwrap()
     }
 
-    /// A session on a private copy of the example timesheet.
-    fn session(name: &str) -> Session {
+    fn time(h: u32, m: u32) -> NaiveDateTime {
+        today().and_hms_opt(h, m, 0).unwrap()
+    }
+
+    /// A clock the test can move forward.
+    type TestClock = std::sync::Arc<std::sync::Mutex<NaiveDateTime>>;
+
+    /// A session on a private copy of the example timesheet; the clock starts
+    /// at 14:05 on [`today`].
+    fn session_with_clock(name: &str) -> (Session, TestClock) {
         let dir = std::env::temp_dir().join(format!("rtime-session-test-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("timesheet.yaml");
         std::fs::write(&path, EXAMPLE).unwrap();
-        Session::open(path, today()).unwrap()
+        let clock: TestClock = std::sync::Arc::new(std::sync::Mutex::new(time(14, 5)));
+        let shared = clock.clone();
+        let session = Session::open(path, Box::new(move || *shared.lock().unwrap())).unwrap();
+        (session, clock)
+    }
+
+    fn session(name: &str) -> Session {
+        session_with_clock(name).0
+    }
+
+    /// The entry with the given start on `date`, as read back from the file.
+    fn disk_entry(s: &Session, date: NaiveDate, start: &str) -> TimeEntry {
+        let file: TimesheetFile = serde_saphyr::from_str(&on_disk(s)).unwrap();
+        file.days[&date].iter().find(|e| e.start == start).unwrap().clone()
     }
 
     fn first_ref(s: &Session) -> EntryRef {
@@ -347,7 +552,7 @@ mod tests {
     #[test]
     fn view_counts_every_entry_without_filters() {
         let s = session("view");
-        let view = s.view(today());
+        let view = s.view();
         assert!(view.total_entries > 0);
         assert_eq!(view.rows.len(), view.total_entries);
         assert!(view.invalid.is_empty(), "example has no overlaps");
@@ -358,12 +563,12 @@ mod tests {
         let mut s = session("move");
         let at = first_ref(&s);
         let entry = s.entry(at).unwrap().clone();
-        let before = s.view(today()).total_entries;
+        let before = s.view().total_entries;
 
         s.save_entry(Some(at), date(2), entry.clone()).unwrap();
         s.reload().unwrap();
 
-        assert_eq!(s.view(today()).total_entries, before);
+        assert_eq!(s.view().total_entries, before);
         let moved = &s.file.days[&date(2)][0];
         assert_eq!((&moved.project, &moved.start), (&entry.project, &entry.start));
     }
@@ -384,7 +589,7 @@ mod tests {
     fn invalid_time_is_rejected_and_nothing_saved() {
         let mut s = session("bad-time");
         let before = on_disk(&s);
-        let mut entry = s.new_entry(date(4), NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+        let mut entry = s.new_entry(date(4));
         entry.start = "25:99".into();
 
         assert!(s.save_entry(None, date(4), entry).is_err());
@@ -423,7 +628,7 @@ mod tests {
         let s = session("new");
         let day = *s.file.days.keys().next().unwrap();
         let last = s.file.days[&day].last().unwrap();
-        let entry = s.new_entry(day, NaiveTime::from_hms_opt(14, 5, 0).unwrap());
+        let entry = s.new_entry(day);
 
         assert_eq!((&entry.account, &entry.project), (&last.account, &last.project));
         assert_eq!(entry.start, "14:00");
@@ -432,11 +637,11 @@ mod tests {
     #[test]
     fn new_names_from_a_saved_entry_are_shown() {
         let mut s = session("names");
-        let mut entry = s.new_entry(date(7), NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+        let mut entry = s.new_entry(date(7));
         entry.account = "Brand New Account".into();
         s.save_entry(None, date(7), entry).unwrap();
 
-        let view = s.view(today());
+        let view = s.view();
         assert!(view.names.accounts.contains(&"Brand New Account".to_string()));
         assert!(view.filters.accounts.contains("Brand New Account"));
         assert_eq!(view.rows.len(), view.total_entries);
@@ -463,12 +668,12 @@ mod tests {
         let mut s = session("show-only");
         let account = s.names.accounts[0].clone();
         s.filters_mut().show_only(Facet::Account, &account);
-        let view = s.view(today());
+        let view = s.view();
         assert!(view.rows.iter().all(|r| r.account == account));
         assert!(view.rows.len() < view.total_entries);
 
         s.reset_filters();
-        let view = s.view(today());
+        let view = s.view();
         assert_eq!(view.rows.len(), view.total_entries);
     }
 
@@ -480,7 +685,7 @@ mod tests {
         s.save_entry(None, date(9), entry).unwrap();
         s.filters_mut().show_only(Facet::Account, NO_VALUE);
 
-        let view = s.view(today());
+        let view = s.view();
         let accounts = &view.sections[0];
         assert_eq!(accounts.facet, Facet::Account);
         assert!(accounts.restricting);
@@ -491,6 +696,124 @@ mod tests {
         assert_eq!(view.labels.week, "KW 1 (31.12.)");
 
         s.show_all(Facet::Account);
-        assert!(!s.view(today()).sections[0].restricting);
+        assert!(!s.view().sections[0].restricting);
+    }
+
+    // -- Live tracking --------------------------------------------------------
+
+    #[test]
+    fn live_entry_runs_until_now_and_the_file_holds_the_current_end() {
+        let (mut s, clock) = session_with_clock("live");
+        let at = first_ref(&s);
+        let start = s.entry(at).unwrap().start.clone();
+        s.start_live(at).unwrap();
+
+        assert_eq!(s.live(), Some(at));
+        assert_eq!(s.entry(at).unwrap().end_time, None, "open in memory");
+        assert_eq!(disk_entry(&s, at.date, &start).end_time.as_deref(), Some("14:05"));
+
+        *clock.lock().unwrap() = time(14, 5) + TimeDelta::seconds(30);
+        assert!(!s.tick().unwrap(), "no save within the interval");
+        *clock.lock().unwrap() = time(14, 7);
+        assert!(s.tick().unwrap());
+        assert_eq!(disk_entry(&s, at.date, &start).end_time.as_deref(), Some("14:07"));
+
+        let view = s.view();
+        assert_eq!(view.live, Some(at));
+        let row = view.rows.iter().find(|r| r.date == at.date && r.entry_index == at.index).unwrap();
+        assert_eq!(row.end_time, "14:07");
+
+        *clock.lock().unwrap() = time(14, 30);
+        s.stop_live().unwrap();
+        assert_eq!(s.live(), None);
+        assert_eq!(s.entry(at).unwrap().end_time.as_deref(), Some("14:30"));
+        assert!(!s.tick().unwrap(), "nothing to save without a live entry");
+    }
+
+    #[test]
+    fn switch_project_stops_the_live_entry_and_drafts_the_next() {
+        let (mut s, clock) = session_with_clock("switch");
+        let at = first_ref(&s);
+        let old = s.entry(at).unwrap().clone();
+        s.start_live(at).unwrap();
+
+        *clock.lock().unwrap() = time(15, 0);
+        let (date, draft) = s.switch_project().unwrap();
+        assert_eq!(s.live(), None);
+        assert_eq!(s.entry(at).unwrap().end_time.as_deref(), Some("15:00"));
+        assert_eq!(date, today());
+        assert_eq!((draft.start.as_str(), draft.end_time.as_deref()), ("15:00", None));
+        assert_eq!((&draft.account, &draft.tags), (&old.account, &old.tags));
+        assert!(draft.project.is_empty() && draft.description.is_empty());
+
+        let mut draft = draft;
+        draft.project = "Next".into();
+        let next = s.save_entry(None, date, draft).unwrap();
+        s.start_live(next).unwrap();
+        assert_eq!(s.live(), Some(next));
+        assert_eq!(s.entry(next).unwrap().project, "Next");
+    }
+
+    #[test]
+    fn editing_the_live_entry_keeps_it_live_until_it_gets_an_end() {
+        let mut s = session("live-edit");
+        let at = first_ref(&s);
+        s.start_live(at).unwrap();
+
+        let mut entry = s.entry(at).unwrap().clone();
+        entry.id = EntryId::fresh();
+        entry.description = "still running".into();
+        let at = s.save_entry(Some(at), at.date, entry.clone()).unwrap();
+        assert_eq!(s.live(), Some(at));
+
+        entry.id = EntryId::fresh();
+        entry.end_time = Some("23:00".into());
+        s.save_entry(Some(at), at.date, entry).unwrap();
+        assert_eq!(s.live(), None);
+    }
+
+    #[test]
+    fn deleting_or_reloading_ends_live_tracking() {
+        let mut s = session("live-end");
+        let at = first_ref(&s);
+        s.start_live(at).unwrap();
+        s.delete_entry(at).unwrap();
+        assert_eq!(s.live(), None);
+
+        let at = first_ref(&s);
+        s.start_live(at).unwrap();
+        s.reload().unwrap();
+        assert_eq!(s.live(), None);
+    }
+
+    #[test]
+    fn starting_another_entry_stops_the_first() {
+        let mut s = session("live-other");
+        let date = *s.file.days.iter().find(|(_, e)| e.len() >= 2).unwrap().0;
+        let first = EntryRef { date, index: 0 };
+        let second = EntryRef { date, index: 1 };
+        s.start_live(first).unwrap();
+        s.start_live(second).unwrap();
+        assert_eq!(s.live(), Some(second));
+        assert_eq!(s.entry(first).unwrap().end_time.as_deref(), Some("14:05"));
+    }
+
+    // -- Suggestions ----------------------------------------------------------
+
+    #[test]
+    fn suggestions_put_favorites_first_and_search_every_account() {
+        use crate::config::{Favorites, FavoritesSource};
+
+        let mut s = session("suggest");
+        let account = "ACME-WARTUNGSVERTRAG-2026";
+        s.set_favorites(FavoritesSource::fixed(Favorites::from_pairs(&[("ACME*", &["Monatsreport"])])));
+
+        let shown = s.suggestions(account, "");
+        assert_eq!((shown[0].text.as_str(), shown[0].favorite), ("Monatsreport", true));
+        assert!(shown[1..].iter().all(|x| x.other_account.is_none()));
+
+        let found = s.suggestions(account, "schulung");
+        assert!(!found.is_empty());
+        assert!(found.iter().all(|x| x.text.to_lowercase().contains("schulung")));
     }
 }

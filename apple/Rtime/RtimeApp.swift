@@ -15,6 +15,12 @@ struct RtimeApp: App {
                 Button("New Entry") { model.add() }
                     .keyboardShortcut("n")
                     .disabled(model.overview == nil)
+                Button("Switch Project") { model.switchProject() }
+                    .keyboardShortcut("n", modifiers: [.command, .shift])
+                    .disabled(model.overview == nil)
+                Button("Stop Tracking") { model.stopLive() }
+                    .keyboardShortcut(".")
+                    .disabled(model.overview?.live == nil)
             }
         }
     }

@@ -74,9 +74,19 @@ applied to a copy of the file and saved; the session only takes it over when the
 write succeeded. `poll_external_change()` reports changes made by someone else, and
 `reload()` reads the file again while keeping the filters.
 
-`today` and `now` are parameters, never read from the clock inside the core. Errors
-are user-facing `String`s. The TUI does not use `Session`; it keeps its own `App`
-state, which also covers in-progress edits, live entries and the sidebar cursor.
+Live tracking works as in the TUI: `start_live(at)` / `stop_live()` and
+`switch_project()` (stops the live entry and returns a draft for the next one; save
+it, then `start_live` with the returned `EntryRef`). In memory the live entry has
+no end; every save writes the current time as its end, and `tick()`, called
+periodically, saves once a minute (`LIVE_SAVE_INTERVAL`) while an entry is live.
+`reload()` ends live tracking. `suggestions(account, query)` ranks descriptions like
+the TUI's picker, with favorites from `set_favorites(FavoritesSource)`;
+`refresh_favorites()` re-reads that file.
+
+The session never reads the system clock: `Session::open(path, clock)` takes a
+`Clock` closure (front ends pass the local time, tests a movable one). Errors are
+user-facing `String`s. The TUI does not use `Session`; it keeps its own `App` state,
+which also covers in-progress edits, live entries and the sidebar cursor.
 
 ---
 

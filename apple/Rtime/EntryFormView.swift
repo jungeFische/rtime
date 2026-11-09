@@ -5,6 +5,8 @@ import SwiftUI
 struct EntryFormView: View {
     let form: TimesheetModel.EntryForm
     let names: KnownNames
+    /// Description suggestions for (account, typed text).
+    let suggest: (String, String) -> [DescriptionSuggestion]
     let onSave: (EntryDraft) -> Void
     let onDelete: (EntryKey) -> Void
     let onCancel: () -> Void
@@ -19,12 +21,14 @@ struct EntryFormView: View {
     init(
         form: TimesheetModel.EntryForm,
         names: KnownNames,
+        suggest: @escaping (String, String) -> [DescriptionSuggestion],
         onSave: @escaping (EntryDraft) -> Void,
         onDelete: @escaping (EntryKey) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.form = form
         self.names = names
+        self.suggest = suggest
         self.onSave = onSave
         self.onDelete = onDelete
         self.onCancel = onCancel
@@ -34,7 +38,7 @@ struct EntryFormView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(form.key == nil ? "New entry" : "Edit entry")
+            Text(form.startsLive ? "New live entry" : form.key == nil ? "New entry" : "Edit entry")
                 .font(.headline)
                 .padding([.horizontal, .top], 20)
 
@@ -75,7 +79,7 @@ struct EntryFormView: View {
 
                 NameField(title: "Project", text: $draft.project, known: names.projects)
                 NameField(title: "Account", text: $draft.account, known: names.accounts)
-                TextField("Description", text: $draft.description)
+                DescriptionField(text: $draft.description, suggestions: suggest(draft.account, draft.description))
                 TagsField(text: $tagsText, known: names.tags)
             }
             .formStyle(.grouped)
@@ -137,6 +141,31 @@ private struct NameField: View {
         let query = text.trimmingCharacters(in: .whitespaces)
         guard !query.isEmpty else { return known }
         return known.filter { $0.localizedCaseInsensitiveContains(query) && $0 != query }
+    }
+}
+
+/// Free text with the TUI's suggestions: favorites (★) and recent
+/// descriptions of the entry's account; typing searches every account.
+private struct DescriptionField: View {
+    @Binding var text: String
+    let suggestions: [DescriptionSuggestion]
+
+    var body: some View {
+        TextField("Description", text: $text)
+            .textInputSuggestions {
+                ForEach(suggestions.filter { $0.text != text }, id: \.text) { suggestion in
+                    HStack {
+                        if suggestion.favorite {
+                            Image(systemName: "star.fill").foregroundStyle(.yellow)
+                        }
+                        Text(suggestion.text)
+                        if let other = suggestion.otherAccount {
+                            Text(other).foregroundStyle(.secondary).font(.caption)
+                        }
+                    }
+                    .textInputCompletion(suggestion.text)
+                }
+            }
     }
 }
 

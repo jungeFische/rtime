@@ -32,7 +32,14 @@ struct ContentView: View {
                         .help("Read the file again")
                 }
             }
-            if model.overview != nil {
+            if let overview = model.overview {
+                ToolbarItem {
+                    LiveBadge(live: overview.live) { model.stopLive() }
+                }
+                ToolbarItem {
+                    Button("Switch Project", systemImage: "arrow.triangle.swap") { model.switchProject() }
+                        .help("Stop the live entry and start a new one now (⇧⌘N, p in the TUI)")
+                }
                 ToolbarItem {
                     Button("New Entry", systemImage: "plus") { model.add() }
                         .help("New entry today (⌘N)")
@@ -47,6 +54,7 @@ struct ContentView: View {
                 EntryFormView(
                     form: form,
                     names: names,
+                    suggest: { model.suggestions(account: $0, query: $1) },
                     onSave: { model.save($0) },
                     onDelete: { model.delete($0) },
                     onCancel: { model.closeForm() }
@@ -89,7 +97,8 @@ struct ContentView: View {
                     days: overview.days,
                     onEdit: { model.edit($0) },
                     onAdd: { model.add(on: $0) },
-                    onDelete: { model.pendingDelete = $0 }
+                    onDelete: { model.pendingDelete = $0 },
+                    onToggleLive: { key, live in live ? model.stopLive() : model.startLive(key) }
                 )
             case .accounts:
                 AccountTable(accounts: overview.accounts) { model.showAccount($0) }
@@ -109,6 +118,28 @@ struct ContentView: View {
         } actions: {
             Button("Open…") { choosingFile = true }
                 .buttonStyle(.borderedProminent)
+        }
+    }
+}
+
+/// The entry being tracked, with its running time and a Stop button.
+struct LiveBadge: View {
+    let live: LiveEntry?
+    let onStop: () -> Void
+
+    var body: some View {
+        if let live {
+            HStack(spacing: 6) {
+                Circle().fill(.green).frame(width: 8, height: 8)
+                Text(live.project.isEmpty ? "(no project)" : live.project).lineLimit(1)
+                Text(formatHm(live.minutes)).monospacedDigit().foregroundStyle(.secondary)
+                Button("Stop", systemImage: "stop.fill", action: onStop)
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .help("Stop tracking (⌘.)")
+            }
+            .padding(.horizontal, 8)
+            .help("Live since \(live.start)\(live.description.isEmpty ? "" : " · " + live.description)")
         }
     }
 }

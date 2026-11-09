@@ -25,8 +25,8 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 #[derive(Default)]
 struct AppState(Mutex<Option<Session>>);
 
-fn today() -> NaiveDate {
-    Local::now().date_naive()
+fn open_session(path: impl Into<PathBuf>) -> SessionResult<Session> {
+    Session::open(path, Box::new(|| Local::now().naive_local()))
 }
 
 fn lock(state: &AppState) -> SessionResult<std::sync::MutexGuard<'_, Option<Session>>> {
@@ -41,20 +41,20 @@ fn with_session(
     let mut guard = lock(state)?;
     let session = guard.as_mut().ok_or("No timesheet open")?;
     f(session)?;
-    Ok(session.view(today()))
+    Ok(session.view())
 }
 
 // -- Commands ----------------------------------------------------------------
 
 #[tauri::command]
 fn current(state: State<AppState>) -> SessionResult<Option<View>> {
-    Ok(lock(&state)?.as_ref().map(|s| s.view(today())))
+    Ok(lock(&state)?.as_ref().map(|s| s.view()))
 }
 
 #[tauri::command]
 fn open_file(app: AppHandle, state: State<AppState>, path: String) -> SessionResult<View> {
-    let session = Session::open(&path, today())?;
-    let view = session.view(today());
+    let session = open_session(&path)?;
+    let view = session.view();
     *lock(&state)? = Some(session);
     remember_last_file(&app, &path);
     Ok(view)
@@ -140,7 +140,7 @@ fn get_entry(state: State<AppState>, at: EntryRef) -> SessionResult<TimeEntry> {
 fn new_entry(state: State<AppState>, date: NaiveDate) -> SessionResult<TimeEntry> {
     let guard = lock(&state)?;
     let session = guard.as_ref().ok_or("No timesheet open")?;
-    Ok(session.new_entry(date, Local::now().time()))
+    Ok(session.new_entry(date))
 }
 
 #[tauri::command]
@@ -150,7 +150,7 @@ fn save_entry(
     date: NaiveDate,
     entry: TimeEntry,
 ) -> SessionResult<View> {
-    with_session(&state, |s| s.save_entry(at, date, entry))
+    with_session(&state, |s| s.save_entry(at, date, entry).map(|_| ()))
 }
 
 #[tauri::command]
@@ -206,7 +206,7 @@ fn main() {
         .setup(|app| {
             let handle = app.handle().clone();
             if let Some(path) = initial_file(&handle) {
-                match Session::open(path, today()) {
+                match open_session(path) {
                     Ok(session) => *app.state::<AppState>().0.lock().unwrap() = Some(session),
                     Err(e) => eprintln!("{e}"),
                 }

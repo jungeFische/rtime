@@ -12,7 +12,14 @@ a click shows only that value and ⌘-click adds or removes one), the same total
 on disk. Entries can be created (⌘N, or + on a day, prefilled like `n` in the
 TUI), edited (double-click) and deleted (context menu or ⌫); every change is
 saved to the file right away. If the file changes on disk while the entry
-dialog is open, the app reloads once the dialog closes. The CLI/TUI does not depend on anything in `apple/`;
+dialog is open, the app reloads once the dialog closes.
+
+Live tracking works as in the TUI: **Switch Project** (⇧⌘N, `p` in the TUI) stops
+the running entry and opens a new one starting now; the context menu starts or
+stops tracking any entry, ⌘. stops it. The toolbar shows the running entry and
+its time, and the file is saved once a minute while it runs. The description
+field suggests favorites (★, from the same `~/.config/rtime/config.yaml` as the
+TUI) and recent descriptions of the entry's account; typing searches all. The CLI/TUI does not depend on anything in `apple/`;
 deleting this directory removes the app completely.
 
 ## How it fits together
@@ -62,5 +69,5 @@ The app opens `RTIME_FILE` if set, else the file opened last time; otherwise use
 - Apple silicon only (`ARCHS = arm64`); an Intel or universal build needs the
   `x86_64-apple-darwin` target and `lipo`.
 - No App Sandbox, ad-hoc signed: fine locally, not for distribution.
-- Live tracking (a running entry, switching project) and description
-  suggestions with favorites are TUI-only so far.
+- Live tracking ends when the app quits or the file is reloaded after an
+  external change (the file keeps the last saved end), as in the TUI.

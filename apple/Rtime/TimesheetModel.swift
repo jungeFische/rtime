@@ -19,6 +19,8 @@ final class TimesheetModel {
         let key: EntryKey?
         var draft: EntryDraft
         var error: String?
+        /// From Switch Project: the saved entry becomes the live one.
+        var startsLive = false
     }
 
     private(set) var overview: Overview?
@@ -36,6 +38,8 @@ final class TimesheetModel {
 
     private static let lastFileKey = "lastFile"
     private static let pollInterval: Duration = .milliseconds(500)
+    /// How often the live entry's running time is redrawn.
+    private static let liveRefresh: Duration = .seconds(15)
 
     // MARK: File
 
@@ -94,7 +98,7 @@ final class TimesheetModel {
     func edit(_ key: EntryKey) {
         guard let sheet else { return }
         do {
-            form = EntryForm(key: key, draft: try sheet.entry(key: key))
+            openForm(EntryForm(key: key, draft: try sheet.entry(key: key)))
         } catch {
             self.error = "\(error)"
         }
@@ -104,22 +108,64 @@ final class TimesheetModel {
     func add(on date: String? = nil) {
         guard let sheet, let overview else { return }
         do {
-            form = EntryForm(key: nil, draft: try sheet.newEntry(date: date ?? overview.today))
+            openForm(EntryForm(key: nil, draft: try sheet.newEntry(date: date ?? overview.today)))
         } catch {
             self.error = "\(error)"
         }
+    }
+
+    /// `p` in the TUI: stop the live entry and start a new one after the form.
+    func switchProject() {
+        guard let sheet else { return }
+        do {
+            let draft = try sheet.switchProject()
+            overview = sheet.overview()
+            openForm(EntryForm(key: nil, draft: draft, startsLive: true))
+        } catch {
+            self.error = "\(error)"
+        }
+    }
+
+    private func openForm(_ entryForm: EntryForm) {
+        if let message = sheet?.refreshFavorites() {
+            notice = message
+        }
+        form = entryForm
     }
 
     /// Save the form; it stays open with the message when the core refuses.
     func save(_ draft: EntryDraft) {
         guard let sheet, let current = form else { return }
         do {
-            try sheet.saveEntry(key: current.key, draft: draft)
+            let key = try sheet.saveEntry(key: current.key, draft: draft)
+            if current.startsLive {
+                try sheet.startLive(key: key)
+            }
             overview = sheet.overview()
             closeForm()
         } catch {
             form?.draft = draft
             form?.error = "\(error)"
+        }
+    }
+
+    /// Descriptions for the form: favorites and recent ones for `account`.
+    func suggestions(account: String, query: String) -> [DescriptionSuggestion] {
+        sheet?.suggestions(account: account, query: query) ?? []
+    }
+
+    // MARK: Live tracking
+
+    func startLive(_ key: EntryKey) { perform { try $0.startLive(key: key) } }
+    func stopLive() { perform { try $0.stopLive() } }
+
+    private func perform(_ action: (Timesheet) throws -> Void) {
+        guard let sheet else { return }
+        do {
+            try action(sheet)
+            overview = sheet.overview()
+        } catch {
+            self.error = "\(error)"
         }
     }
 
@@ -151,13 +197,21 @@ final class TimesheetModel {
 
     // MARK: Watching
 
-    /// Reload when someone else (an editor, the TUI) changes the file.
+    /// Reload when someone else (an editor, the TUI) changes the file; while an
+    /// entry is live, save it once a minute and keep its running time current.
     private func startWatching() {
         watch?.cancel()
         watch = Task { [weak self] in
+            var lastRefresh = ContinuousClock.now
             while !Task.isCancelled {
                 try? await Task.sleep(for: Self.pollInterval)
                 guard let self, let sheet = self.sheet else { return }
+                let saved = (try? sheet.tick()) ?? false
+                let due = self.overview?.live != nil && ContinuousClock.now - lastRefresh >= Self.liveRefresh
+                if saved || due {
+                    self.overview = sheet.overview()
+                    lastRefresh = .now
+                }
                 guard sheet.pollExternalChange() else { continue }
                 if self.form != nil {
                     // Entry keys in the open form may no longer match the file.

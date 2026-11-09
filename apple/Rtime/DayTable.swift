@@ -7,6 +7,8 @@ struct DayTable: View {
     let onEdit: (EntryKey) -> Void
     let onAdd: (String) -> Void
     let onDelete: (EntryKey) -> Void
+    /// Start (`false`) or stop (`true`) tracking this entry.
+    let onToggleLive: (EntryKey, Bool) -> Void
     @State private var newestFirst = true
     @State private var selection: DayTableRow.ID?
 
@@ -20,7 +22,13 @@ struct DayTable: View {
                     case .day(let day):
                         Text(day.label).fontWeight(day.isToday ? .bold : .regular)
                     case .entry(let entry):
-                        Text("\(entry.start)–\(entry.end)").monospacedDigit()
+                        HStack(spacing: 4) {
+                            Text("\(entry.start)–\(entry.end)").monospacedDigit()
+                            if entry.live {
+                                Circle().fill(.green).frame(width: 7, height: 7).help("Live")
+                            }
+                        }
+                        .foregroundStyle(entry.invalid ? .red : .primary)
                     }
                 }
                 .width(min: 110, ideal: 130)
@@ -98,6 +106,7 @@ struct DayTable: View {
                         Button("New Entry on This Day") { onAdd(day.date) }
                     case .entry(let entry):
                         Button("Edit…") { onEdit(entry.key) }
+                        Button(entry.live ? "Stop Tracking" : "Start Tracking") { onToggleLive(entry.key, entry.live) }
                         Button("New Entry on This Day") { onAdd(entry.key.date) }
                         Divider()
                         Button("Delete…", role: .destructive) { onDelete(entry.key) }

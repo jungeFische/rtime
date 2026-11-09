@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use chrono::NaiveDate;
+use serde::Serialize;
 
 use crate::model::TimesheetFile;
 
@@ -22,7 +23,7 @@ pub struct DescriptionUse {
 }
 
 /// A row in the description picker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Suggestion {
     pub text: String,
     pub favorite: bool,
