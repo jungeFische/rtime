@@ -468,7 +468,7 @@ mod tests {
 
     #[test]
     fn round_trip_serialization() {
-        let contents = include_str!("../examples/timesheet.yaml");
+        let contents = include_str!("../../examples/timesheet.yaml");
         let mut file: TimesheetFile = serde_saphyr::from_str(contents).unwrap();
         let mut path = std::env::temp_dir();
         path.push("rtime_roundtrip_test.yaml");

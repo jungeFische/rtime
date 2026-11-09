@@ -11,11 +11,11 @@ use ratatui::crossterm::{
 };
 use ratatui::widgets::TableState;
 
-use rtime::config::FavoritesSource;
-use rtime::edit::collect_entry_metadata;
-use rtime::filter::Filters;
-use rtime::model::TimesheetFile;
-use rtime::watcher::FileWatch;
+use rtime_core::config::FavoritesSource;
+use rtime_core::edit::collect_entry_metadata;
+use rtime_core::filter::Filters;
+use rtime_core::model::TimesheetFile;
+use rtime_core::watcher::FileWatch;
 
 pub(crate) mod draw;
 pub(crate) mod edit;
@@ -126,7 +126,7 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use rtime::model::TimesheetFile;
+    use rtime_core::model::TimesheetFile;
 
     use super::*;
 
@@ -137,7 +137,7 @@ mod tests {
             days: Default::default(),
         };
         let now = Local::now().time();
-        rtime::edit::seed_today_if_empty(&mut file, today, now);
+        rtime_core::edit::seed_today_if_empty(&mut file, today, now);
 
         // Use a temp path: App::new persists the seed to disk.
         let path = std::env::temp_dir().join("rtime_seed_persist_test.yaml");

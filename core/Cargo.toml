@@ -1,0 +1,13 @@
+[package]
+name = "rtime-core"
+# Not versioned on its own: it ships inside the rtime CLI and the apps.
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Timesheet model, filters and editing logic shared by every rtime front end"
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true

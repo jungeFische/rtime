@@ -2,32 +2,37 @@
 
 ## Module Architecture
 
-The crate has two halves. The **library** (`src/lib.rs`, imported as `rtime::…`) holds
-the timesheet model and everything a front end needs, with no terminal code. The
-**binary** (`src/main.rs` + `plain.rs` + `tui/`) is the CLI and TUI built on top of it.
+The repository is a Cargo workspace with two crates. **`rtime-core`** (`core/`,
+imported as `rtime_core::…`) holds the timesheet model and everything a front end
+needs, with no terminal code and no terminal dependencies. **`rtime`** (the root
+package: `src/main.rs` + `plain.rs` + `editor.rs` + `tui/`) is the CLI and TUI built
+on top of it. App front ends that need platform toolchains (Tauri, Xcode) live
+outside the workspace as projects of their own and depend on `core/` by path.
 
 ```
-src/
-├── lib.rs      Library root: declares the core modules below
-├── config.rs   Optional user config file (description favorites), read-only
-├── edit.rs     Edit widget helpers, metadata collection, entry defaults
-├── editor.rs   External editor resolution and launch
-├── filter.rs   Filters (date range, billable, facets), FlatRow, day/account totals
-├── model.rs    Shared data types and helpers
-├── suggest.rs  Description history per account, suggestion ranking and search
-├── watcher.rs  File modification time polling for auto-reload
-│
-├── main.rs     Binary entry point: CLI parsing, YAML loading, mode dispatch
-├── plain.rs    Plain text output renderer
-└── tui/        Interactive terminal UI (ratatui)
-    ├── mod.rs    Entry point (`run`), `App::new`
-    ├── state.rs  App state, sidebar, editing, save/reload
-    ├── input.rs  Event loop and key handling
-    ├── draw.rs   All rendering
-    └── theme.rs  Style roles and light/dark presets
+core/src/          rtime-core
+├── lib.rs         Crate root: declares the modules below
+├── config.rs      Optional user config file (description favorites), read-only
+├── edit.rs        Edit widget helpers, metadata collection, entry defaults
+├── filter.rs      Filters (date range, billable, facets), FlatRow, day/account totals
+├── model.rs       Shared data types and helpers
+├── suggest.rs     Description history per account, suggestion ranking and search
+└── watcher.rs     File modification time polling for auto-reload
+
+src/               rtime (CLI binary)
+├── main.rs        Entry point: CLI parsing, YAML loading, mode dispatch
+├── editor.rs      External editor resolution and launch ($EDITOR, goto line)
+├── plain.rs       Plain text output renderer
+└── tui/           Interactive terminal UI (ratatui)
+    ├── mod.rs       Entry point (`run`), `App::new`
+    ├── state.rs     App state, sidebar, editing, save/reload
+    ├── input.rs     Event loop and key handling
+    ├── draw.rs      All rendering
+    └── theme.rs     Style roles and light/dark presets
 ```
 
-Library modules never reference `plain.rs` or `tui/`; the binary uses them through `rtime::…` paths.
+`rtime-core` never depends on the CLI; the CLI uses it through `rtime_core::…` paths.
+`cargo test` in the root runs the tests of both crates (`default-members`).
 
 ### Dependency graph
 
@@ -168,7 +173,7 @@ struct App {
     file: TimesheetFile,            // parsed data (replaced on reload)
     path: PathBuf,                  // file path for editor and reload
 
-    // Filter state (rtime::filter::Filters)
+    // Filter state (rtime_core::filter::Filters)
     filters: Filters {
         date: DateFilter,           // All | Month | Week | Today
         month: NaiveDate,           // first day of the month shown by Month

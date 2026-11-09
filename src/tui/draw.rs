@@ -6,7 +6,7 @@ use ratatui::{
     widgets::{Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table},
 };
 
-use rtime::model::format_hm;
+use rtime_core::model::format_hm;
 use crate::tui::state::FilterKind;
 use crate::tui::edit::{form_hints, render::draw_edit_form, EDIT_FORM_HEIGHT};
 
@@ -617,11 +617,11 @@ mod tests {
     use ratatui::style::Color;
     use ratatui::widgets::TableState;
 
-    use rtime::model::{EntryId, TimeEntry, TimesheetFile};
+    use rtime_core::model::{EntryId, TimeEntry, TimesheetFile};
     use crate::tui::state::AppMessage;
-    use rtime::filter::Filters;
+    use rtime_core::filter::Filters;
     use crate::tui::{AppMessageKind, MESSAGES_VIEWPORT_LINES, ThemeMode};
-    use rtime::watcher::FileWatch;
+    use rtime_core::watcher::FileWatch;
 
     use super::*;
 
@@ -663,7 +663,7 @@ mod tests {
         );
 
         let (all_tags, all_projects, all_accounts, all_descriptions) =
-            rtime::edit::collect_entry_metadata(&file);
+            rtime_core::edit::collect_entry_metadata(&file);
         let mut app = App {
             file,
             path: std::env::temp_dir().join("rtime_draw_test.yaml"),
@@ -687,7 +687,7 @@ mod tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            favorites: rtime::config::FavoritesSource::default(),
+            favorites: rtime_core::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: true,
@@ -774,7 +774,7 @@ mod tests {
 
     #[test]
     fn description_picker_shows_favorites_and_where_suggestions_come_from() {
-        use rtime::config::{Favorites, FavoritesSource};
+        use rtime_core::config::{Favorites, FavoritesSource};
         let mut app = sample_app(ThemeMode::Auto);
         app.file.days.insert(
             DATE - chrono::Duration::days(1),
