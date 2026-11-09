@@ -2,76 +2,153 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ContentView: View {
-    let model: TimesheetModel
+    @Bindable var model: TimesheetModel
     @State private var choosingFile = false
 
     var body: some View {
-        content
-            .toolbar {
-                ToolbarItem {
-                    Button("Open…", systemImage: "folder") { choosingFile = true }
+        Group {
+            if let overview = model.overview {
+                NavigationSplitView {
+                    FilterSidebar(model: model, filters: overview.filters)
+                        .navigationSplitViewColumnWidth(min: 200, ideal: 240)
+                } detail: {
+                    detail(overview)
+                }
+            } else {
+                welcome
+            }
+        }
+        .toolbar {
+            if model.overview != nil {
+                ToolbarItem(placement: .principal) {
+                    Picker("View", selection: $model.mode) {
+                        ForEach(TimesheetModel.Mode.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .help("Days or accounts (g in the TUI)")
                 }
                 ToolbarItem {
                     Button("Reload", systemImage: "arrow.clockwise") { model.reload() }
-                        .disabled(model.overview == nil)
+                        .help("Read the file again")
                 }
             }
-            .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.yaml, .plainText]) { result in
-                if case .success(let url) = result {
-                    model.open(path: url.path)
-                }
+            ToolbarItem {
+                Button("Open…", systemImage: "folder") { choosingFile = true }
             }
-            .navigationTitle(model.overview.map { URL(fileURLWithPath: $0.path).lastPathComponent } ?? "rtime")
-            .navigationSubtitle(model.overview.map { "\($0.totalEntries) entries · \(formatHm($0.totalMinutes))" } ?? "")
+        }
+        .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.yaml, .plainText]) { result in
+            if case .success(let url) = result {
+                model.open(path: url.path)
+            }
+        }
+        .navigationTitle(model.overview.map { URL(fileURLWithPath: $0.path).lastPathComponent } ?? "rtime")
+        .navigationSubtitle(model.overview?.path ?? "")
     }
 
-    @ViewBuilder
-    private var content: some View {
-        if let overview = model.overview {
-            VStack(spacing: 0) {
-                if let error = model.error {
-                    banner(error, color: .red)
-                }
-                ForEach(overview.warnings, id: \.self) { banner($0, color: .orange) }
-                DayTable(days: overview.days)
+    private func detail(_ overview: Overview) -> some View {
+        VStack(spacing: 0) {
+            if let error = model.error {
+                Banner(text: error, color: .red) { model.error = nil }
             }
-        } else {
-            ContentUnavailableView {
-                Label("No timesheet open", systemImage: "clock")
-            } description: {
-                Text(model.error ?? "Open a timesheet YAML file.")
-            } actions: {
-                Button("Open…") { choosingFile = true }
+            if let notice = model.notice {
+                Banner(text: notice, color: .blue) { model.notice = nil }
+            }
+            SummaryBar(overview: overview) { model.resetFilters() }
+            Divider()
+            switch model.mode {
+            case .days:
+                DayTable(days: overview.days)
+            case .accounts:
+                AccountTable(accounts: overview.accounts) { model.showAccount($0) }
+            }
+            if !overview.warnings.isEmpty {
+                Divider()
+                Warnings(warnings: overview.warnings)
             }
         }
     }
 
-    private func banner(_ text: String, color: Color) -> some View {
-        Text(text)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(8)
-            .background(color.opacity(0.15))
+    private var welcome: some View {
+        ContentUnavailableView {
+            Label("No timesheet open", systemImage: "clock")
+        } description: {
+            Text(model.error ?? "Open a timesheet YAML file to get started.")
+        } actions: {
+            Button("Open…") { choosingFile = true }
+                .buttonStyle(.borderedProminent)
+        }
     }
 }
 
-struct DayTable: View {
-    let days: [DayRow]
+/// Totals over what the filters show, and a way out when they hide something.
+struct SummaryBar: View {
+    let overview: Overview
+    let onReset: () -> Void
 
     var body: some View {
-        Table(days) {
-            TableColumn("Date", value: \.date)
-                .width(min: 90, ideal: 100)
-            TableColumn("Entries") { Text("\($0.entryCount)").monospacedDigit() }
-                .width(min: 50, ideal: 60)
-            TableColumn("Total") { Text(formatHm($0.totalMinutes)).monospacedDigit() }
-                .width(min: 50, ideal: 60)
-            TableColumn("Billable") { Text(formatHm($0.billableMinutes)).monospacedDigit() }
-                .width(min: 50, ideal: 60)
-            TableColumn("Projects", value: \.projects)
+        HStack(spacing: 18) {
+            total("Total", overview.totalMinutes)
+            total("Billable", overview.billableMinutes)
+            total("Non-billable", overview.totalMinutes - overview.billableMinutes)
+            Spacer()
+            if overview.filters.hidden > 0 {
+                Text("Filtered · \(overview.filters.hidden) hidden")
+                    .font(.callout)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(.purple.opacity(0.15), in: Capsule())
+                    .foregroundStyle(.purple)
+                Button("Reset", action: onReset)
+                    .buttonStyle(.link)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private func total(_ title: String, _ minutes: Int64) -> some View {
+        HStack(spacing: 4) {
+            Text(title).foregroundStyle(.secondary)
+            Text(formatHm(minutes)).fontWeight(.semibold).monospacedDigit()
         }
     }
 }
 
-extension DayRow: Identifiable {
-    public var id: String { date }
+struct Warnings: View {
+    let warnings: [String]
+    @State private var expanded = false
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(warnings, id: \.self) { Text($0).textSelection(.enabled) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 120)
+        } label: {
+            Label("\(warnings.count) overlap\(warnings.count == 1 ? "" : "s")", systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.orange)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+    }
+}
+
+struct Banner: View {
+    let text: String
+    let color: Color
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack {
+            Text(text).textSelection(.enabled)
+            Spacer()
+            Button("Dismiss", action: onDismiss).buttonStyle(.link)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(color.opacity(0.15))
+    }
 }

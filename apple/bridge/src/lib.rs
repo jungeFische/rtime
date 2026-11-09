@@ -1,15 +1,19 @@
 //! Swift-facing API of rtime-core for the Apple apps.
 //!
 //! UniFFI generates the Swift side from the `#[uniffi::export]` items below.
-//! Types here are plain records shaped for SwiftUI; the logic stays in
-//! `rtime_core::session::Session`.
+//! The types here mirror the core's view types in shapes Swift can take
+//! (dates as ISO strings, sets as sorted lists); all logic stays in
+//! `rtime_core::session::Session` and `rtime_core::filter::Filters`.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use chrono::Local;
+use chrono::{Datelike, Local, NaiveDate};
+use rtime_core::filter::{BillableFilter, DateFilter, Facet, Filters};
 use rtime_core::session::Session;
 
 uniffi::setup_scaffolding!();
+
+// -- Errors --------------------------------------------------------------------
 
 #[derive(Debug, uniffi::Error)]
 pub enum RtimeError {
@@ -33,11 +37,118 @@ impl From<String> for RtimeError {
     }
 }
 
-/// One day of the filtered view.
+// -- Filters -------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DateRange {
+    All,
+    Month,
+    Week,
+    Today,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum Billable {
+    All,
+    Billable,
+    NonBillable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FilterFacet {
+    Account,
+    Project,
+    Tag,
+}
+
+impl From<FilterFacet> for Facet {
+    fn from(f: FilterFacet) -> Self {
+        match f {
+            FilterFacet::Account => Facet::Account,
+            FilterFacet::Project => Facet::Project,
+            FilterFacet::Tag => Facet::Tag,
+        }
+    }
+}
+
+/// One checkbox of a filter section.
+#[derive(uniffi::Record)]
+pub struct FacetValue {
+    /// Empty for "(no account)" etc.; pass it back unchanged.
+    pub name: String,
+    pub label: String,
+    pub active: bool,
+}
+
+#[derive(uniffi::Record)]
+pub struct FacetSection {
+    pub facet: FilterFacet,
+    pub title: String,
+    pub values: Vec<FacetValue>,
+    /// Some values are switched off.
+    pub restricting: bool,
+}
+
+#[derive(uniffi::Record)]
+pub struct FilterState {
+    pub date: DateRange,
+    /// e.g. "Sep 2026"
+    pub month_label: String,
+    /// e.g. "KW 38 (14.09.)"
+    pub week_label: String,
+    pub billable: Billable,
+    pub sections: Vec<FacetSection>,
+    /// Entries hidden by the filters.
+    pub hidden: u32,
+}
+
+// -- View ----------------------------------------------------------------------
+
+/// Addresses an entry by its day and position within that day.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct EntryKey {
+    /// ISO date (`2026-11-09`).
+    pub date: String,
+    pub index: u32,
+}
+
+#[derive(uniffi::Record)]
+pub struct EntryRow {
+    pub key: EntryKey,
+    pub start: String,
+    pub end: String,
+    pub project: String,
+    pub account: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub net_minutes: i64,
+    pub break_minutes: u32,
+    pub billable: bool,
+    /// Overlaps another entry on the same day.
+    pub invalid: bool,
+}
+
 #[derive(uniffi::Record)]
 pub struct DayRow {
     /// ISO date (`2026-11-09`).
     pub date: String,
+    /// e.g. "Mon 09.11.2026"
+    pub label: String,
+    pub is_today: bool,
+    pub entry_count: u32,
+    pub total_minutes: i64,
+    pub billable_minutes: i64,
+    pub break_minutes: i64,
+    pub projects: String,
+    /// In file order (by start time).
+    pub entries: Vec<EntryRow>,
+}
+
+#[derive(uniffi::Record)]
+pub struct AccountRow {
+    /// Empty for entries without an account; pass it back unchanged.
+    pub account: String,
+    pub label: String,
     pub entry_count: u32,
     pub total_minutes: i64,
     pub billable_minutes: i64,
@@ -48,11 +159,17 @@ pub struct DayRow {
 pub struct Overview {
     pub path: String,
     pub total_entries: u32,
+    /// Totals over the entries that pass the filters.
     pub total_minutes: i64,
+    pub billable_minutes: i64,
     /// Newest day first.
     pub days: Vec<DayRow>,
+    pub accounts: Vec<AccountRow>,
     pub warnings: Vec<String>,
+    pub filters: FilterState,
 }
+
+// -- Timesheet -----------------------------------------------------------------
 
 /// An open timesheet file.
 #[derive(uniffi::Object)]
@@ -60,10 +177,18 @@ pub struct Timesheet {
     session: Mutex<Session>,
 }
 
+fn today() -> NaiveDate {
+    Local::now().date_naive()
+}
+
 impl Timesheet {
     fn session(&self) -> MutexGuard<'_, Session> {
         // A panic while holding the lock leaves the session usable.
         self.session.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn change_filters(&self, change: impl FnOnce(&mut Filters)) {
+        change(self.session().filters_mut());
     }
 }
 
@@ -71,30 +196,13 @@ impl Timesheet {
 impl Timesheet {
     #[uniffi::constructor]
     pub fn open(path: String) -> Result<Arc<Self>, RtimeError> {
-        let session = Session::open(path, Local::now().date_naive())?;
+        let session = Session::open(path, today())?;
         Ok(Arc::new(Self { session: Mutex::new(session) }))
     }
 
     pub fn overview(&self) -> Overview {
-        let view = self.session().view(Local::now().date_naive());
-        Overview {
-            path: view.path,
-            total_entries: view.total_entries as u32,
-            total_minutes: view.days.iter().map(|d| d.total_minutes).sum(),
-            days: view
-                .days
-                .iter()
-                .rev()
-                .map(|d| DayRow {
-                    date: d.date.to_string(),
-                    entry_count: d.entry_count as u32,
-                    total_minutes: d.total_minutes,
-                    billable_minutes: d.billable_minutes,
-                    projects: d.projects.clone(),
-                })
-                .collect(),
-            warnings: view.warnings,
-        }
+        let session = self.session();
+        build_overview(&session, today())
     }
 
     pub fn reload(&self) -> Result<(), RtimeError> {
@@ -104,5 +212,162 @@ impl Timesheet {
     /// Whether someone else changed the file; reported once per change.
     pub fn poll_external_change(&self) -> bool {
         self.session().poll_external_change()
+    }
+
+    // Filters. Each returns nothing; call `overview()` afterwards.
+
+    pub fn set_date_range(&self, range: DateRange) {
+        self.change_filters(|f| {
+            f.date = match range {
+                DateRange::All => DateFilter::All,
+                DateRange::Month => DateFilter::Month,
+                DateRange::Week => DateFilter::Week,
+                DateRange::Today => DateFilter::Today,
+            }
+        });
+    }
+
+    /// Previous (`-1`) or next (`1`) week or month; switches to the month
+    /// range when neither is active.
+    pub fn step_period(&self, delta: i32) {
+        self.change_filters(|f| f.step_period(delta));
+    }
+
+    pub fn set_billable(&self, billable: Billable) {
+        self.change_filters(|f| {
+            f.billable = match billable {
+                Billable::All => BillableFilter::All,
+                Billable::Billable => BillableFilter::Billable,
+                Billable::NonBillable => BillableFilter::NonBillable,
+            }
+        });
+    }
+
+    pub fn toggle_value(&self, facet: FilterFacet, name: String) {
+        self.change_filters(|f| f.toggle(facet.into(), &name));
+    }
+
+    /// Show only `name`, or the whole section again if it already is the only one.
+    pub fn isolate_value(&self, facet: FilterFacet, name: String) {
+        self.session().isolate(facet.into(), &name);
+    }
+
+    /// Only this account's entries (the account view's drill-down).
+    pub fn show_account(&self, account: String) {
+        self.change_filters(|f| f.accounts = [account].into());
+    }
+
+    pub fn reset_filters(&self) {
+        self.session().reset_filters();
+    }
+}
+
+fn build_overview(session: &Session, today: NaiveDate) -> Overview {
+    let view = session.view(today);
+    let filters = session.filters();
+    let invalid: std::collections::HashSet<(NaiveDate, usize)> =
+        view.invalid.iter().map(|r| (r.date, r.index)).collect();
+
+    let days = view
+        .days
+        .iter()
+        .rev()
+        .map(|d| DayRow {
+            date: d.date.to_string(),
+            label: d.date.format("%a %d.%m.%Y").to_string(),
+            is_today: d.date == today,
+            entry_count: d.entry_count as u32,
+            total_minutes: d.total_minutes,
+            billable_minutes: d.billable_minutes,
+            break_minutes: d.break_minutes,
+            projects: d.projects.clone(),
+            entries: view
+                .rows
+                .iter()
+                .filter(|r| r.date == d.date)
+                .map(|r| EntryRow {
+                    key: EntryKey { date: r.date.to_string(), index: r.entry_index as u32 },
+                    start: r.start.clone(),
+                    end: r.end_time.clone(),
+                    project: r.project.clone(),
+                    account: r.account.clone(),
+                    description: r.description.clone(),
+                    tags: r.tags.clone(),
+                    net_minutes: r.net_minutes,
+                    break_minutes: r.break_mins,
+                    billable: r.billable,
+                    invalid: invalid.contains(&(r.date, r.entry_index)),
+                })
+                .collect(),
+        })
+        .collect();
+
+    let accounts = view
+        .accounts
+        .iter()
+        .map(|a| AccountRow {
+            account: a.account.clone(),
+            label: Facet::Account.display(&a.account).to_string(),
+            entry_count: a.entry_count as u32,
+            total_minutes: a.total_minutes,
+            billable_minutes: a.billable_minutes,
+            projects: a.projects.clone(),
+        })
+        .collect();
+
+    let sections = Facet::ALL
+        .into_iter()
+        .map(|facet| {
+            let offered = session.offered(facet);
+            let active = filters.active(facet);
+            FacetSection {
+                facet: match facet {
+                    Facet::Account => FilterFacet::Account,
+                    Facet::Project => FilterFacet::Project,
+                    Facet::Tag => FilterFacet::Tag,
+                },
+                title: facet.title().to_string(),
+                restricting: filters.active_count(facet, &offered) < offered.len(),
+                values: offered
+                    .iter()
+                    .map(|name| FacetValue {
+                        name: name.clone(),
+                        label: facet.display(name).to_string(),
+                        active: active.contains(name),
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+
+    Overview {
+        path: view.path,
+        total_entries: view.total_entries as u32,
+        total_minutes: view.days.iter().map(|d| d.total_minutes).sum(),
+        billable_minutes: view.days.iter().map(|d| d.billable_minutes).sum(),
+        days,
+        accounts,
+        warnings: view.warnings,
+        filters: FilterState {
+            date: match filters.date {
+                DateFilter::All => DateRange::All,
+                DateFilter::Month => DateRange::Month,
+                DateFilter::Week => DateRange::Week,
+                DateFilter::Today => DateRange::Today,
+            },
+            month_label: filters.month.format("%b %Y").to_string(),
+            week_label: format!(
+                "KW {} ({})",
+                filters.week.iso_week().week(),
+                filters.week.format("%d.%m.")
+            ),
+            billable: match filters.billable {
+                BillableFilter::All => Billable::All,
+                BillableFilter::Billable => Billable::Billable,
+                BillableFilter::NonBillable => Billable::NonBillable,
+            },
+            sections,
+            hidden: (view.total_entries - view.rows.len()) as u32,
+        },
     }
 }

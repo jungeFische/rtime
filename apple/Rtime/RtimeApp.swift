@@ -7,7 +7,7 @@ struct RtimeApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(model: model)
-                .frame(minWidth: 640, minHeight: 420)
+                .frame(minWidth: 900, minHeight: 500)
                 .task { model.openInitialFile() }
         }
     }
