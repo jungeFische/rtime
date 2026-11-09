@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{NaiveDate, NaiveTime};
+use chrono::{Datelike, NaiveDate, NaiveTime};
 use serde::{Deserialize, Serialize};
 
 use crate::edit::{clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date};
@@ -44,12 +44,33 @@ pub struct Names {
     pub tags: Vec<String>,
 }
 
-/// Whether some entry lacks the value, so a filter list can offer "(no …)".
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct Missing {
-    pub account: bool,
-    pub project: bool,
-    pub tags: bool,
+/// One value of a filter section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FacetValue {
+    /// [`NO_VALUE`] for "(no account)" etc.; pass it back unchanged.
+    pub name: String,
+    pub label: String,
+    pub active: bool,
+}
+
+/// A filter section (accounts, projects or tags) ready to render.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FacetSection {
+    pub facet: Facet,
+    pub title: String,
+    /// Every name in the file, then [`NO_VALUE`] when some entry lacks one.
+    pub values: Vec<FacetValue>,
+    /// Some values are switched off.
+    pub restricting: bool,
+}
+
+/// What the filter controls show besides the [`Filters`] themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FilterLabels {
+    /// e.g. "Sep 2026"
+    pub month: String,
+    /// e.g. "KW 38 (14.09.)"
+    pub week: String,
 }
 
 /// Everything a front end renders.
@@ -67,8 +88,10 @@ pub struct View {
     /// Entries that overlap another one on the same day.
     pub invalid: Vec<EntryRef>,
     pub warnings: Vec<String>,
+    /// For pickers in an entry form.
     pub names: Names,
-    pub missing: Missing,
+    pub sections: Vec<FacetSection>,
+    pub labels: FilterLabels,
 }
 
 pub struct Session {
@@ -131,6 +154,12 @@ impl Session {
         self.filters.isolate(facet, name, &offered);
     }
 
+    /// Every value of `facet` again (the "All" choice of a filter section).
+    pub fn show_all(&mut self, facet: Facet) {
+        let offered = self.offered(facet);
+        self.filters.show_all(facet, &offered);
+    }
+
     pub fn reset_filters(&mut self) {
         let Names { accounts, projects, tags } = &self.names;
         self.filters.reset(accounts, projects, tags);
@@ -153,11 +182,33 @@ impl Session {
                 .collect(),
             warnings: collect_overlap_warnings(&self.file),
             names: self.names.clone(),
-            missing: Missing {
-                account: all().any(|e| Facet::Account.lacks_value(e)),
-                project: all().any(|e| Facet::Project.lacks_value(e)),
-                tags: all().any(|e| Facet::Tag.lacks_value(e)),
+            sections: Facet::ALL.into_iter().map(|f| self.section(f)).collect(),
+            labels: FilterLabels {
+                month: self.filters.month.format("%b %Y").to_string(),
+                week: format!(
+                    "KW {} ({})",
+                    self.filters.week.iso_week().week(),
+                    self.filters.week.format("%d.%m.")
+                ),
             },
+        }
+    }
+
+    fn section(&self, facet: Facet) -> FacetSection {
+        let offered = self.offered(facet);
+        let active = self.filters.active(facet);
+        FacetSection {
+            facet,
+            title: facet.title().to_string(),
+            restricting: self.filters.active_count(facet, &offered) < offered.len(),
+            values: offered
+                .iter()
+                .map(|name| FacetValue {
+                    name: name.clone(),
+                    label: facet.display(name).to_string(),
+                    active: active.contains(name),
+                })
+                .collect(),
         }
     }
 
@@ -425,5 +476,27 @@ mod tests {
         s.reset_filters();
         let view = s.view(today());
         assert_eq!(view.rows.len(), view.total_entries);
+    }
+
+    #[test]
+    fn view_sections_list_every_value_with_labels() {
+        let mut s = session("sections");
+        let mut entry = s.entry(first_ref(&s)).unwrap().clone();
+        entry.account.clear();
+        s.save_entry(None, date(9), entry).unwrap();
+        s.filters_mut().show_only(Facet::Account, NO_VALUE);
+
+        let view = s.view(today());
+        let accounts = &view.sections[0];
+        assert_eq!(accounts.facet, Facet::Account);
+        assert!(accounts.restricting);
+        let none = accounts.values.last().unwrap();
+        assert_eq!((none.name.as_str(), none.label.as_str(), none.active), ("", "(no account)", true));
+        assert_eq!(accounts.values.iter().filter(|v| v.active).count(), 1);
+        assert_eq!(view.labels.month, "Jan 2030");
+        assert_eq!(view.labels.week, "KW 1 (31.12.)");
+
+        s.show_all(Facet::Account);
+        assert!(!s.view(today()).sections[0].restricting);
     }
 }

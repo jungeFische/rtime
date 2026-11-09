@@ -1,61 +1,30 @@
 <script>
-  import { addDays, addMonths, monthLabel, weekLabel, NO_VALUE, NONE_LABEL } from './format.js';
-
-  let { view, onchange, onreset } = $props();
+  // Shows the filter state from the view; every change is a backend command
+  // that returns the new view, so the rules stay in rtime-core.
+  let { view, onfilter } = $props();
 
   const f = $derived(view.filters);
-  const set = (patch) => onchange({ ...f, ...patch });
-
-  const withNone = (names, missing) => (missing ? [...names, NO_VALUE] : names);
-  const facets = $derived([
-    { key: 'accounts', title: 'Accounts', names: withNone(view.names.accounts, view.missing.account) },
-    { key: 'projects', title: 'Projects', names: withNone(view.names.projects, view.missing.project) },
-    { key: 'tags', title: 'Tags', names: withNone(view.names.tags, view.missing.tags) },
-  ]);
-
-  const activeCount = (key, names) => names.filter((n) => f[key].includes(n)).length;
-
-  function toggle(key, name) {
-    const active = new Set(f[key]);
-    if (active.has(name)) active.delete(name);
-    else active.add(name);
-    set({ [key]: [...active] });
-  }
-
-  /** Keep only `name`; if it already is the only one, enable the whole section. */
-  function only(key, name, names) {
-    const isOnly = activeCount(key, names) === 1 && f[key].includes(name);
-    set({ [key]: isOnly ? [...names, NO_VALUE] : [name] });
-  }
-
-  const label = (key, name) => (name === NO_VALUE ? NONE_LABEL[key] : name);
 </script>
 
 <aside class="sidebar">
   <section>
     <h3 class:restricting={f.date !== 'all'}>Date range</h3>
     <label class="radio">
-      <input type="radio" name="date" checked={f.date === 'all'} onchange={() => set({ date: 'all' })} />
+      <input type="radio" name="date" checked={f.date === 'all'} onchange={() => onfilter((a) => a.setDateRange('all'))} />
       All
     </label>
-    <div class="period">
-      <label class="radio">
-        <input type="radio" name="date" checked={f.date === 'month'} onchange={() => set({ date: 'month' })} />
-        {monthLabel(f.month)}
-      </label>
-      <button class="step" title="Previous month" onclick={() => set({ date: 'month', month: addMonths(f.month, -1) })}>‹</button>
-      <button class="step" title="Next month" onclick={() => set({ date: 'month', month: addMonths(f.month, 1) })}>›</button>
-    </div>
-    <div class="period">
-      <label class="radio">
-        <input type="radio" name="date" checked={f.date === 'week'} onchange={() => set({ date: 'week' })} />
-        {weekLabel(f.week)}
-      </label>
-      <button class="step" title="Previous week" onclick={() => set({ date: 'week', week: addDays(f.week, -7) })}>‹</button>
-      <button class="step" title="Next week" onclick={() => set({ date: 'week', week: addDays(f.week, 7) })}>›</button>
-    </div>
+    {#each [['month', view.labels.month, 'month'], ['week', view.labels.week, 'week']] as [range, text, unit]}
+      <div class="period">
+        <label class="radio">
+          <input type="radio" name="date" checked={f.date === range} onchange={() => onfilter((a) => a.setDateRange(range))} />
+          {text}
+        </label>
+        <button class="step" title="Previous {unit}" onclick={() => onfilter((a) => a.stepPeriod(range, -1))}>‹</button>
+        <button class="step" title="Next {unit}" onclick={() => onfilter((a) => a.stepPeriod(range, 1))}>›</button>
+      </div>
+    {/each}
     <label class="radio">
-      <input type="radio" name="date" checked={f.date === 'today'} onchange={() => set({ date: 'today' })} />
+      <input type="radio" name="date" checked={f.date === 'today'} onchange={() => onfilter((a) => a.setDateRange('today'))} />
       Today
     </label>
   </section>
@@ -64,30 +33,30 @@
     <h3 class:restricting={f.billable !== 'all'}>Billable</h3>
     {#each [['all', 'All'], ['billable', 'Billable'], ['nonbillable', 'Non-billable']] as [value, text]}
       <label class="radio">
-        <input type="radio" name="billable" checked={f.billable === value} onchange={() => set({ billable: value })} />
+        <input type="radio" name="billable" checked={f.billable === value} onchange={() => onfilter((a) => a.setBillable(value))} />
         {text}
       </label>
     {/each}
   </section>
 
-  {#each facets as facet (facet.key)}
-    {@const count = activeCount(facet.key, facet.names)}
+  {#each view.sections as section (section.facet)}
+    {@const count = section.values.filter((v) => v.active).length}
     <section>
-      <h3 class:restricting={count < facet.names.length}>
-        {facet.title}
-        {#if count < facet.names.length}<span class="count">{count}/{facet.names.length}</span>{/if}
+      <h3 class:restricting={section.restricting}>
+        {section.title}
+        {#if section.restricting}<span class="count">{count}/{section.values.length}</span>{/if}
       </h3>
-      {#each facet.names as name (name)}
+      {#each section.values as value (value.name)}
         <div class="value">
           <label>
-            <input type="checkbox" checked={f[facet.key].includes(name)} onchange={() => toggle(facet.key, name)} />
-            <span class:none={name === NO_VALUE}>{label(facet.key, name)}</span>
+            <input type="checkbox" checked={value.active} onchange={() => onfilter((a) => a.toggleValue(section.facet, value.name))} />
+            <span class:none={value.name === ''}>{value.label}</span>
           </label>
-          <button class="only" title="Show only this" onclick={() => only(facet.key, name, facet.names)}>only</button>
+          <button class="only" title="Show only this" onclick={() => onfilter((a) => a.isolateValue(section.facet, value.name))}>only</button>
         </div>
       {/each}
     </section>
   {/each}
 
-  <button class="reset" onclick={onreset}>Reset filters</button>
+  <button class="reset" onclick={() => onfilter((a) => a.resetFilters())}>Reset filters</button>
 </aside>

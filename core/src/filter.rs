@@ -202,17 +202,27 @@ impl Filters {
         }
     }
 
+    /// Show only `name` in `facet` (also switching off its "(no …)" entries).
+    pub fn show_only(&mut self, facet: Facet, name: &str) {
+        *self.active_mut(facet) = BTreeSet::from([name.to_string()]);
+    }
+
+    /// Show every value of `facet` again.
+    pub fn show_all(&mut self, facet: Facet, offered: &[String]) {
+        *self.active_mut(facet) = all_active(offered);
+    }
+
     /// Keep only `name` active in `facet` — "(no account)" style entries are
     /// switched off too, so totals cover exactly that value. If it already is
     /// the only active one of `offered` (the values a front end lists), enable
     /// the whole section again.
     pub fn isolate(&mut self, facet: Facet, name: &str, offered: &[String]) {
         let only_this = self.active_count(facet, offered) == 1 && self.active(facet).contains(name);
-        *self.active_mut(facet) = if only_this {
-            all_active(offered)
+        if only_this {
+            self.show_all(facet, offered);
         } else {
-            BTreeSet::from([name.to_string()])
-        };
+            self.show_only(facet, name);
+        }
     }
 
     /// Clear every filter: all dates, billable and non-billable, every value.
