@@ -103,11 +103,20 @@ fn toggle_value(state: State<AppState>, facet: Facet, name: String) -> SessionRe
     })
 }
 
-/// Only `name`, or the whole section again if it already is the only one.
+/// Only `name` in this section (a plain click; also the account view's drill-down).
 #[tauri::command]
-fn isolate_value(state: State<AppState>, facet: Facet, name: String) -> SessionResult<View> {
+fn show_only(state: State<AppState>, facet: Facet, name: String) -> SessionResult<View> {
     with_session(&state, |s| {
-        s.isolate(facet, &name);
+        s.filters_mut().show_only(facet, &name);
+        Ok(())
+    })
+}
+
+/// Every value of this section (its "All" choice).
+#[tauri::command]
+fn show_all(state: State<AppState>, facet: Facet) -> SessionResult<View> {
+    with_session(&state, |s| {
+        s.show_all(facet);
         Ok(())
     })
 }
@@ -116,15 +125,6 @@ fn isolate_value(state: State<AppState>, facet: Facet, name: String) -> SessionR
 fn reset_filters(state: State<AppState>) -> SessionResult<View> {
     with_session(&state, |s| {
         s.reset_filters();
-        Ok(())
-    })
-}
-
-/// Only this account's entries (the account view's drill-down).
-#[tauri::command]
-fn show_account(state: State<AppState>, account: String) -> SessionResult<View> {
-    with_session(&state, |s| {
-        s.filters_mut().show_only(Facet::Account, &account);
         Ok(())
     })
 }
@@ -222,9 +222,9 @@ fn main() {
             step_period,
             set_billable,
             toggle_value,
-            isolate_value,
+            show_only,
+            show_all,
             reset_filters,
-            show_account,
             get_entry,
             new_entry,
             save_entry,

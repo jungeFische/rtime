@@ -4,6 +4,7 @@
   let { view, onfilter } = $props();
 
   const f = $derived(view.filters);
+  const modifier = navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl';
 </script>
 
 <aside class="sidebar">
@@ -39,6 +40,8 @@
     {/each}
   </section>
 
+  <!-- Like the radios above: "All" or one value. Cmd/Ctrl-click adds or
+       removes a value, so several can be shown together. -->
   {#each view.sections as section (section.facet)}
     {@const count = section.values.filter((v) => v.active).length}
     <section>
@@ -46,14 +49,30 @@
         {section.title}
         {#if section.restricting}<span class="count">{count}/{section.values.length}</span>{/if}
       </h3>
+      <label class="radio">
+        <input
+          type="radio"
+          checked={!section.restricting}
+          onclick={(e) => {
+            e.preventDefault();
+            onfilter((a) => a.showAll(section.facet));
+          }}
+        />
+        All
+      </label>
       {#each section.values as value (value.name)}
-        <div class="value">
-          <label>
-            <input type="checkbox" checked={value.active} onchange={() => onfilter((a) => a.toggleValue(section.facet, value.name))} />
-            <span class:none={value.name === ''}>{value.label}</span>
-          </label>
-          <button class="only" title="Show only this" onclick={() => onfilter((a) => a.isolateValue(section.facet, value.name))}>only</button>
-        </div>
+        <label class="radio value" title="Click: only this · {modifier}-click: add or remove">
+          <input
+            type="radio"
+            checked={section.restricting && value.active}
+            onclick={(e) => {
+              e.preventDefault();
+              const add = e.metaKey || e.ctrlKey;
+              onfilter((a) => (add ? a.toggleValue(section.facet, value.name) : a.showOnly(section.facet, value.name)));
+            }}
+          />
+          <span class:none={value.name === ''}>{value.label}</span>
+        </label>
       {/each}
     </section>
   {/each}

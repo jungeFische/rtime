@@ -78,13 +78,14 @@ final class TimesheetModel {
     func setDateRange(_ range: DateRange) { update { $0.setDateRange(range: range) } }
     func stepPeriod(_ range: DateRange, _ delta: Int32) { update { $0.stepPeriod(range: range, delta: delta) } }
     func setBillable(_ billable: Billable) { update { $0.setBillable(billable: billable) } }
+    func showOnly(_ facet: FilterFacet, _ name: String) { update { $0.showOnly(facet: facet, name: name) } }
+    func showAll(_ facet: FilterFacet) { update { $0.showAll(facet: facet) } }
     func toggle(_ facet: FilterFacet, _ name: String) { update { $0.toggleValue(facet: facet, name: name) } }
-    func isolate(_ facet: FilterFacet, _ name: String) { update { $0.isolateValue(facet: facet, name: name) } }
     func resetFilters() { update { $0.resetFilters() } }
 
     /// Account view → that account's days, like Enter in the TUI.
     func showAccount(_ account: String) {
-        update { $0.showAccount(account: account) }
+        update { $0.showOnly(facet: .account, name: account) }
         mode = .days
     }
 

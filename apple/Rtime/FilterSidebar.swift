@@ -35,14 +35,24 @@ struct FilterSidebar: View {
                 SectionHeader(title: "Billable", restricting: filters.billable != .all)
             }
 
+            // Like the radios above: "All" or one value. ⌘-click adds or removes
+            // a value, so several can be shown together.
             ForEach(filters.sections, id: \.title) { section in
                 Section {
+                    RadioRow(label: "All", selected: !section.restricting) { model.showAll(section.facet) }
                     ForEach(section.values, id: \.name) { value in
-                        ValueRow(value: value) {
-                            model.toggle(section.facet, value.name)
-                        } onOnly: {
-                            model.isolate(section.facet, value.name)
+                        RadioRow(
+                            label: value.label,
+                            selected: section.restricting && value.active,
+                            muted: value.name.isEmpty
+                        ) {
+                            if NSEvent.modifierFlags.contains(.command) {
+                                model.toggle(section.facet, value.name)
+                            } else {
+                                model.showOnly(section.facet, value.name)
+                            }
                         }
+                        .help("Click: only this · ⌘-click: add or remove")
                     }
                 } header: {
                     let active = section.values.filter(\.active).count
@@ -82,6 +92,7 @@ private struct SectionHeader: View {
 private struct RadioRow<Accessory: View>: View {
     let label: String
     let selected: Bool
+    var muted = false
     let action: () -> Void
     @ViewBuilder var accessory: () -> Accessory
 
@@ -90,6 +101,9 @@ private struct RadioRow<Accessory: View>: View {
             Button(action: action) {
                 Label {
                     Text(label)
+                        .italic(muted)
+                        .foregroundStyle(muted ? .secondary : .primary)
+                        .lineLimit(1)
                 } icon: {
                     Image(systemName: selected ? "largecircle.fill.circle" : "circle")
                         .foregroundStyle(selected ? Color.accentColor : .secondary)
@@ -103,8 +117,8 @@ private struct RadioRow<Accessory: View>: View {
 }
 
 extension RadioRow where Accessory == EmptyView {
-    init(label: String, selected: Bool, action: @escaping () -> Void) {
-        self.init(label: label, selected: selected, action: action) { EmptyView() }
+    init(label: String, selected: Bool, muted: Bool = false, action: @escaping () -> Void) {
+        self.init(label: label, selected: selected, muted: muted, action: action) { EmptyView() }
     }
 }
 
@@ -127,31 +141,5 @@ private struct Stepper: View {
         }
         .buttonStyle(.borderless)
         .foregroundStyle(active ? .primary : .secondary)
-    }
-}
-
-private struct ValueRow: View {
-    let value: FacetValue
-    let onToggle: () -> Void
-    let onOnly: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        HStack {
-            Toggle(isOn: Binding(get: { value.active }, set: { _ in onToggle() })) {
-                Text(value.label)
-                    .italic(value.name.isEmpty)
-                    .foregroundStyle(value.name.isEmpty ? .secondary : .primary)
-                    .lineLimit(1)
-            }
-            .toggleStyle(.checkbox)
-            Spacer()
-            Button("only", action: onOnly)
-                .buttonStyle(.borderless)
-                .font(.caption)
-                .opacity(hovering ? 1 : 0)
-                .help("Show only this (again: all)")
-        }
-        .onHover { hovering = $0 }
     }
 }

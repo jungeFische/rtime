@@ -68,8 +68,8 @@ for a `View` (rows, day/account totals, overlaps as `EntryRef`s, warnings, the k
 names for pickers, and the filter sections and month/week labels ready to render)
 and changes entries through `save_entry` / `delete_entry`, which address an entry by
 `EntryRef { date, index }`. Filters change through `filters_mut()` and the
-`Filters` methods, or `isolate` / `show_all` / `reset_filters`, which also need the
-values a section offers (`offered`). Every change is
+`Filters` methods, or `show_all` / `reset_filters`, which also need the values a
+section offers (`offered`). Every change is
 applied to a copy of the file and saved; the session only takes it over when the
 write succeeded. `poll_external_change()` reports changes made by someone else, and
 `reload()` reads the file again while keeping the filters.

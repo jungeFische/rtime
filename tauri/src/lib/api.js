@@ -12,10 +12,10 @@ export const api = {
   setDateRange: (range) => invoke('set_date_range', { range }),
   stepPeriod: (range, delta) => invoke('step_period', { range, delta }),
   setBillable: (billable) => invoke('set_billable', { billable }),
+  showOnly: (facet, name) => invoke('show_only', { facet, name }),
+  showAll: (facet) => invoke('show_all', { facet }),
   toggleValue: (facet, name) => invoke('toggle_value', { facet, name }),
-  isolateValue: (facet, name) => invoke('isolate_value', { facet, name }),
   resetFilters: () => invoke('reset_filters'),
-  showAccount: (account) => invoke('show_account', { account }),
 
   getEntry: (at) => invoke('get_entry', { at }),
   newEntry: (date) => invoke('new_entry', { date }),
