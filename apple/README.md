@@ -9,7 +9,10 @@ reuse the bridge.
 entries) and the account view, with the same filters as the TUI's sidebar
 (date range with month/week stepping, billable, accounts/projects/tags with
 "only"), the same totals, overlap warnings, and reloads when the file changes
-on disk. Nothing can be edited yet. The CLI/TUI does not depend on anything in `apple/`;
+on disk. Entries can be created (⌘N, or + on a day, prefilled like `n` in the
+TUI), edited (double-click) and deleted (context menu or ⌫); every change is
+saved to the file right away. If the file changes on disk while the entry
+dialog is open, the app reloads once the dialog closes. The CLI/TUI does not depend on anything in `apple/`;
 deleting this directory removes the app completely.
 
 ## How it fits together
@@ -21,7 +24,7 @@ apple/
 │   └── uniffi-bindgen.rs    Binding generator, run by the build script
 ├── scripts/build-bridge.sh  Builds the bridge, generates the Swift bindings
 ├── Rtime/                   SwiftUI app: TimesheetModel, ContentView, FilterSidebar,
-│                            DayTable, AccountTable
+│                            DayTable, AccountTable, EntryFormView
 └── project.yml              XcodeGen spec for Rtime.xcodeproj
 ```
 
@@ -59,6 +62,5 @@ The app opens `RTIME_FILE` if set, else the file opened last time; otherwise use
 - Apple silicon only (`ARCHS = arm64`); an Intel or universal build needs the
   `x86_64-apple-darwin` target and `lipo`.
 - No App Sandbox, ad-hoc signed: fine locally, not for distribution.
-- Read-only: creating, editing and deleting entries come next (`Session` in
-  the core already has them). Live tracking and description suggestions are
-  TUI-only so far.
+- Live tracking (a running entry, switching project) and description
+  suggestions with favorites are TUI-only so far.

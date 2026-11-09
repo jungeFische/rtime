@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{Datelike, Local, NaiveDate};
 use rtime_core::filter::{BillableFilter, DateFilter, Facet, Filters};
-use rtime_core::session::Session;
+use rtime_core::model::{EntryId, TimeEntry};
+use rtime_core::session::{EntryRef, Session};
 
 uniffi::setup_scaffolding!();
 
@@ -155,9 +156,37 @@ pub struct AccountRow {
     pub projects: String,
 }
 
+/// One entry as the edit form shows it.
+#[derive(uniffi::Record)]
+pub struct EntryDraft {
+    /// ISO date (`2026-11-09`); changing it moves the entry to that day.
+    pub date: String,
+    /// `HH:MM`
+    pub start: String,
+    /// `HH:MM`, or empty for an open entry.
+    pub end: String,
+    pub break_minutes: u32,
+    pub billable: bool,
+    pub project: String,
+    pub account: String,
+    pub description: String,
+    pub tags: Vec<String>,
+}
+
+/// Every account, project and tag used in the file, for pickers.
+#[derive(uniffi::Record)]
+pub struct KnownNames {
+    pub accounts: Vec<String>,
+    pub projects: Vec<String>,
+    pub tags: Vec<String>,
+}
+
 #[derive(uniffi::Record)]
 pub struct Overview {
     pub path: String,
+    /// ISO date of today, the default for new entries.
+    pub today: String,
+    pub names: KnownNames,
     pub total_entries: u32,
     /// Totals over the entries that pass the filters.
     pub total_minutes: i64,
@@ -260,6 +289,79 @@ impl Timesheet {
     pub fn reset_filters(&self) {
         self.session().reset_filters();
     }
+
+    // Entries. Changes are saved to the file right away.
+
+    pub fn entry(&self, key: EntryKey) -> Result<EntryDraft, RtimeError> {
+        let at = entry_ref(&key)?;
+        let session = self.session();
+        Ok(draft(at.date, session.entry(at)?))
+    }
+
+    /// Defaults for a new entry on `date`, like `n` in the TUI: a copy of
+    /// that day's last entry, else the most recent values, starting now.
+    pub fn new_entry(&self, date: String) -> Result<EntryDraft, RtimeError> {
+        let date = parse_date(&date)?;
+        let entry = self.session().new_entry(date, Local::now().time());
+        Ok(draft(date, &entry))
+    }
+
+    /// Create (`key` is `None`) or replace the entry at `key`.
+    pub fn save_entry(&self, key: Option<EntryKey>, draft: EntryDraft) -> Result<(), RtimeError> {
+        let at = key.as_ref().map(entry_ref).transpose()?;
+        let date = parse_date(&draft.date)?;
+        let entry = time_entry(draft);
+        Ok(self.session().save_entry(at, date, entry)?)
+    }
+
+    pub fn delete_entry(&self, key: EntryKey) -> Result<(), RtimeError> {
+        let at = entry_ref(&key)?;
+        Ok(self.session().delete_entry(at)?)
+    }
+}
+
+fn parse_date(iso: &str) -> Result<NaiveDate, RtimeError> {
+    iso.parse()
+        .map_err(|_| RtimeError::from(format!("Invalid date '{iso}', use YYYY-MM-DD")))
+}
+
+fn entry_ref(key: &EntryKey) -> Result<EntryRef, RtimeError> {
+    Ok(EntryRef { date: parse_date(&key.date)?, index: key.index as usize })
+}
+
+fn draft(date: NaiveDate, e: &TimeEntry) -> EntryDraft {
+    EntryDraft {
+        date: date.to_string(),
+        start: e.start.clone(),
+        end: e.end_time.clone().unwrap_or_default(),
+        break_minutes: e.break_mins,
+        billable: e.billable,
+        project: e.project.clone(),
+        account: e.account.clone(),
+        description: e.description.clone(),
+        tags: e.tags.clone(),
+    }
+}
+
+/// Trims what a form field may carry around; an empty end means "open".
+fn time_entry(d: EntryDraft) -> TimeEntry {
+    let end = d.end.trim();
+    TimeEntry {
+        id: EntryId::fresh(),
+        project: d.project.trim().to_string(),
+        account: d.account.trim().to_string(),
+        start: d.start.trim().to_string(),
+        end_time: (!end.is_empty()).then(|| end.to_string()),
+        break_mins: d.break_minutes,
+        billable: d.billable,
+        description: d.description.trim().to_string(),
+        tags: d
+            .tags
+            .iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+    }
 }
 
 fn build_overview(session: &Session, today: NaiveDate) -> Overview {
@@ -342,6 +444,12 @@ fn build_overview(session: &Session, today: NaiveDate) -> Overview {
 
     Overview {
         path: view.path,
+        today: today.to_string(),
+        names: KnownNames {
+            accounts: view.names.accounts.clone(),
+            projects: view.names.projects.clone(),
+            tags: view.names.tags.clone(),
+        },
         total_entries: view.total_entries as u32,
         total_minutes: view.days.iter().map(|d| d.total_minutes).sum(),
         billable_minutes: view.days.iter().map(|d| d.billable_minutes).sum(),
@@ -369,5 +477,75 @@ fn build_overview(session: &Session, today: NaiveDate) -> Overview {
             sections,
             hidden: (view.total_entries - view.rows.len()) as u32,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../../../examples/timesheet.yaml");
+
+    fn open(name: &str) -> Arc<Timesheet> {
+        let dir = std::env::temp_dir().join(format!("rtime-apple-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("timesheet.yaml");
+        std::fs::write(&path, EXAMPLE).unwrap();
+        Timesheet::open(path.display().to_string()).unwrap()
+    }
+
+    fn first_key(t: &Timesheet) -> EntryKey {
+        t.overview().days[0].entries[0].key.clone()
+    }
+
+    #[test]
+    fn edited_draft_is_saved_trimmed_and_tags_cleaned() {
+        let t = open("edit");
+        let key = first_key(&t);
+        let mut d = t.entry(key.clone()).unwrap();
+        d.description = "  Review  ".into();
+        d.tags = vec![" dev ".into(), "".into()];
+        d.end = " ".into();
+
+        t.save_entry(Some(key.clone()), d).unwrap();
+        let saved = t.entry(key).unwrap();
+        assert_eq!(saved.description, "Review");
+        assert_eq!(saved.tags, vec!["dev".to_string()]);
+        assert_eq!(saved.end, "", "blank end means an open entry");
+    }
+
+    #[test]
+    fn new_entry_on_an_empty_day_is_added_there() {
+        let t = open("new");
+        let before = t.overview().total_entries;
+        let d = t.new_entry("2030-05-06".into()).unwrap();
+        assert_eq!(d.date, "2030-05-06");
+
+        t.save_entry(None, d).unwrap();
+        let o = t.overview();
+        assert_eq!(o.total_entries, before + 1);
+        assert_eq!(o.days[0].date, "2030-05-06");
+    }
+
+    #[test]
+    fn bad_input_is_an_error_and_nothing_changes() {
+        let t = open("bad");
+        let key = first_key(&t);
+        let mut d = t.entry(key.clone()).unwrap();
+        d.start = "9".into();
+        assert!(t.save_entry(Some(key.clone()), d).is_err());
+
+        let mut d = t.entry(key.clone()).unwrap();
+        d.date = "tomorrow".into();
+        assert!(t.save_entry(Some(key), d).is_err());
+        assert!(t.new_entry("2030-13-01".into()).is_err());
+    }
+
+    #[test]
+    fn delete_removes_the_entry() {
+        let t = open("delete");
+        let before = t.overview().total_entries;
+        t.delete_entry(first_key(&t)).unwrap();
+        assert_eq!(t.overview().total_entries, before - 1);
     }
 }
