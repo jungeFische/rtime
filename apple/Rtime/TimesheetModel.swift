@@ -161,7 +161,7 @@ final class TimesheetModel {
 
     // MARK: Live tracking
 
-    func startLive(_ key: EntryKey) { perform { try $0.startLive(key: key) } }
+    func startLive(_ key: EntryKey) { perform { _ = try $0.startLive(key: key) } }
     func stopLive() { perform { try $0.stopLive() } }
 
     private func perform(_ action: (Timesheet) throws -> Void) {

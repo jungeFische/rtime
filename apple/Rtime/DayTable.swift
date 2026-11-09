@@ -106,7 +106,9 @@ struct DayTable: View {
                         Button("New Entry on This Day") { onAdd(day.date) }
                     case .entry(let entry):
                         Button("Edit…") { onEdit(entry.key) }
-                        Button(entry.live ? "Stop Tracking" : "Start Tracking") { onToggleLive(entry.key, entry.live) }
+                        Button(entry.live ? "Stop Tracking" : entry.continuesLive ? "Continue Tracking" : "Track Again Today") {
+                            onToggleLive(entry.key, entry.live)
+                        }
                         Button("New Entry on This Day") { onAdd(entry.key.date) }
                         Divider()
                         Button("Delete…", role: .destructive) { onDelete(entry.key) }

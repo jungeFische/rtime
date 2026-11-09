@@ -17,7 +17,9 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeDelta};
 use serde::{Deserialize, Serialize};
 
 use crate::config::FavoritesSource;
-use crate::edit::{clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date};
+use crate::edit::{
+    clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date, resumes_in_place,
+};
 use crate::filter::{
     account_summaries, day_summaries, flatten, sync_active, AccountSummary, DaySummary, Facet,
     Filters, FlatRow, NO_VALUE,
@@ -327,22 +329,35 @@ impl Session {
         self.live.and_then(|id| locate(&self.file, id))
     }
 
-    /// Track the entry at `at` from now on: it loses its end and runs until
-    /// stopped. A different live entry is stopped first.
-    pub fn start_live(&mut self, at: EntryRef) -> SessionResult<()> {
-        let id = self.entry(at)?.id;
-        if self.live == Some(id) {
-            return Ok(());
+    /// Track the entry at `at` from now on and return where the live entry
+    /// is. Today's newest entry continues itself (it loses its end); any other
+    /// entry gets a copy for today starting now, so past days never grow (see
+    /// [`resumes_in_place`]). A different live entry is stopped first.
+    pub fn start_live(&mut self, at: EntryRef) -> SessionResult<EntryRef> {
+        let source = self.entry(at)?.clone();
+        if self.live == Some(source.id) {
+            return Ok(at);
         }
+        let now = self.now();
         let end = self.clock_hm();
         let previous = self.live;
-        self.commit(Some(id), |file| {
+        let (live, copy) = if resumes_in_place(&self.file, at.date, at.index, now.date()) {
+            (source.id, None)
+        } else {
+            let copy = clone_entry_for_new(&source, now.time(), true);
+            (copy.id, Some(copy))
+        };
+        self.commit(Some(live), |file| {
             if let Some(prev) = previous {
                 set_end(file, prev, Some(end));
             }
-            set_end(file, id, None);
+            match copy {
+                Some(copy) => file.days.entry(now.date()).or_default().push(copy),
+                None => set_end(file, live, None),
+            }
             Ok(())
-        })
+        })?;
+        locate(&self.file, live).ok_or_else(|| "Live entry not found".to_string())
     }
 
     /// Save a new entry and track it from now on, in one write (the end of
@@ -618,6 +633,15 @@ mod tests {
         EntryRef { date, index: 0 }
     }
 
+    /// Adds an entry today (10 min long, a copy of the file's first) and returns it.
+    fn todays_entry(s: &mut Session, start: &str) -> EntryRef {
+        let mut entry = s.entry(first_ref(s)).unwrap().clone();
+        entry.id = EntryId::fresh();
+        entry.start = start.into();
+        entry.end_time = Some(format!("{}:10", &start[..2]));
+        s.save_entry(None, today(), entry).unwrap()
+    }
+
     fn on_disk(s: &Session) -> String {
         std::fs::read_to_string(s.path()).unwrap()
     }
@@ -777,7 +801,7 @@ mod tests {
     #[test]
     fn live_entry_runs_until_now_and_the_file_holds_the_current_end() {
         let (mut s, clock) = session_with_clock("live");
-        let at = first_ref(&s);
+        let at = todays_entry(&mut s, "09:00");
         let start = s.entry(at).unwrap().start.clone();
         s.start_live(at).unwrap();
 
@@ -806,7 +830,7 @@ mod tests {
     #[test]
     fn switch_project_stops_the_live_entry_and_drafts_the_next() {
         let (mut s, clock) = session_with_clock("switch");
-        let at = first_ref(&s);
+        let at = todays_entry(&mut s, "09:00");
         let old = s.entry(at).unwrap().clone();
         s.start_live(at).unwrap();
 
@@ -830,7 +854,7 @@ mod tests {
     #[test]
     fn editing_the_live_entry_keeps_it_live_until_it_gets_an_end() {
         let mut s = session("live-edit");
-        let at = first_ref(&s);
+        let at = todays_entry(&mut s, "09:00");
         s.start_live(at).unwrap();
 
         let mut entry = s.entry(at).unwrap().clone();
@@ -848,7 +872,7 @@ mod tests {
     #[test]
     fn deleting_the_live_entry_ends_live_tracking() {
         let mut s = session("live-end");
-        let at = first_ref(&s);
+        let at = todays_entry(&mut s, "09:00");
         s.start_live(at).unwrap();
         s.delete_entry(at).unwrap();
         assert_eq!(s.live(), None);
@@ -876,7 +900,8 @@ mod tests {
     #[test]
     fn live_saves_stop_while_the_file_has_an_external_change() {
         let (mut s, clock) = session_with_clock("external-live");
-        s.start_live(first_ref(&s)).unwrap();
+        let at = todays_entry(&mut s, "09:00");
+        s.start_live(at).unwrap();
         external_edit(&s, |yaml| yaml + "\n# edited elsewhere\n");
         *clock.lock().unwrap() = time(14, 10);
         assert_eq!(s.tick(), Err(CHANGED_ON_DISK.to_string()));
@@ -886,7 +911,7 @@ mod tests {
     #[test]
     fn reload_keeps_the_live_entry_unless_it_was_changed() {
         let (mut s, clock) = session_with_clock("reload-live");
-        let at = first_ref(&s);
+        let at = todays_entry(&mut s, "09:00");
         s.start_live(at).unwrap();
 
         // An unrelated change elsewhere in the file: still live, still open.
@@ -916,7 +941,7 @@ mod tests {
     #[test]
     fn save_new_live_stops_the_previous_entry_in_the_same_write() {
         let (mut s, clock) = session_with_clock("new-live");
-        let first = first_ref(&s);
+        let first = todays_entry(&mut s, "09:00");
         s.start_live(first).unwrap();
         *clock.lock().unwrap() = time(15, 0);
         let (date, mut draft) = s.switch_project().unwrap();
@@ -930,21 +955,31 @@ mod tests {
     #[test]
     fn a_clock_that_goes_back_saves_at_once() {
         let (mut s, clock) = session_with_clock("dst");
-        s.start_live(first_ref(&s)).unwrap();
+        let at = todays_entry(&mut s, "09:00");
+        s.start_live(at).unwrap();
         *clock.lock().unwrap() = time(13, 10);
         assert!(s.tick().unwrap());
     }
 
     #[test]
-    fn starting_another_entry_stops_the_first() {
-        let mut s = session("live-other");
-        let date = *s.file.days.iter().find(|(_, e)| e.len() >= 2).unwrap().0;
-        let first = EntryRef { date, index: 0 };
-        let second = EntryRef { date, index: 1 };
-        s.start_live(first).unwrap();
-        s.start_live(second).unwrap();
-        assert_eq!(s.live(), Some(second));
-        assert_eq!(s.entry(first).unwrap().end_time.as_deref(), Some("14:05"));
+    fn only_todays_newest_entry_continues_others_get_a_copy() {
+        let (mut s, clock) = session_with_clock("live-other");
+        todays_entry(&mut s, "09:00");
+        let newest = todays_entry(&mut s, "11:00");
+        assert_eq!(s.start_live(newest).unwrap(), newest);
+
+        // An older entry, today or earlier: a copy starts now, the original stays.
+        *clock.lock().unwrap() = time(14, 30);
+        let older = first_ref(&s);
+        let original = s.entry(older).unwrap().clone();
+        let copy = s.start_live(older).unwrap();
+        assert_eq!(s.live(), Some(copy));
+        assert_eq!(copy.date, today());
+        assert_eq!(s.entry(copy).unwrap().start, "14:30");
+        assert_eq!(s.entry(copy).unwrap().project, original.project);
+        assert_eq!(s.entry(older).unwrap().end_time, original.end_time);
+        let newest = s.find(s.entry(newest).unwrap().id).unwrap();
+        assert_eq!(s.entry(newest).unwrap().end_time.as_deref(), Some("14:30"), "the previous one stopped");
     }
 
     // -- Suggestions ----------------------------------------------------------

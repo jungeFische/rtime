@@ -60,6 +60,19 @@ pub fn default_entry_times_at(now: NaiveTime) -> (String, String) {
     (format_hh_mm(start), format_hh_mm(end))
 }
 
+/// Whether live tracking may continue the entry itself: only the newest entry
+/// of today. Any other entry would grow by the hours until now, so tracking
+/// starts a copy of it for today instead (`L` in the TUI, Start Tracking in
+/// the apps).
+pub fn resumes_in_place(file: &TimesheetFile, date: NaiveDate, index: usize, today: NaiveDate) -> bool {
+    date == today
+        && file
+            .days
+            .get(&date)
+            .and_then(|entries| entries.iter().enumerate().max_by_key(|(_, e)| &e.start))
+            .is_some_and(|(newest, _)| newest == index)
+}
+
 /// Last entry on a specific day, if any.
 pub fn last_entry_on_date(file: &TimesheetFile, date: NaiveDate) -> Option<TimeEntry> {
     file.days.get(&date).and_then(|entries| entries.last().cloned())
@@ -488,5 +501,28 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 6, 28).unwrap();
         assert!(!seed_today_if_empty(&mut file, today, NaiveTime::from_hms_opt(9, 0, 0).unwrap()));
         assert!(!file.days.contains_key(&today));
+    }
+
+    #[test]
+    fn only_todays_newest_entry_resumes_in_place() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 9).unwrap();
+        let entry = |start: &str| TimeEntry {
+            id: EntryId::fresh(),
+            project: "P".into(),
+            account: "A".into(),
+            start: start.into(),
+            end_time: Some("17:00".into()),
+            break_mins: 0,
+            billable: true,
+            description: String::new(),
+            tags: Vec::new(),
+        };
+        let mut file = TimesheetFile { days: Default::default() };
+        file.days.insert(today, vec![entry("13:00"), entry("09:00")]);
+        file.days.insert(today.pred_opt().unwrap(), vec![entry("09:00")]);
+
+        assert!(resumes_in_place(&file, today, 0, today), "13:00 is the newest, wherever it sits");
+        assert!(!resumes_in_place(&file, today, 1, today));
+        assert!(!resumes_in_place(&file, today.pred_opt().unwrap(), 0, today));
     }
 }

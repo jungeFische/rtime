@@ -10,7 +10,9 @@ use ratatui::{
 };
 
 use rtime_core::config::FavoritesSource;
-use rtime_core::edit::{clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date};
+use rtime_core::edit::{
+    clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date, resumes_in_place,
+};
 use crate::editor;
 pub(crate) use rtime_core::filter::Facet;
 use rtime_core::filter::{
@@ -1293,7 +1295,32 @@ impl App {
         if self.live_entry.is_some() {
             self.stop_live_tracking();
         }
-        self.start_live_tracking(date, entry_index);
+        if resumes_in_place(&self.file, date, entry_index, Local::now().date_naive()) {
+            self.start_live_tracking(date, entry_index);
+        } else {
+            self.start_live_copy(date, entry_index);
+        }
+    }
+
+    /// Live tracking on an entry that is not today's newest: track a copy of
+    /// it for today, starting now, so the past entry keeps its times.
+    fn start_live_copy(&mut self, date: NaiveDate, entry_index: usize) {
+        let Some(source) = self.file.days.get(&date).and_then(|e| e.get(entry_index)).cloned() else {
+            return;
+        };
+        let now = Local::now();
+        let entry = clone_entry_for_new(&source, now.time(), true);
+        let id = entry.id;
+        self.file.days.entry(now.date_naive()).or_default().push(entry);
+        self.live_entry = Some(id);
+        self.last_auto_save = Instant::now();
+        self.push_app_message(AppMessageKind::Info, "Live tracking on a copy for today");
+        self.persist_and_report();
+        self.refresh_metadata();
+        self.recompute();
+        if let Some((date, entry_index)) = self.locate_entry(id) {
+            self.select_collapsed_entry(date, entry_index);
+        }
     }
 
     fn start_live_tracking(&mut self, date: NaiveDate, entry_index: usize) {
@@ -2764,22 +2791,24 @@ mod accordion_tests {
 
     #[test]
     fn toggle_live_tracking_sets_and_clears_end_time() {
-        let mut app = test_app_with_day(DATE, vec![sample_entry()]);
-        app.toggle_live_tracking(DATE, 0);
-        let live_id = app.file.days[&DATE][0].id;
+        let today = Local::now().date_naive();
+        let mut app = test_app_with_day(today, vec![sample_entry()]);
+        app.toggle_live_tracking(today, 0);
+        let live_id = app.file.days[&today][0].id;
         assert_eq!(app.live_entry, Some(live_id));
-        assert_eq!(app.file.days[&DATE][0].end_time, None);
+        assert_eq!(app.file.days[&today][0].end_time, None);
 
-        app.toggle_live_tracking(DATE, 0);
+        app.toggle_live_tracking(today, 0);
         assert!(app.live_entry.is_none());
-        assert!(app.file.days[&DATE][0].end_time.is_some());
+        assert!(app.file.days[&today][0].end_time.is_some());
     }
 
     #[test]
     fn tick_live_skips_during_edit() {
-        let mut app = test_app_with_day(DATE, vec![sample_entry()]);
-        app.toggle_live_tracking(DATE, 0);
-        app.start_edit_by_index(DATE, 0);
+        let today = Local::now().date_naive();
+        let mut app = test_app_with_day(today, vec![sample_entry()]);
+        app.toggle_live_tracking(today, 0);
+        app.start_edit_by_index(today, 0);
         let net_before = app.filtered_rows[0].net_minutes;
         std::thread::sleep(Duration::from_millis(1100));
         app.tick_live();
@@ -2788,6 +2817,7 @@ mod accordion_tests {
 
     #[test]
     fn delete_entry_adjusts_live_index() {
+        let today = Local::now().date_naive();
         let second = TimeEntry {
             id: rtime_core::model::EntryId::fresh(),
             project: "Q".into(),
@@ -2800,14 +2830,15 @@ mod accordion_tests {
             tags: Vec::new(),
         };
         let live_id = second.id;
-        let mut app = test_app_with_day(DATE, vec![sample_entry(), second]);
-        app.toggle_live_tracking(DATE, 1);
-        app.delete_entry_by_index(DATE, 0);
+        let mut app = test_app_with_day(today, vec![sample_entry(), second]);
+        app.toggle_live_tracking(today, 1);
+        app.delete_entry_by_index(today, 0);
         assert_eq!(app.live_entry, Some(live_id));
     }
 
     #[test]
     fn undo_delete_restores_live_index() {
+        let today = Local::now().date_naive();
         let second = TimeEntry {
             id: rtime_core::model::EntryId::fresh(),
             project: "Q".into(),
@@ -2820,17 +2851,18 @@ mod accordion_tests {
             tags: Vec::new(),
         };
         let live_id = second.id;
-        let mut app = test_app_with_day(DATE, vec![sample_entry(), second]);
-        app.toggle_live_tracking(DATE, 1);
-        app.delete_entry_by_index(DATE, 0);
+        let mut app = test_app_with_day(today, vec![sample_entry(), second]);
+        app.toggle_live_tracking(today, 1);
+        app.delete_entry_by_index(today, 0);
         assert_eq!(app.live_entry, Some(live_id));
         app.undo_delete();
         assert_eq!(app.live_entry, Some(live_id));
-        assert_eq!(app.file.days[&DATE][0].project, "P");
+        assert_eq!(app.file.days[&today][0].project, "P");
     }
 
     #[test]
     fn remove_entry_by_id_keeps_unrelated_live_entry() {
+        let today = Local::now().date_naive();
         let first = sample_entry();
         let other_id = first.id;
         let second = TimeEntry {
@@ -2845,10 +2877,24 @@ mod accordion_tests {
             tags: Vec::new(),
         };
         let live_id = second.id;
-        let mut app = test_app_with_day(DATE, vec![first, second]);
-        app.toggle_live_tracking(DATE, 1);
+        let mut app = test_app_with_day(today, vec![first, second]);
+        app.toggle_live_tracking(today, 1);
         app.remove_entry_by_id(other_id);
         assert_eq!(app.live_entry, Some(live_id));
+    }
+
+    #[test]
+    fn live_tracking_an_old_entry_tracks_a_copy_for_today() {
+        let mut app = test_app_with_day(DATE, vec![sample_entry()]);
+        let before = app.file.days[&DATE][0].clone();
+        app.toggle_live_tracking(DATE, 0);
+
+        assert_eq!(app.file.days[&DATE][0].end_time, before.end_time, "the old entry keeps its times");
+        let today = Local::now().date_naive();
+        let (date, index) = app.locate_entry(app.live_entry.expect("live")).unwrap();
+        assert_eq!(date, today);
+        let copy = &app.file.days[&today][index];
+        assert_eq!((&copy.project, copy.end_time.as_ref()), (&before.project, None));
     }
 }
 
