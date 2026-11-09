@@ -1,0 +1,25 @@
+[package]
+name = "rtime-apple"
+version = "0.1.0"
+description = "Swift bindings (UniFFI) to rtime-core for the Apple apps"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Own workspace: built only from apple/, never by `cargo` in the repository root.
+[workspace]
+
+[lib]
+name = "rtime_apple"
+# staticlib is linked into the app; cdylib is what uniffi-bindgen reads the
+# exported API from.
+crate-type = ["staticlib", "cdylib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+
+[dependencies]
+rtime-core = { path = "../../core" }
+chrono = "0.4"
+uniffi = { version = "0.32", features = ["cli"] }
