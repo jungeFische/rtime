@@ -1,6 +1,6 @@
 use std::process;
 
-use rtime::model::{collect_overlap_warnings, format_hm, TimeEntry, TimesheetFile};
+use rtime_core::model::{collect_overlap_warnings, format_hm, TimeEntry, TimesheetFile};
 
 fn print_overlap_warnings(file: &TimesheetFile) -> bool {
     let warnings = collect_overlap_warnings(file);
@@ -98,7 +98,7 @@ pub fn evaluate(file: &TimesheetFile) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rtime::model::EntryId;
+    use rtime_core::model::EntryId;
 
     fn entry(project: &str, account: &str, tags: &[&str]) -> TimeEntry {
         TimeEntry {

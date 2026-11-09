@@ -1364,10 +1364,19 @@ dependencies = [
  "chrono",
  "clap",
  "ratatui",
- "serde",
+ "rtime-core",
  "serde-saphyr",
  "shlex",
  "tui-input",
+]
+
+[[package]]
+name = "rtime-core"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde-saphyr",
 ]
 
 [[package]]

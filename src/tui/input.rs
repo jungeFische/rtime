@@ -7,8 +7,8 @@ use ratatui::{
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
 };
 
-use rtime::filter::DateFilter;
-use rtime::watcher::WatchEvent;
+use rtime_core::filter::DateFilter;
+use rtime_core::watcher::WatchEvent;
 
 use super::{edit::EditField, App, AppMessageKind, DisplayRow, Panel, draw};
 
@@ -399,11 +399,11 @@ mod edit_navigation_tests {
     use chrono::NaiveDate;
     use ratatui::widgets::TableState;
 
-    use rtime::filter::Filters;
-    use rtime::model::{TimeEntry, TimesheetFile};
+    use rtime_core::filter::Filters;
+    use rtime_core::model::{TimeEntry, TimesheetFile};
     use crate::tui::edit::{EditField, FieldWidget};
     use crate::tui::theme::Theme;
-    use rtime::watcher::FileWatch;
+    use rtime_core::watcher::FileWatch;
 
     use super::*;
 
@@ -414,7 +414,7 @@ mod edit_navigation_tests {
 
     fn sample_entry() -> TimeEntry {
         TimeEntry {
-            id: rtime::model::EntryId::fresh(),
+            id: rtime_core::model::EntryId::fresh(),
             project: "Alpha".into(),
             account: "A".into(),
             start: "09:00".into(),
@@ -447,7 +447,7 @@ mod edit_navigation_tests {
             }],
         );
         let (all_tags, all_projects, all_accounts, all_descriptions) =
-            rtime::edit::collect_entry_metadata(&file);
+            rtime_core::edit::collect_entry_metadata(&file);
         let temp_path = std::env::temp_dir().join("rtime_input_nav_test.yaml");
         let mut app = App {
             file,
@@ -472,7 +472,7 @@ mod edit_navigation_tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            favorites: rtime::config::FavoritesSource::default(),
+            favorites: rtime_core::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -703,8 +703,8 @@ mod edit_navigation_tests {
 mod description_picker_tests {
     use chrono::{Duration, NaiveDate};
 
-    use rtime::config::{Favorites, FavoritesSource};
-    use rtime::model::{EntryId, TimeEntry};
+    use rtime_core::config::{Favorites, FavoritesSource};
+    use rtime_core::model::{EntryId, TimeEntry};
     use crate::tui::edit::widgets::DescriptionCombo;
     use crate::tui::edit::{EditField, FieldWidget};
 

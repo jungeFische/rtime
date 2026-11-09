@@ -9,21 +9,21 @@ use ratatui::{
     widgets::TableState,
 };
 
-use rtime::config::FavoritesSource;
-use rtime::edit::{clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date};
-use rtime::editor;
-use rtime::filter::{
+use rtime_core::config::FavoritesSource;
+use rtime_core::edit::{clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date};
+use crate::editor;
+use rtime_core::filter::{
     account_summaries, all_active, day_summaries, flatten, month_start, sync_active, week_start,
     AccountSummary, BillableFilter, DateFilter, DaySummary, Filters, FlatRow, NO_VALUE,
 };
-use rtime::model::{
+use rtime_core::model::{
     collect_overlap_warnings, sort_timesheet_by_start,
     EntryId, EntryValidation, TimeEntry, TimesheetFile, save_timesheet, validate_timesheet,
     validation_status_summary,
 };
-use rtime::suggest::DescriptionUse;
+use rtime_core::suggest::DescriptionUse;
 use crate::tui::theme::Theme;
-use rtime::watcher::FileWatch;
+use rtime_core::watcher::FileWatch;
 
 // ---------------------------------------------------------------------------
 // Enums & small types
@@ -1630,8 +1630,8 @@ mod creation_flow_tests {
 
     use chrono::{NaiveDate, Timelike};
 
-    use rtime::edit::last_entry_defaults;
-    use rtime::model::{TimeEntry, TimesheetFile};
+    use rtime_core::edit::last_entry_defaults;
+    use rtime_core::model::{TimeEntry, TimesheetFile};
     use crate::tui::edit::widgets::FieldWidget;
 
     use super::*;
@@ -1662,7 +1662,7 @@ mod creation_flow_tests {
             all_projects: Vec::new(),
             all_accounts: Vec::new(),
             all_descriptions: Vec::new(),
-            favorites: rtime::config::FavoritesSource::default(),
+            favorites: rtime_core::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -1720,7 +1720,7 @@ mod creation_flow_tests {
         app.file.days.insert(
             prior_date,
             vec![TimeEntry {
-                id: rtime::model::EntryId::fresh(),
+                id: rtime_core::model::EntryId::fresh(),
                 project: "Alpha".into(),
                 account: "ACC-1".into(),
                 start: "10:00".into(),
@@ -1744,7 +1744,7 @@ mod creation_flow_tests {
 
     #[test]
     fn add_entry_seeds_start_from_rounded_now() {
-        use rtime::edit::round_to_nearest_quarter_hour;
+        use rtime_core::edit::round_to_nearest_quarter_hour;
 
         let now = chrono::Local::now().time();
         let expected_start = format!(
@@ -1912,7 +1912,7 @@ mod edit_session_tests {
 
     use chrono::NaiveDate;
 
-    use rtime::model::{TimeEntry, TimesheetFile};
+    use rtime_core::model::{TimeEntry, TimesheetFile};
 
     use super::*;
 
@@ -1923,7 +1923,7 @@ mod edit_session_tests {
 
     fn sample_entry() -> TimeEntry {
         TimeEntry {
-            id: rtime::model::EntryId::fresh(),
+            id: rtime_core::model::EntryId::fresh(),
             project: "P".into(),
             account: "A".into(),
             start: "09:00".into(),
@@ -1941,7 +1941,7 @@ mod edit_session_tests {
         };
         file.days.insert(DATE, vec![sample_entry()]);
         let (all_tags, all_projects, all_accounts, all_descriptions) =
-            rtime::edit::collect_entry_metadata(&file);
+            rtime_core::edit::collect_entry_metadata(&file);
         let mut app = App {
             file,
             path: std::env::temp_dir().join("rtime_tui_test.yaml"),
@@ -1965,7 +1965,7 @@ mod edit_session_tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            favorites: rtime::config::FavoritesSource::default(),
+            favorites: rtime_core::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -2024,7 +2024,7 @@ mod quick_action_tests {
 
     use chrono::NaiveDate;
 
-    use rtime::model::{TimeEntry, TimesheetFile};
+    use rtime_core::model::{TimeEntry, TimesheetFile};
 
     use super::*;
 
@@ -2035,7 +2035,7 @@ mod quick_action_tests {
 
     fn completed(start: &str, end: &str, description: &str) -> TimeEntry {
         TimeEntry {
-            id: rtime::model::EntryId::fresh(),
+            id: rtime_core::model::EntryId::fresh(),
             project: "Alpha".into(),
             account: "A".into(),
             start: start.into(),
@@ -2049,7 +2049,7 @@ mod quick_action_tests {
 
     fn live_open(start: &str) -> TimeEntry {
         TimeEntry {
-            id: rtime::model::EntryId::fresh(),
+            id: rtime_core::model::EntryId::fresh(),
             project: "Beta".into(),
             account: "A".into(),
             start: start.into(),
@@ -2067,7 +2067,7 @@ mod quick_action_tests {
         };
         file.days.insert(DATE, entries);
         let (all_tags, all_projects, all_accounts, all_descriptions) =
-            rtime::edit::collect_entry_metadata(&file);
+            rtime_core::edit::collect_entry_metadata(&file);
         let mut app = App {
             file,
             path: std::env::temp_dir().join("rtime_tui_test.yaml"),
@@ -2091,7 +2091,7 @@ mod quick_action_tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            favorites: rtime::config::FavoritesSource::default(),
+            favorites: rtime_core::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -2269,7 +2269,7 @@ mod quick_action_tests {
 mod sort_index_invariant_tests {
     use chrono::{NaiveDate, NaiveTime};
 
-    use rtime::model::{TimeEntry, TimesheetFile};
+    use rtime_core::model::{TimeEntry, TimesheetFile};
     use crate::tui::edit::widgets::FieldWidget;
     use crate::tui::edit::EditField;
 
@@ -2286,7 +2286,7 @@ mod sort_index_invariant_tests {
 
     fn entry(start: &str, end: Option<&str>, description: &str) -> TimeEntry {
         TimeEntry {
-            id: rtime::model::EntryId::fresh(),
+            id: rtime_core::model::EntryId::fresh(),
             project: "P".into(),
             account: "A".into(),
             start: start.into(),
@@ -2306,7 +2306,7 @@ mod sort_index_invariant_tests {
             file.days.insert(date, entries);
         }
         let (all_tags, all_projects, all_accounts, all_descriptions) =
-            rtime::edit::collect_entry_metadata(&file);
+            rtime_core::edit::collect_entry_metadata(&file);
         let path = std::env::temp_dir().join("rtime_sort_invariant_test.yaml");
         let mut app = App {
             file,
@@ -2331,7 +2331,7 @@ mod sort_index_invariant_tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            favorites: rtime::config::FavoritesSource::default(),
+            favorites: rtime_core::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -2581,8 +2581,8 @@ mod accordion_tests {
 
     use chrono::NaiveDate;
 
-    use rtime::edit::collect_entry_metadata;
-    use rtime::model::{TimeEntry, TimesheetFile};
+    use rtime_core::edit::collect_entry_metadata;
+    use rtime_core::model::{TimeEntry, TimesheetFile};
 
     use super::*;
 
@@ -2617,7 +2617,7 @@ mod accordion_tests {
             all_projects,
             all_accounts,
             all_descriptions,
-            favorites: rtime::config::FavoritesSource::default(),
+            favorites: rtime_core::config::FavoritesSource::default(),
             edit: None,
             undo_slot: None,
             persist_failed: false,
@@ -2638,7 +2638,7 @@ mod accordion_tests {
 
     fn sample_entry() -> TimeEntry {
         TimeEntry {
-            id: rtime::model::EntryId::fresh(),
+            id: rtime_core::model::EntryId::fresh(),
             project: "P".into(),
             account: "A".into(),
             start: "09:00".into(),
@@ -2700,7 +2700,7 @@ mod accordion_tests {
     #[test]
     fn newest_first_reverses_within_day_entry_order() {
         let later = TimeEntry {
-            id: rtime::model::EntryId::fresh(),
+            id: rtime_core::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -2741,7 +2741,7 @@ mod accordion_tests {
     #[test]
     fn start_time_edit_reorders_entries_in_file() {
         let later = TimeEntry {
-            id: rtime::model::EntryId::fresh(),
+            id: rtime_core::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -2761,7 +2761,7 @@ mod accordion_tests {
     #[test]
     fn live_entry_id_survives_start_time_sort() {
         let later = TimeEntry {
-            id: rtime::model::EntryId::fresh(),
+            id: rtime_core::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -2783,7 +2783,7 @@ mod accordion_tests {
     #[test]
     fn toggle_entries_sort_preserves_selection() {
         let second = TimeEntry {
-            id: rtime::model::EntryId::fresh(),
+            id: rtime_core::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -2872,7 +2872,7 @@ mod accordion_tests {
     #[test]
     fn delete_entry_adjusts_live_index() {
         let second = TimeEntry {
-            id: rtime::model::EntryId::fresh(),
+            id: rtime_core::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -2892,7 +2892,7 @@ mod accordion_tests {
     #[test]
     fn undo_delete_restores_live_index() {
         let second = TimeEntry {
-            id: rtime::model::EntryId::fresh(),
+            id: rtime_core::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -2917,7 +2917,7 @@ mod accordion_tests {
         let first = sample_entry();
         let other_id = first.id;
         let second = TimeEntry {
-            id: rtime::model::EntryId::fresh(),
+            id: rtime_core::model::EntryId::fresh(),
             project: "Q".into(),
             account: "A".into(),
             start: "13:00".into(),
@@ -2939,7 +2939,7 @@ mod accordion_tests {
 mod filter_tests {
     use chrono::NaiveDate;
 
-    use rtime::model::{EntryId, TimeEntry};
+    use rtime_core::model::{EntryId, TimeEntry};
 
     use super::sort_index_invariant_tests::app_with_days;
     use super::*;
@@ -3295,7 +3295,7 @@ mod filter_tests {
     const EXAMPLE: &str = include_str!("../../examples/timesheet.yaml");
 
     fn example_app() -> App {
-        let file: rtime::model::TimesheetFile = serde_saphyr::from_str(EXAMPLE).unwrap();
+        let file: rtime_core::model::TimesheetFile = serde_saphyr::from_str(EXAMPLE).unwrap();
         app_with_days(file.days.into_iter().collect())
     }
 
@@ -3304,8 +3304,8 @@ mod filter_tests {
     /// in rtime's own save format is checked by `model::tests::round_trip_serialization`.
     #[test]
     fn example_stays_a_complete_filter_demo() {
-        let file: rtime::model::TimesheetFile = serde_saphyr::from_str(EXAMPLE).unwrap();
-        assert!(rtime::model::validate_timesheet(&file).is_empty(), "example has overlaps");
+        let file: rtime_core::model::TimesheetFile = serde_saphyr::from_str(EXAMPLE).unwrap();
+        assert!(rtime_core::model::validate_timesheet(&file).is_empty(), "example has overlaps");
 
         let mut app = example_app();
         for facet in Facet::ALL {

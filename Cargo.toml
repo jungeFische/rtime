@@ -5,10 +5,21 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-serde-saphyr = "0.0.28"
-chrono = { version = "0.4", features = ["serde"] }
+rtime-core = { path = "core" }
+serde-saphyr.workspace = true
+chrono.workspace = true
 clap = { version = "4", features = ["derive", "cargo"] }
 ratatui = "0.30"
 shlex = "2"
 tui-input = "0.15"
+
+# The CLI (this package) and the shared core. App front ends (tauri/, apple/)
+# need platform toolchains and stay outside as their own workspaces.
+[workspace]
+members = ["core"]
+default-members = [".", "core"]
+
+[workspace.dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "0.0.28"

@@ -554,27 +554,21 @@ export EDITOR=nvim
 ## Project Structure
 
 ```
-src/
-├── main.rs       # CLI argument parsing (clap), dispatches to plain or TUI
-├── edit.rs       # Edit widgets, metadata helpers, last-entry defaults
-├── editor.rs     # External editor resolution, launch, and goto-line helpers
-├── model.rs      # Data types: TimeEntry, TimesheetFile, format_hm()
-├── plain.rs      # Plain text rendering (evaluate)
-├── tui/
-│   ├── mod.rs    # Entry point, App::new
-│   ├── state.rs  # App state, filters, editing, persistence
-│   ├── input.rs  # Event loop and key handling
-│   └── draw.rs   # Rendering
-└── watcher.rs    # File mtime polling for auto-reload in watch mode
+Cargo.toml        # workspace: the rtime CLI (this package) + core/
+core/             # rtime-core: model, filters, editing helpers, suggestions, config, file watch
+src/              # rtime CLI: argument parsing, --plain output, editor launch, tui/
 ```
+
+[architecture.md](architecture.md) describes every module.
 
 ## Dependencies
 
-| Crate          | Purpose                                    |
-|----------------|--------------------------------------------|
-| `serde`        | Serialization/deserialization derive macros |
-| `serde-saphyr` | YAML parsing (safe, pure-Rust)             |
-| `chrono`       | Date/time parsing and arithmetic           |
-| `clap`         | CLI argument parsing                       |
-| `ratatui`      | Terminal UI framework (crossterm backend)   |
-| `tui-input`    | Text input widget for inline field editing  |
+| Crate          | Used by | Purpose                                     |
+|----------------|---------|---------------------------------------------|
+| `serde`        | core    | Serialization/deserialization derive macros |
+| `serde-saphyr` | both    | YAML parsing (safe, pure-Rust)              |
+| `chrono`       | both    | Date/time parsing and arithmetic            |
+| `clap`         | CLI     | CLI argument parsing                        |
+| `ratatui`      | CLI     | Terminal UI framework (crossterm backend)   |
+| `tui-input`    | CLI     | Text input widget for inline field editing  |
+| `shlex`        | CLI     | Splitting `$EDITOR` into program and args   |

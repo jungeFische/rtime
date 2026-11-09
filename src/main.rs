@@ -1,3 +1,4 @@
+mod editor;
 mod plain;
 mod tui;
 
@@ -10,9 +11,9 @@ use std::env;
 use chrono::Local;
 use clap::Parser;
 
-use rtime::config::{self, FavoritesSource};
-use rtime::edit::seed_today_if_empty;
-use rtime::model::{sort_timesheet_by_start, TimesheetFile};
+use rtime_core::config::{self, FavoritesSource};
+use rtime_core::edit::seed_today_if_empty;
+use rtime_core::model::{sort_timesheet_by_start, TimesheetFile};
 use tui::ThemeMode;
 
 #[derive(Parser)]
