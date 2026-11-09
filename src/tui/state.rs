@@ -12,9 +12,10 @@ use ratatui::{
 use rtime_core::config::FavoritesSource;
 use rtime_core::edit::{clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date};
 use crate::editor;
+pub(crate) use rtime_core::filter::Facet;
 use rtime_core::filter::{
-    account_summaries, all_active, day_summaries, flatten, month_start, sync_active, week_start,
-    AccountSummary, BillableFilter, DateFilter, DaySummary, Filters, FlatRow, NO_VALUE,
+    account_summaries, day_summaries, flatten, sync_active, AccountSummary,
+    BillableFilter, DateFilter, DaySummary, Filters, FlatRow, NO_VALUE,
 };
 use rtime_core::model::{
     collect_overlap_warnings, sort_timesheet_by_start,
@@ -28,57 +29,6 @@ use rtime_core::watcher::FileWatch;
 // ---------------------------------------------------------------------------
 // Enums & small types
 // ---------------------------------------------------------------------------
-
-/// A checkbox section of the sidebar that filters entries by one of their values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Facet {
-    Account,
-    Project,
-    Tag,
-}
-
-impl Facet {
-    const ALL: [Facet; 3] = [Facet::Account, Facet::Project, Facet::Tag];
-
-    fn title(self) -> &'static str {
-        match self {
-            Self::Account => "Accounts",
-            Self::Project => "Projects",
-            Self::Tag => "Tags",
-        }
-    }
-
-    /// Label for [`NO_VALUE`]: entries with a blank account / project, or no tags.
-    fn none_label(self) -> &'static str {
-        match self {
-            Self::Account => "(no account)",
-            Self::Project => "(no project)",
-            Self::Tag => "(no tags)",
-        }
-    }
-
-    fn display(self, name: &str) -> &str {
-        if name == NO_VALUE { self.none_label() } else { name }
-    }
-
-    fn lacks_value(self, entry: &TimeEntry) -> bool {
-        match self {
-            Self::Account => entry.account.is_empty(),
-            Self::Project => entry.project.is_empty(),
-            Self::Tag => entry.tags.is_empty(),
-        }
-    }
-}
-
-fn toggle_member(set: &mut BTreeSet<String>, name: String) {
-    if !set.remove(&name) {
-        set.insert(name);
-    }
-}
-
-fn active_count(active: &BTreeSet<String>, names: &[String]) -> usize {
-    names.iter().filter(|name| active.contains(*name)).count()
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Panel {
@@ -654,20 +604,9 @@ impl App {
     // -- Facets (accounts, projects, tags) ------------------------------------
 
     pub(crate) fn facet_active(&self, facet: Facet) -> &BTreeSet<String> {
-        match facet {
-            Facet::Account => &self.filters.accounts,
-            Facet::Project => &self.filters.projects,
-            Facet::Tag => &self.filters.tags,
-        }
+        self.filters.active(facet)
     }
 
-    fn facet_active_mut(&mut self, facet: Facet) -> &mut BTreeSet<String> {
-        match facet {
-            Facet::Account => &mut self.filters.accounts,
-            Facet::Project => &mut self.filters.projects,
-            Facet::Tag => &mut self.filters.tags,
-        }
-    }
 
     fn facet_all(&self, facet: Facet) -> &[String] {
         match facet {
@@ -692,7 +631,7 @@ impl App {
     fn facet_restriction(&self, facet: Facet) -> Option<String> {
         let names = self.facet_names(facet);
         let active = self.facet_active(facet);
-        let count = active_count(active, &names);
+        let count = self.filters.active_count(facet, &names);
         if count == names.len() {
             return None;
         }
@@ -750,7 +689,7 @@ impl App {
         for facet in Facet::ALL {
             let names = self.facet_names(facet);
             let active = self.facet_active(facet);
-            let count = active_count(active, &names);
+            let count = self.filters.active_count(facet, &names);
             let restricting = count < names.len();
             let heading = if restricting {
                 format!(" {} {count}/{}", facet.title(), names.len())
@@ -805,7 +744,7 @@ impl App {
             FilterKind::Label => return,
             FilterKind::DateRadio(df) => self.filters.date = df,
             FilterKind::BillableRadio(bf) => self.filters.billable = bf,
-            FilterKind::Value(facet, name) => toggle_member(self.facet_active_mut(facet), name),
+            FilterKind::Value(facet, name) => self.filters.toggle(facet, &name),
         }
         self.recompute();
     }
@@ -822,14 +761,7 @@ impl App {
     /// the only active value, re-enable the whole section instead.
     pub(crate) fn isolate_value(&mut self, facet: Facet, name: String) {
         let names = self.facet_names(facet);
-        let active = self.facet_active(facet);
-        let only_this = active_count(active, &names) == 1 && active.contains(&name);
-        let next = if only_this {
-            all_active(self.facet_all(facet))
-        } else {
-            BTreeSet::from([name])
-        };
-        *self.facet_active_mut(facet) = next;
+        self.filters.isolate(facet, &name, &names);
         self.recompute();
     }
 
@@ -894,11 +826,7 @@ impl App {
 
     /// Clear every filter: all dates, billable and non-billable, every value.
     pub(crate) fn reset_filters(&mut self) {
-        self.filters.date = DateFilter::All;
-        self.filters.billable = BillableFilter::All;
-        for facet in Facet::ALL {
-            *self.facet_active_mut(facet) = all_active(self.facet_all(facet));
-        }
+        self.filters.reset(&self.all_accounts, &self.all_projects, &self.all_tags);
         self.recompute();
     }
 
@@ -1159,14 +1087,12 @@ impl App {
     // -- Date range and billable shortcuts -----------------------------------
 
     pub(crate) fn set_month_filter(&mut self, date: NaiveDate) {
-        self.filters.date = DateFilter::Month;
-        self.filters.month = month_start(date);
+        self.filters.set_month(date);
         self.recompute();
     }
 
     pub(crate) fn set_week_filter(&mut self, date: NaiveDate) {
-        self.filters.date = DateFilter::Week;
-        self.filters.week = week_start(date);
+        self.filters.set_week(date);
         self.recompute();
     }
 
@@ -1174,17 +1100,8 @@ impl App {
     /// steppable range active (All, Today) this switches to the month filter
     /// and steps from the remembered month.
     pub(crate) fn step_period(&mut self, delta: i32) {
-        if self.filters.date == DateFilter::Week {
-            self.set_week_filter(self.filters.week + chrono::Duration::weeks(delta as i64));
-            return;
-        }
-        let months = chrono::Months::new(delta.unsigned_abs());
-        let stepped = if delta < 0 {
-            self.filters.month.checked_sub_months(months)
-        } else {
-            self.filters.month.checked_add_months(months)
-        };
-        self.set_month_filter(stepped.unwrap_or(self.filters.month));
+        self.filters.step_period(delta);
+        self.recompute();
     }
 
     /// Cycle billable visibility: all → billable only → non-billable only → all.
@@ -2939,6 +2856,7 @@ mod accordion_tests {
 mod filter_tests {
     use chrono::NaiveDate;
 
+    use rtime_core::filter::all_active;
     use rtime_core::model::{EntryId, TimeEntry};
 
     use super::sort_index_invariant_tests::app_with_days;

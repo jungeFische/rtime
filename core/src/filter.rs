@@ -75,6 +75,48 @@ pub fn sync_active(active: &mut BTreeSet<String>, known: &[String], current: &[S
     active.retain(|n| n == NO_VALUE || current.contains(n));
 }
 
+/// A filter section that narrows entries by one of their values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Facet {
+    Account,
+    Project,
+    Tag,
+}
+
+impl Facet {
+    pub const ALL: [Facet; 3] = [Facet::Account, Facet::Project, Facet::Tag];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Account => "Accounts",
+            Self::Project => "Projects",
+            Self::Tag => "Tags",
+        }
+    }
+
+    /// Label for [`NO_VALUE`]: entries with a blank account / project, or no tags.
+    pub fn none_label(self) -> &'static str {
+        match self {
+            Self::Account => "(no account)",
+            Self::Project => "(no project)",
+            Self::Tag => "(no tags)",
+        }
+    }
+
+    pub fn display(self, name: &str) -> &str {
+        if name == NO_VALUE { self.none_label() } else { name }
+    }
+
+    pub fn lacks_value(self, entry: &TimeEntry) -> bool {
+        match self {
+            Self::Account => entry.account.is_empty(),
+            Self::Project => entry.project.is_empty(),
+            Self::Tag => entry.tags.is_empty(),
+        }
+    }
+}
+
 /// Everything that decides whether an entry is shown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Filters {
@@ -126,6 +168,90 @@ impl Filters {
         } else {
             entry.tags.iter().any(|t| self.tags.contains(t))
         }
+    }
+}
+
+impl Filters {
+    pub fn active(&self, facet: Facet) -> &BTreeSet<String> {
+        match facet {
+            Facet::Account => &self.accounts,
+            Facet::Project => &self.projects,
+            Facet::Tag => &self.tags,
+        }
+    }
+
+    pub fn active_mut(&mut self, facet: Facet) -> &mut BTreeSet<String> {
+        match facet {
+            Facet::Account => &mut self.accounts,
+            Facet::Project => &mut self.projects,
+            Facet::Tag => &mut self.tags,
+        }
+    }
+
+    /// How many of `offered` are active in `facet`.
+    pub fn active_count(&self, facet: Facet, offered: &[String]) -> usize {
+        let active = self.active(facet);
+        offered.iter().filter(|name| active.contains(*name)).count()
+    }
+
+    /// Switch one value of `facet` on or off.
+    pub fn toggle(&mut self, facet: Facet, name: &str) {
+        let active = self.active_mut(facet);
+        if !active.remove(name) {
+            active.insert(name.to_string());
+        }
+    }
+
+    /// Keep only `name` active in `facet` — "(no account)" style entries are
+    /// switched off too, so totals cover exactly that value. If it already is
+    /// the only active one of `offered` (the values a front end lists), enable
+    /// the whole section again.
+    pub fn isolate(&mut self, facet: Facet, name: &str, offered: &[String]) {
+        let only_this = self.active_count(facet, offered) == 1 && self.active(facet).contains(name);
+        *self.active_mut(facet) = if only_this {
+            all_active(offered)
+        } else {
+            BTreeSet::from([name.to_string()])
+        };
+    }
+
+    /// Clear every filter: all dates, billable and non-billable, every value.
+    /// The remembered month and week stay.
+    pub fn reset(&mut self, accounts: &[String], projects: &[String], tags: &[String]) {
+        self.date = DateFilter::All;
+        self.billable = BillableFilter::All;
+        self.accounts = all_active(accounts);
+        self.projects = all_active(projects);
+        self.tags = all_active(tags);
+    }
+
+    /// Show the month containing `date`.
+    pub fn set_month(&mut self, date: NaiveDate) {
+        self.date = DateFilter::Month;
+        self.month = month_start(date);
+    }
+
+    /// Show the week containing `date`.
+    pub fn set_week(&mut self, date: NaiveDate) {
+        self.date = DateFilter::Week;
+        self.week = week_start(date);
+    }
+
+    /// Step the active week or month back (`delta < 0`) or forward. With no
+    /// steppable range active (All, Today) this switches to the month filter
+    /// and steps from the remembered month.
+    pub fn step_period(&mut self, delta: i32) {
+        if self.date == DateFilter::Week {
+            self.set_week(self.week + chrono::Duration::weeks(delta as i64));
+            return;
+        }
+        let months = chrono::Months::new(delta.unsigned_abs());
+        let stepped = if delta < 0 {
+            self.month.checked_sub_months(months)
+        } else {
+            self.month.checked_add_months(months)
+        };
+        self.set_month(stepped.unwrap_or(self.month));
     }
 }
 
@@ -376,5 +502,56 @@ mod tests {
         let names: Vec<_> = accounts.iter().map(|a| a.account.as_str()).collect();
         assert_eq!(names, ["ACME", "Beta", NO_VALUE], "no-account row comes last");
         assert_eq!(accounts[1].total_minutes, 180);
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn isolate_toggles_between_one_value_and_all() {
+        let offered = names(&["ACME", "INT", NO_VALUE]);
+        let mut f = Filters::new(date(2026, 9, 15), &names(&["ACME", "INT"]), &[], &[]);
+
+        f.isolate(Facet::Account, "INT", &offered);
+        assert_eq!(f.accounts, BTreeSet::from(["INT".to_string()]));
+
+        f.isolate(Facet::Account, "INT", &offered);
+        assert_eq!(f.accounts, all_active(&offered));
+        assert!(f.accounts.contains(NO_VALUE));
+    }
+
+    #[test]
+    fn toggle_switches_a_value_off_and_on() {
+        let mut f = Filters::new(date(2026, 9, 15), &[], &[], &names(&["dev"]));
+        f.toggle(Facet::Tag, "dev");
+        assert!(!f.tags.contains("dev"));
+        f.toggle(Facet::Tag, "dev");
+        assert!(f.tags.contains("dev"));
+    }
+
+    #[test]
+    fn step_period_crosses_the_year_and_starts_from_month() {
+        let mut f = Filters::new(date(2026, 1, 15), &[], &[], &[]);
+        f.step_period(-1);
+        assert_eq!((f.date, f.month), (DateFilter::Month, date(2025, 12, 1)));
+
+        f.set_week(date(2026, 1, 1));
+        f.step_period(-1);
+        assert_eq!((f.date, f.week), (DateFilter::Week, date(2025, 12, 22)));
+    }
+
+    #[test]
+    fn reset_enables_everything_but_keeps_the_period() {
+        let accounts = names(&["ACME"]);
+        let mut f = Filters::new(date(2026, 9, 15), &accounts, &[], &[]);
+        f.set_month(date(2026, 3, 9));
+        f.billable = BillableFilter::Billable;
+        f.accounts.clear();
+
+        f.reset(&accounts, &[], &[]);
+        assert_eq!((f.date, f.billable), (DateFilter::All, BillableFilter::All));
+        assert_eq!(f.accounts, all_active(&accounts));
+        assert_eq!(f.month, date(2026, 3, 1));
     }
 }

@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::edit::{clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date};
 use crate::filter::{
-    account_summaries, day_summaries, flatten, sync_active, AccountSummary, DaySummary, Filters,
-    FlatRow,
+    account_summaries, day_summaries, flatten, sync_active, AccountSummary, DaySummary, Facet,
+    Filters, FlatRow, NO_VALUE,
 };
 use crate::model::{
     collect_overlap_warnings, save_timesheet, sort_timesheet_by_start, validate_timesheet,
@@ -106,6 +106,36 @@ impl Session {
         self.filters = filters;
     }
 
+    /// For changes that need no file data (date range, billable, toggling a value).
+    pub fn filters_mut(&mut self) -> &mut Filters {
+        &mut self.filters
+    }
+
+    /// The values a filter list shows for `facet`: every name in the file, plus
+    /// [`NO_VALUE`] when some entry lacks one.
+    pub fn offered(&self, facet: Facet) -> Vec<String> {
+        let mut values = match facet {
+            Facet::Account => self.names.accounts.clone(),
+            Facet::Project => self.names.projects.clone(),
+            Facet::Tag => self.names.tags.clone(),
+        };
+        if self.file.days.values().flatten().any(|e| facet.lacks_value(e)) {
+            values.push(NO_VALUE.to_string());
+        }
+        values
+    }
+
+    /// Show only `name` in `facet`, or everything again; see [`Filters::isolate`].
+    pub fn isolate(&mut self, facet: Facet, name: &str) {
+        let offered = self.offered(facet);
+        self.filters.isolate(facet, name, &offered);
+    }
+
+    pub fn reset_filters(&mut self) {
+        let Names { accounts, projects, tags } = &self.names;
+        self.filters.reset(accounts, projects, tags);
+    }
+
     pub fn view(&self, today: NaiveDate) -> View {
         let rows = flatten(&self.file, &self.filters, today, None);
         let all = || self.file.days.values().flatten();
@@ -124,9 +154,9 @@ impl Session {
             warnings: collect_overlap_warnings(&self.file),
             names: self.names.clone(),
             missing: Missing {
-                account: all().any(|e| e.account.is_empty()),
-                project: all().any(|e| e.project.is_empty()),
-                tags: all().any(|e| e.tags.is_empty()),
+                account: all().any(|e| Facet::Account.lacks_value(e)),
+                project: all().any(|e| Facet::Project.lacks_value(e)),
+                tags: all().any(|e| Facet::Tag.lacks_value(e)),
             },
         }
     }
@@ -381,5 +411,19 @@ mod tests {
         let json = serde_json::to_string(s.filters()).unwrap();
         let back: Filters = serde_json::from_str(&json).unwrap();
         assert_eq!(&back, s.filters());
+    }
+
+    #[test]
+    fn isolating_and_resetting_go_through_the_offered_values() {
+        let mut s = session("isolate");
+        let account = s.names.accounts[0].clone();
+        s.isolate(Facet::Account, &account);
+        let view = s.view(today());
+        assert!(view.rows.iter().all(|r| r.account == account));
+        assert!(view.rows.len() < view.total_entries);
+
+        s.reset_filters();
+        let view = s.view(today());
+        assert_eq!(view.rows.len(), view.total_entries);
     }
 }
