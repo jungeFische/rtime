@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{Local, NaiveDate};
 use rtime_core::config::{self, FavoritesSource};
+use rtime_core::edit::resumes_in_place;
 use rtime_core::filter::{BillableFilter, DateFilter, Facet, Filters};
 use rtime_core::model::{EntryId, TimeEntry};
 use rtime_core::session::{EntryRef, Session};
@@ -143,6 +144,9 @@ pub struct EntryRow {
     pub invalid: bool,
     /// Being tracked right now; `end` is the current time.
     pub live: bool,
+    /// Today's newest entry: tracking continues it. Any other entry is
+    /// tracked as a copy for today.
+    pub continues_live: bool,
 }
 
 #[derive(uniffi::Record)]
@@ -380,11 +384,13 @@ impl Timesheet {
 
     // Live tracking, as in the TUI.
 
-    /// Track this entry from now on (it loses its end); stops any other.
-    pub fn start_live(&self, key: EntryKey) -> Result<(), RtimeError> {
+    /// Track from now on: today's newest entry continues, any other entry
+    /// gets a copy for today. Stops any other live entry. Returns the live one.
+    pub fn start_live(&self, key: EntryKey) -> Result<EntryKey, RtimeError> {
         let mut session = self.session();
         let at = resolve(&session, &key)?;
-        Ok(session.start_live(at)?)
+        let live = session.start_live(at)?;
+        Ok(entry_key(&session, live))
     }
 
     pub fn stop_live(&self) -> Result<(), RtimeError> {
@@ -514,6 +520,7 @@ fn build_overview(session: &Session) -> Overview {
                     billable: r.billable,
                     invalid: invalid.contains(&(r.date, r.entry_index)),
                     live: view.live == Some(EntryRef { date: r.date, index: r.entry_index }),
+                    continues_live: resumes_in_place(session.file(), r.date, r.entry_index, today),
                 })
                 .collect(),
         })

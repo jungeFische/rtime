@@ -78,7 +78,8 @@ or wrote; if someone else changed it, the save is refused with `CHANGED_ON_DISK`
 instead of overwriting their change. `poll_external_change()` reports changes made by someone else, and
 `reload()` reads the file again while keeping the filters.
 
-Live tracking works as in the TUI: `start_live(at)` / `stop_live()` and
+Live tracking works as in the TUI: `start_live(at)` (today's newest entry continues,
+any other entry gets a copy for today, see `edit::resumes_in_place`) / `stop_live()` and
 `switch_project()` (stops the live entry and returns a draft for the next one; save
 it with `save_new_live`, one write). In memory the live entry has no end; every save
 writes the current time as its end, and `tick()`, called periodically, saves once a
