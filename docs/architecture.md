@@ -67,19 +67,24 @@ main.rs
 for a `View` (rows, day/account totals, overlaps as `EntryRef`s, warnings, the known
 names for pickers, and the filter sections and month/week labels ready to render)
 and changes entries through `save_entry` / `delete_entry`, which address an entry by
-`EntryRef { date, index }`. Filters change through `filters_mut()` and the
+`EntryRef { date, index }`; `find(EntryId)` resolves a stable id, which front ends
+that keep a reference across an automatic reload should use (ids change on reload,
+so a stale one finds nothing instead of a neighbour). Filters change through `filters_mut()` and the
 `Filters` methods, or `show_all` / `reset_filters`, which also need the values a
 section offers (`offered`). Every change is
 applied to a copy of the file and saved; the session only takes it over when the
-write succeeded. `poll_external_change()` reports changes made by someone else, and
+write succeeded. Right before writing it compares the file with what it last read
+or wrote; if someone else changed it, the save is refused with `CHANGED_ON_DISK`
+instead of overwriting their change. `poll_external_change()` reports changes made by someone else, and
 `reload()` reads the file again while keeping the filters.
 
 Live tracking works as in the TUI: `start_live(at)` / `stop_live()` and
 `switch_project()` (stops the live entry and returns a draft for the next one; save
-it, then `start_live` with the returned `EntryRef`). In memory the live entry has
-no end; every save writes the current time as its end, and `tick()`, called
-periodically, saves once a minute (`LIVE_SAVE_INTERVAL`) while an entry is live.
-`reload()` ends live tracking. `suggestions(account, query)` ranks descriptions like
+it with `save_new_live`, one write). In memory the live entry has no end; every save
+writes the current time as its end, and `tick()`, called periodically, saves once a
+minute (`LIVE_SAVE_INTERVAL`, at once if the clock went back) while an entry is
+live. `reload()` keeps the live entry when the file still has it as last written,
+and ends tracking when someone changed it. `suggestions(account, query)` ranks descriptions like
 the TUI's picker, with favorites from `set_favorites(FavoritesSource)`;
 `refresh_favorites()` re-reads that file.
 

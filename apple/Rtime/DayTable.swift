@@ -152,7 +152,7 @@ struct DayTable: View {
             return DayTableRow(
                 id: day.date,
                 kind: .day(day),
-                children: entries.map { DayTableRow(id: "\($0.key.date)#\($0.key.index)", kind: .entry($0), children: nil) }
+                children: entries.map { DayTableRow(id: "entry-\($0.key.id)", kind: .entry($0), children: nil) }
             )
         }
     }

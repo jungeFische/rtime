@@ -68,10 +68,14 @@ final class TimesheetModel {
 
     func reload() {
         guard let sheet else { return }
+        let wasLive = overview?.live != nil
         do {
             try sheet.reload()
             overview = sheet.overview()
             error = nil
+            if wasLive && overview?.live == nil {
+                notice = "Live tracking stopped: the running entry was changed outside the app."
+            }
         } catch {
             self.error = "\(error)"
         }
@@ -137,9 +141,10 @@ final class TimesheetModel {
     func save(_ draft: EntryDraft) {
         guard let sheet, let current = form else { return }
         do {
-            let key = try sheet.saveEntry(key: current.key, draft: draft)
             if current.startsLive {
-                try sheet.startLive(key: key)
+                _ = try sheet.saveNewLive(draft: draft)
+            } else {
+                _ = try sheet.saveEntry(key: current.key, draft: draft)
             }
             overview = sheet.overview()
             closeForm()
@@ -184,8 +189,8 @@ final class TimesheetModel {
         form = nil
         if reloadPending {
             reloadPending = false
-            reload()
             notice = "Reloaded after an external change."
+            reload()
         }
     }
 
@@ -206,20 +211,25 @@ final class TimesheetModel {
             while !Task.isCancelled {
                 try? await Task.sleep(for: Self.pollInterval)
                 guard let self, let sheet = self.sheet else { return }
+                // External changes first: a live save must never write over them
+                // (the core refuses anyway while the file differs).
+                if sheet.pollExternalChange() {
+                    if self.form != nil {
+                        // The form edits the version it was opened on.
+                        self.reloadPending = true
+                        self.notice = "The file changed on disk. It reloads when you close the form."
+                    } else {
+                        self.notice = "Reloaded after an external change."
+                        self.reload()
+                    }
+                    continue
+                }
+                if self.reloadPending { continue }
                 let saved = (try? sheet.tick()) ?? false
                 let due = self.overview?.live != nil && ContinuousClock.now - lastRefresh >= Self.liveRefresh
                 if saved || due {
                     self.overview = sheet.overview()
                     lastRefresh = .now
-                }
-                guard sheet.pollExternalChange() else { continue }
-                if self.form != nil {
-                    // Entry keys in the open form may no longer match the file.
-                    self.reloadPending = true
-                    self.notice = "The file changed on disk. It reloads when you close the form."
-                } else {
-                    self.reload()
-                    self.notice = "Reloaded after an external change."
                 }
             }
         }

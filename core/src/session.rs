@@ -23,8 +23,8 @@ use crate::filter::{
     Filters, FlatRow, NO_VALUE,
 };
 use crate::model::{
-    collect_overlap_warnings, save_timesheet, sort_timesheet_by_start, validate_timesheet,
-    EntryId, TimeEntry, TimesheetFile,
+    collect_overlap_warnings, sort_timesheet_by_start, timesheet_yaml, validate_timesheet, EntryId,
+    TimeEntry, TimesheetFile,
 };
 use crate::suggest::{collect_description_history, rank_suggestions, visible_suggestions, Suggestion};
 use crate::watcher::{FileWatch, WatchEvent};
@@ -38,6 +38,11 @@ pub type Clock = Box<dyn Fn() -> NaiveDateTime + Send>;
 /// While an entry is live, the file is saved this often so it shows the time
 /// tracked so far (like the TUI).
 pub const LIVE_SAVE_INTERVAL: TimeDelta = TimeDelta::seconds(60);
+
+/// Returned instead of saving when someone else changed the file since the
+/// session read or wrote it: saving would silently drop their change.
+pub const CHANGED_ON_DISK: &str =
+    "The file was changed outside this app. Reload it, then make your change again.";
 
 /// An entry by its day and position within that day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,7 +121,11 @@ pub struct Session {
     /// The entry being tracked. In memory it has no end; every save writes
     /// the current time as its end, so the file always holds real times.
     live: Option<EntryId>,
+    /// The end last written for the live entry, to recognize it after a reload.
+    live_end_on_disk: Option<String>,
     last_save: NaiveDateTime,
+    /// The file as last read or written; a save first checks it is still there.
+    on_disk: String,
     favorites: FavoritesSource,
 }
 
@@ -124,7 +133,7 @@ impl Session {
     /// Load `path` with nothing filtered; month and week start at today's.
     pub fn open(path: impl Into<PathBuf>, clock: Clock) -> SessionResult<Self> {
         let path = path.into();
-        let file = load(&path)?;
+        let (file, on_disk) = load(&path)?;
         let names = collect_names(&file);
         let now = clock();
         let filters = Filters::new(now.date(), &names.accounts, &names.projects, &names.tags);
@@ -137,7 +146,9 @@ impl Session {
             watch,
             clock,
             live: None,
+            live_end_on_disk: None,
             last_save: now,
+            on_disk,
             favorites: FavoritesSource::default(),
         })
     }
@@ -248,6 +259,13 @@ impl Session {
         }
     }
 
+    /// Where the entry with `id` is now. Ids stay valid while the session
+    /// keeps the file; after [`Session::reload`] every entry has a new one, so
+    /// an old id finds nothing instead of a different entry.
+    pub fn find(&self, id: EntryId) -> Option<EntryRef> {
+        locate(&self.file, id)
+    }
+
     pub fn entry(&self, at: EntryRef) -> SessionResult<&TimeEntry> {
         self.file
             .days
@@ -327,6 +345,25 @@ impl Session {
         })
     }
 
+    /// Save a new entry and track it from now on, in one write (the end of
+    /// `p` in the TUI, after [`Session::switch_project`]). A different live
+    /// entry is stopped.
+    pub fn save_new_live(&mut self, date: NaiveDate, mut entry: TimeEntry) -> SessionResult<EntryRef> {
+        entry.try_parse_start()?;
+        entry.end_time = None;
+        let id = entry.id;
+        let end = self.clock_hm();
+        let previous = self.live;
+        self.commit(Some(id), |file| {
+            if let Some(prev) = previous {
+                set_end(file, prev, Some(end));
+            }
+            file.days.entry(date).or_default().push(entry);
+            Ok(())
+        })?;
+        locate(&self.file, id).ok_or_else(|| "Saved entry not found".to_string())
+    }
+
     /// End the live entry now.
     pub fn stop_live(&mut self) -> SessionResult<()> {
         let Some(id) = self.live else {
@@ -342,7 +379,7 @@ impl Session {
     /// `p` in the TUI: stop the live entry (saved right away) and return a draft
     /// for the next one, on today's date, starting now, with no end, the same
     /// account and tags but no project or description. Save it with
-    /// [`Session::save_entry`] and pass the result to [`Session::start_live`].
+    /// [`Session::save_new_live`].
     pub fn switch_project(&mut self) -> SessionResult<(NaiveDate, TimeEntry)> {
         let now = self.now();
         let today = now.date();
@@ -365,7 +402,11 @@ impl Session {
     /// entry is live, saves the file every [`LIVE_SAVE_INTERVAL`]. Returns
     /// whether it saved.
     pub fn tick(&mut self) -> SessionResult<bool> {
-        if self.live.is_none() || self.now() - self.last_save < LIVE_SAVE_INTERVAL {
+        let elapsed = self.now() - self.last_save;
+        // A clock that went back (end of daylight saving time) saves at once
+        // instead of waiting for the old time to come round again.
+        let due = elapsed < TimeDelta::zero() || elapsed >= LIVE_SAVE_INTERVAL;
+        if self.live.is_none() || !due {
             return Ok(false);
         }
         self.update(|_| Ok(()))?;
@@ -396,10 +437,30 @@ impl Session {
     // -- File ------------------------------------------------------------------------
 
     /// Read the file again, e.g. after [`Session::poll_external_change`]. Keeps
-    /// the filters; live tracking ends, since the entry may have changed.
+    /// the filters. The live entry keeps running if the file still has it as
+    /// this session last wrote it; if someone changed it, tracking ends.
     pub fn reload(&mut self) -> SessionResult<()> {
-        self.file = load(&self.path)?;
-        self.live = None;
+        let live = self.live.and_then(|id| {
+            let at = locate(&self.file, id)?;
+            Some((at.date, self.entry(at).ok()?.clone()))
+        });
+        let (mut file, on_disk) = load(&self.path)?;
+        self.live = live.and_then(|(date, was)| {
+            let written = self.live_end_on_disk.as_ref()?;
+            let entry = file.days.get_mut(&date)?.iter_mut().find(|e| {
+                e.start == was.start
+                    && e.project == was.project
+                    && e.account == was.account
+                    && e.end_time.as_ref() == Some(written)
+            })?;
+            entry.end_time = None;
+            Some(entry.id)
+        });
+        if self.live.is_none() {
+            self.live_end_on_disk = None;
+        }
+        self.file = file;
+        self.on_disk = on_disk;
         self.refresh_names();
         self.watch.note_write(&self.path);
         Ok(())
@@ -426,15 +487,26 @@ impl Session {
         let mut next = self.file.clone();
         change(&mut next)?;
         let live = live.filter(|id| locate(&next, *id).is_some());
-        let mut on_disk = next.clone();
+        let live_end = live.map(|_| self.clock_hm());
+        let mut for_disk = next.clone();
         if let Some(id) = live {
-            set_end(&mut on_disk, id, Some(self.clock_hm()));
+            set_end(&mut for_disk, id, live_end.clone());
         }
-        save_timesheet(&self.path, &mut on_disk)
-            .map_err(|e| format!("Could not save '{}': {e}", self.path.display()))?;
+        let save_error = |e: std::io::Error| format!("Could not save '{}': {e}", self.path.display());
+        let yaml = timesheet_yaml(&mut for_disk).map_err(save_error)?;
+        // Read right before writing, so a change made in the meantime (the TUI,
+        // an editor, a sync client) is never overwritten.
+        let current = std::fs::read_to_string(&self.path)
+            .map_err(|e| format!("Error reading '{}': {e}", self.path.display()))?;
+        if current != self.on_disk {
+            return Err(CHANGED_ON_DISK.to_string());
+        }
+        std::fs::write(&self.path, &yaml).map_err(save_error)?;
         sort_timesheet_by_start(&mut next);
         self.file = next;
+        self.on_disk = yaml;
         self.live = live;
+        self.live_end_on_disk = live_end;
         self.last_save = self.now();
         self.watch.note_write(&self.path);
         self.refresh_names();
@@ -455,13 +527,14 @@ impl Session {
     }
 }
 
-fn load(path: &Path) -> SessionResult<TimesheetFile> {
+/// The parsed file and its contents as read.
+fn load(path: &Path) -> SessionResult<(TimesheetFile, String)> {
     let contents = std::fs::read_to_string(path)
         .map_err(|e| format!("Error reading '{}': {e}", path.display()))?;
     let mut file: TimesheetFile = serde_saphyr::from_str(&contents)
         .map_err(|e| format!("Error parsing '{}': {e}", path.display()))?;
     sort_timesheet_by_start(&mut file);
-    Ok(file)
+    Ok((file, contents))
 }
 
 fn collect_names(file: &TimesheetFile) -> Names {
@@ -773,17 +846,93 @@ mod tests {
     }
 
     #[test]
-    fn deleting_or_reloading_ends_live_tracking() {
+    fn deleting_the_live_entry_ends_live_tracking() {
         let mut s = session("live-end");
         let at = first_ref(&s);
         s.start_live(at).unwrap();
         s.delete_entry(at).unwrap();
         assert_eq!(s.live(), None);
+    }
 
+    /// Someone else rewrites the file: `edit` changes the YAML text.
+    fn external_edit(s: &Session, edit: impl FnOnce(String) -> String) {
+        std::fs::write(s.path(), edit(on_disk(s))).unwrap();
+    }
+
+    #[test]
+    fn a_save_never_overwrites_an_external_change() {
+        let mut s = session("external");
+        external_edit(&s, |yaml| yaml + "\n# edited elsewhere\n");
+        let entry = s.entry(first_ref(&s)).unwrap().clone();
+
+        assert_eq!(s.save_entry(None, date(10), entry.clone()), Err(CHANGED_ON_DISK.to_string()));
+        assert_eq!(s.delete_entry(first_ref(&s)), Err(CHANGED_ON_DISK.to_string()));
+        assert!(on_disk(&s).ends_with("# edited elsewhere\n"));
+
+        s.reload().unwrap();
+        s.save_entry(None, date(10), entry).unwrap();
+    }
+
+    #[test]
+    fn live_saves_stop_while_the_file_has_an_external_change() {
+        let (mut s, clock) = session_with_clock("external-live");
+        s.start_live(first_ref(&s)).unwrap();
+        external_edit(&s, |yaml| yaml + "\n# edited elsewhere\n");
+        *clock.lock().unwrap() = time(14, 10);
+        assert_eq!(s.tick(), Err(CHANGED_ON_DISK.to_string()));
+        assert!(on_disk(&s).ends_with("# edited elsewhere\n"));
+    }
+
+    #[test]
+    fn reload_keeps_the_live_entry_unless_it_was_changed() {
+        let (mut s, clock) = session_with_clock("reload-live");
         let at = first_ref(&s);
         s.start_live(at).unwrap();
+
+        // An unrelated change elsewhere in the file: still live, still open.
+        external_edit(&s, |yaml| yaml + "\n# edited elsewhere\n");
+        s.reload().unwrap();
+        assert_eq!(s.live(), Some(at));
+        assert_eq!(s.entry(at).unwrap().end_time, None);
+
+        // Someone ends the live entry at another time: tracking stops.
+        *clock.lock().unwrap() = time(14, 20);
+        s.tick().unwrap();
+        external_edit(&s, |yaml| yaml.replacen("end: 14:20", "end: 11:00", 1));
         s.reload().unwrap();
         assert_eq!(s.live(), None);
+        assert_eq!(s.entry(at).unwrap().end_time.as_deref(), Some("11:00"));
+    }
+
+    #[test]
+    fn ids_from_before_a_reload_find_nothing() {
+        let mut s = session("stale-id");
+        let id = s.entry(first_ref(&s)).unwrap().id;
+        assert_eq!(s.find(id), Some(first_ref(&s)));
+        s.reload().unwrap();
+        assert_eq!(s.find(id), None);
+    }
+
+    #[test]
+    fn save_new_live_stops_the_previous_entry_in_the_same_write() {
+        let (mut s, clock) = session_with_clock("new-live");
+        let first = first_ref(&s);
+        s.start_live(first).unwrap();
+        *clock.lock().unwrap() = time(15, 0);
+        let (date, mut draft) = s.switch_project().unwrap();
+        draft.project = "Next".into();
+
+        let at = s.save_new_live(date, draft).unwrap();
+        assert_eq!(s.live(), Some(at));
+        assert_eq!(s.entry(first).unwrap().end_time.as_deref(), Some("15:00"));
+    }
+
+    #[test]
+    fn a_clock_that_goes_back_saves_at_once() {
+        let (mut s, clock) = session_with_clock("dst");
+        s.start_live(first_ref(&s)).unwrap();
+        *clock.lock().unwrap() = time(13, 10);
+        assert!(s.tick().unwrap());
     }
 
     #[test]
