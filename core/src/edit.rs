@@ -65,11 +65,19 @@ pub fn default_entry_times_at(now: NaiveTime) -> (String, String) {
 /// starts a copy of it for today instead (`L` in the TUI, Start Tracking in
 /// the apps).
 pub fn resumes_in_place(file: &TimesheetFile, date: NaiveDate, index: usize, today: NaiveDate) -> bool {
+    // Compare parsed times: as strings "9:00" would beat "13:00", and an entry
+    // whose start does not parse is never the newest.
     date == today
         && file
             .days
             .get(&date)
-            .and_then(|entries| entries.iter().enumerate().max_by_key(|(_, e)| &e.start))
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, e)| e.try_parse_start().ok().map(|start| (i, start)))
+                    .max_by_key(|&(_, start)| start)
+            })
             .is_some_and(|(newest, _)| newest == index)
 }
 
@@ -79,13 +87,16 @@ pub fn last_entry_on_date(file: &TimesheetFile, date: NaiveDate) -> Option<TimeE
 }
 
 /// Clone an entry for quick creation: copies metadata fields and sets start to now.
+/// A live entry starts at the current minute, where the previous live entry
+/// ends, so the two neither overlap nor leave a gap; otherwise the start is
+/// rounded to the quarter hour and the entry gets the default duration.
 pub fn clone_entry_for_new(source: &TimeEntry, now: NaiveTime, live: bool) -> TimeEntry {
-    let start = format_hh_mm(round_to_nearest_quarter_hour(now));
-    let end_time = if live {
-        None
+    let (start, end_time) = if live {
+        (format_hh_mm(now), None)
     } else {
-        let end = round_to_nearest_quarter_hour(now) + Duration::minutes(DEFAULT_ENTRY_DURATION_MINS);
-        Some(format_hh_mm(end))
+        let start = round_to_nearest_quarter_hour(now);
+        let end = start + Duration::minutes(DEFAULT_ENTRY_DURATION_MINS);
+        (format_hh_mm(start), Some(format_hh_mm(end)))
     };
     TimeEntry {
         id: EntryId::fresh(),
@@ -524,5 +535,39 @@ mod tests {
         assert!(resumes_in_place(&file, today, 0, today), "13:00 is the newest, wherever it sits");
         assert!(!resumes_in_place(&file, today, 1, today));
         assert!(!resumes_in_place(&file, today.pred_opt().unwrap(), 0, today));
+    }
+
+    #[test]
+    fn newest_entry_is_found_by_time_not_by_text() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 9).unwrap();
+        let entry = |start: &str| TimeEntry {
+            id: EntryId::fresh(),
+            project: "P".into(),
+            account: "A".into(),
+            start: start.into(),
+            end_time: None,
+            break_mins: 0,
+            billable: true,
+            description: String::new(),
+            tags: Vec::new(),
+        };
+        let mut file = TimesheetFile { days: Default::default() };
+        file.days.insert(today, vec![entry("9:00"), entry("13:00"), entry("bad")]);
+
+        assert!(resumes_in_place(&file, today, 1, today), "13:00 is later than 9:00");
+        assert!(!resumes_in_place(&file, today, 0, today));
+        assert!(!resumes_in_place(&file, today, 2, today), "an unparsable start is never the newest");
+    }
+
+    #[test]
+    fn live_clone_starts_at_the_current_minute() {
+        let source = sample_entry();
+        let now = NaiveTime::from_hms_opt(14, 8, 42).unwrap();
+        let live = clone_entry_for_new(&source, now, true);
+        assert_eq!(live.start, "14:08");
+        assert_eq!(live.end_time, None);
+        let draft = clone_entry_for_new(&source, now, false);
+        assert_eq!(draft.start, "14:15");
+        assert!(draft.end_time.is_some());
     }
 }

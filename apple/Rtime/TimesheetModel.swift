@@ -225,7 +225,14 @@ final class TimesheetModel {
                     continue
                 }
                 if self.reloadPending { continue }
-                let saved = (try? sheet.tick()) ?? false
+                // A failed live save is shown; the core tries again after the
+                // save interval (and a change on disk is reported by the next poll).
+                var saved = false
+                do {
+                    saved = try sheet.tick()
+                } catch {
+                    self.error = "\(error)"
+                }
                 let due = self.overview?.live != nil && ContinuousClock.now - lastRefresh >= Self.liveRefresh
                 if saved || due {
                     self.overview = sheet.overview()

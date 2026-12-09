@@ -46,10 +46,21 @@ impl FileWatch {
     }
 
     pub fn note_write(&mut self, path: &Path) {
-        self.last_mtime = file_mtime(path);
+        self.note_mtime(file_mtime(path));
+    }
+
+    /// Like [`FileWatch::note_write`], with the mtime taken before the contents
+    /// were read, so a write that lands after the read is still reported.
+    pub fn note_mtime(&mut self, mtime: SystemTime) {
+        self.last_mtime = mtime;
         self.debounce_until = None;
         self.pending_mtime = None;
         self.notified_mtime = None;
+    }
+
+    /// Treat the file as unknown: the next polls report it as changed.
+    pub fn forget(&mut self) {
+        self.note_mtime(UNIX_EPOCH);
     }
 
     pub fn poll(&mut self, path: &Path) -> WatchEvent {
@@ -87,7 +98,7 @@ impl FileWatch {
     }
 }
 
-fn file_mtime(path: &Path) -> SystemTime {
+pub fn file_mtime(path: &Path) -> SystemTime {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
         .unwrap_or(UNIX_EPOCH)
