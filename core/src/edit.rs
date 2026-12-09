@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use chrono::{Duration, NaiveDate, NaiveTime, Timelike};
+use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 
 use crate::model::{EntryId, TimeEntry, TimesheetFile, has_time_entries};
 use crate::suggest::{collect_description_history, DescriptionUse};
@@ -49,8 +49,24 @@ pub fn round_to_nearest_quarter_hour(time: NaiveTime) -> NaiveTime {
     NaiveTime::from_hms_opt(wrapped / 60, wrapped % 60, 0).unwrap()
 }
 
-fn format_hh_mm(time: NaiveTime) -> String {
+pub fn format_hh_mm(time: NaiveTime) -> String {
     format!("{:02}:{:02}", time.hour(), time.minute())
+}
+
+/// The end a live entry on `date` has at `now`: the current minute, or 23:59
+/// once its day is over (HH:MM has no 24:00).
+pub fn live_end(date: NaiveDate, now: NaiveDateTime) -> NaiveTime {
+    if date < now.date() {
+        NaiveTime::from_hms_opt(23, 59, 0).unwrap()
+    } else {
+        now.time()
+    }
+}
+
+/// At midnight a live entry on an earlier day is split: it ends at 23:59 and
+/// this copy for today, starting 00:00, takes over live tracking.
+pub fn live_continuation(source: &TimeEntry) -> TimeEntry {
+    clone_entry_for_new(source, NaiveTime::MIN, true)
 }
 
 /// Start/end strings for a brand-new entry anchored at `now`.
@@ -557,6 +573,29 @@ mod tests {
         assert!(resumes_in_place(&file, today, 1, today), "13:00 is later than 9:00");
         assert!(!resumes_in_place(&file, today, 0, today));
         assert!(!resumes_in_place(&file, today, 2, today), "an unparsable start is never the newest");
+    }
+
+    #[test]
+    fn a_live_entry_ends_at_2359_once_its_day_is_over() {
+        let day = NaiveDate::from_ymd_opt(2026, 11, 9).unwrap();
+        let now = day.succ_opt().unwrap().and_hms_opt(0, 5, 30).unwrap();
+        assert_eq!(format_hh_mm(live_end(day, now)), "23:59");
+        assert_eq!(format_hh_mm(live_end(now.date(), now)), "00:05");
+    }
+
+    #[test]
+    fn live_continuation_starts_at_midnight_with_the_same_fields() {
+        let mut source = sample_entry();
+        source.break_mins = 30;
+        let next = live_continuation(&source);
+        assert_eq!(next.start, "00:00");
+        assert_eq!(next.end_time, None);
+        assert_eq!(next.break_mins, 0);
+        assert_ne!(next.id, source.id);
+        assert_eq!(
+            (&next.project, &next.account, &next.description, &next.tags, next.billable),
+            (&source.project, &source.account, &source.description, &source.tags, source.billable)
+        );
     }
 
     #[test]

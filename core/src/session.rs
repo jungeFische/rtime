@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::FavoritesSource;
 use crate::edit::{
-    clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date, resumes_in_place,
+    clone_entry_for_new, collect_entry_metadata, default_new_entry, format_hh_mm, last_entry_on_date,
+    live_continuation, live_end, resumes_in_place,
 };
 use crate::filter::{
     account_summaries, day_summaries, flatten, offered, sync_active, totals, AccountSummary,
@@ -224,14 +225,15 @@ impl Session {
     pub fn view(&self) -> View {
         let now = self.now();
         let today = now.date();
-        let live = self.live.map(|id| (id, now.time()));
+        let live = self.live.map(|id| (id, now));
         let rows = flatten(&self.file, &self.filters, today, live);
         let total_entries = self.file.days.values().map(Vec::len).sum::<usize>();
         let live_at = self.live();
         // The same minutes as the live row in `flatten`.
-        let live_minutes = live_at
-            .and_then(|at| self.entry(at).ok())
-            .map(|entry| entry.net_minutes_until(now.time()).unwrap_or(0));
+        let live_minutes = live_at.and_then(|at| {
+            let entry = self.entry(at).ok()?;
+            Some(entry.net_minutes_until(live_end(at.date, now)).unwrap_or(0))
+        });
         View {
             path: self.path.display().to_string(),
             today,
@@ -354,8 +356,7 @@ impl Session {
             return Ok(at);
         }
         let now = self.now();
-        let end = self.clock_hm();
-        let previous = self.live;
+        let previous = self.live.map(|id| (id, live_end_hm(&self.file, id, now)));
         let (live, copy) = if resumes_in_place(&self.file, at.date, at.index, now.date()) {
             (source.id, None)
         } else {
@@ -363,7 +364,7 @@ impl Session {
             (copy.id, Some(copy))
         };
         self.commit(Some(live), |file| {
-            if let Some(prev) = previous {
+            if let Some((prev, end)) = previous {
                 set_end(file, prev, Some(end));
             }
             match copy {
@@ -382,10 +383,9 @@ impl Session {
         entry.try_parse_start()?;
         entry.end_time = None;
         let id = entry.id;
-        let end = self.clock_hm();
-        let previous = self.live;
+        let previous = self.live.map(|prev| (prev, live_end_hm(&self.file, prev, self.now())));
         self.commit(Some(id), |file| {
-            if let Some(prev) = previous {
+            if let Some((prev, end)) = previous {
                 set_end(file, prev, Some(end));
             }
             file.days.entry(date).or_default().push(entry);
@@ -394,12 +394,12 @@ impl Session {
         locate(&self.file, id).ok_or_else(|| "Saved entry not found".to_string())
     }
 
-    /// End the live entry now.
+    /// End the live entry now (at 23:59 if it is on an earlier day).
     pub fn stop_live(&mut self) -> SessionResult<()> {
         let Some(id) = self.live else {
             return Ok(());
         };
-        let end = self.clock_hm();
+        let end = live_end_hm(&self.file, id, self.now());
         self.commit(None, |file| {
             set_end(file, id, Some(end));
             Ok(())
@@ -432,19 +432,51 @@ impl Session {
     /// entry is live, saves the file every [`LIVE_SAVE_INTERVAL`]. Returns
     /// whether it saved. A failed save is tried again after the same interval,
     /// not on every call.
+    ///
+    /// After midnight the live entry is split at once: it ends at 23:59 on its
+    /// day and a copy for today, starting 00:00, is tracked from then on
+    /// ([`live_continuation`]). After several midnights there is still only
+    /// one copy, on today.
     pub fn tick(&mut self) -> SessionResult<bool> {
-        let elapsed = self.now() - self.last_save;
+        let now = self.now();
+        let elapsed = now - self.last_save;
         // A clock that went back (end of daylight saving time) saves at once
-        // instead of waiting for the old time to come round again.
-        let due = elapsed < TimeDelta::zero() || elapsed >= LIVE_SAVE_INTERVAL;
-        if self.live.is_none() || !due {
+        // instead of waiting for the old time to come round again; so does
+        // the first tick of a new day.
+        let due = elapsed < TimeDelta::zero()
+            || elapsed >= LIVE_SAVE_INTERVAL
+            || self.last_save.date() < now.date();
+        let Some(at) = self.live() else {
+            return Ok(false);
+        };
+        if !due {
             return Ok(false);
         }
-        if let Err(e) = self.update(|_| Ok(())) {
+        let saved = if at.date < now.date() {
+            self.split_live_at_midnight(at)
+        } else {
+            self.update(|_| Ok(()))
+        };
+        if let Err(e) = saved {
             self.last_save = self.now();
             return Err(e);
         }
         Ok(true)
+    }
+
+    /// End the live entry at `at` (on an earlier day) at 23:59 and track a
+    /// copy of it on today from 00:00, in one write.
+    fn split_live_at_midnight(&mut self, at: EntryRef) -> SessionResult<()> {
+        let now = self.now();
+        let source = self.entry(at)?.clone();
+        let next = live_continuation(&source);
+        let next_id = next.id;
+        let end = format_hh_mm(live_end(at.date, now));
+        self.commit(Some(next_id), |file| {
+            set_end(file, source.id, Some(end));
+            file.days.entry(now.date()).or_default().push(next);
+            Ok(())
+        })
     }
 
     // -- Description suggestions ---------------------------------------------------
@@ -520,7 +552,7 @@ impl Session {
         let mut next = self.file.clone();
         change(&mut next)?;
         let live = live.filter(|id| locate(&next, *id).is_some());
-        let live_end = live.map(|_| self.clock_hm());
+        let live_end = live.map(|id| live_end_hm(&next, id, self.now()));
         let mut for_disk = next.clone();
         if let Some(id) = live {
             set_end(&mut for_disk, id, live_end.clone());
@@ -547,10 +579,6 @@ impl Session {
         self.last_save = self.now();
         self.refresh_names();
         Ok(())
-    }
-
-    fn clock_hm(&self) -> String {
-        self.now().format("%H:%M").to_string()
     }
 
     /// Pick up names added or removed since the last look (new ones start
@@ -590,6 +618,12 @@ fn locate(file: &TimesheetFile, id: EntryId) -> Option<EntryRef> {
             .position(|e| e.id == id)
             .map(|index| EntryRef { date: *date, index })
     })
+}
+
+/// The end to write for the live entry `id` at `now` (see [`live_end`]).
+fn live_end_hm(file: &TimesheetFile, id: EntryId, now: NaiveDateTime) -> String {
+    let end = locate(file, id).map_or(now.time(), |at| live_end(at.date, now));
+    format_hh_mm(end)
 }
 
 fn set_end(file: &mut TimesheetFile, id: EntryId, end: Option<String>) {
@@ -1033,6 +1067,60 @@ mod tests {
         let at = s.save_new_live(date, draft).unwrap();
         assert_eq!(s.live(), Some(at));
         assert_eq!(s.entry(first).unwrap().end_time.as_deref(), Some("15:00"));
+    }
+
+    fn days_later(days: u64, h: u32, m: u32) -> NaiveDateTime {
+        (today() + chrono::Days::new(days)).and_hms_opt(h, m, 0).unwrap()
+    }
+
+    #[test]
+    fn live_tracking_continues_past_midnight_on_a_copy() {
+        let (mut s, clock) = session_with_clock("midnight");
+        let at = todays_entry(&mut s, "23:00");
+        s.start_live(at).unwrap();
+
+        *clock.lock().unwrap() = days_later(1, 0, 5);
+        let view = s.view();
+        let row = view.rows.iter().find(|r| r.date == today() && r.start == "23:00").unwrap();
+        assert_eq!(row.end_time, "23:59", "before the split the old day stops at 23:59");
+
+        assert_eq!(s.tick(), Ok(true), "a new day saves at once");
+        assert_eq!(disk_entry(&s, today(), "23:00").end_time.as_deref(), Some("23:59"));
+        let live = s.live().unwrap();
+        assert_eq!(live.date, days_later(1, 0, 0).date());
+        let copy = s.entry(live).unwrap().clone();
+        assert_eq!(copy.start, "00:00");
+        assert_eq!(copy.project, s.entry(at).unwrap().project);
+        assert_eq!(s.view().live_minutes, Some(5));
+        assert_eq!(disk_entry(&s, live.date, "00:00").end_time.as_deref(), Some("00:05"));
+        assert_eq!(s.tick(), Ok(false), "split once, then the usual interval");
+    }
+
+    #[test]
+    fn after_several_midnights_only_today_gets_a_copy() {
+        let (mut s, clock) = session_with_clock("midnights");
+        let at = todays_entry(&mut s, "23:00");
+        s.start_live(at).unwrap();
+
+        *clock.lock().unwrap() = days_later(3, 8, 0);
+        assert_eq!(s.tick(), Ok(true));
+        assert_eq!(s.live().unwrap().date, days_later(3, 0, 0).date());
+        for skipped in 1..3 {
+            assert!(!s.file.days.contains_key(&days_later(skipped, 0, 0).date()));
+        }
+    }
+
+    #[test]
+    fn stopping_after_midnight_ends_the_old_day_at_2359() {
+        let (mut s, clock) = session_with_clock("midnight-stop");
+        let at = todays_entry(&mut s, "23:00");
+        s.start_live(at).unwrap();
+
+        *clock.lock().unwrap() = days_later(1, 0, 5);
+        s.stop_live().unwrap();
+        assert_eq!(s.live(), None);
+        assert_eq!(s.entry(at).unwrap().end_time.as_deref(), Some("23:59"));
+        assert!(!s.file.days.contains_key(&days_later(1, 0, 0).date()), "no copy");
     }
 
     #[test]

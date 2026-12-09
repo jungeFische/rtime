@@ -228,6 +228,7 @@ final class TimesheetModel {
                 // A failed live save is shown; the core tries again after the
                 // save interval (and a change on disk is reported by the next poll).
                 var saved = false
+                let liveBefore = self.overview?.live?.key
                 do {
                     saved = try sheet.tick()
                 } catch {
@@ -237,6 +238,11 @@ final class TimesheetModel {
                 if saved || due {
                     self.overview = sheet.overview()
                     lastRefresh = .now
+                }
+                // At midnight the core splits the live entry: a copy for today
+                // takes over.
+                if saved, let before = liveBefore, let after = self.overview?.live?.key, after != before {
+                    self.notice = "Live tracking continues on today from 00:00."
                 }
             }
         }

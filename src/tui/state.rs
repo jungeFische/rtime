@@ -3,7 +3,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrono::{Local, NaiveDate};
+use chrono::{Local, NaiveDate, NaiveDateTime};
 use ratatui::{
     DefaultTerminal,
     widgets::TableState,
@@ -11,7 +11,8 @@ use ratatui::{
 
 use rtime_core::config::FavoritesSource;
 use rtime_core::edit::{
-    clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date, resumes_in_place,
+    clone_entry_for_new, collect_entry_metadata, default_new_entry, format_hh_mm, last_entry_on_date,
+    live_continuation, live_end, resumes_in_place,
 };
 use crate::editor;
 pub(crate) use rtime_core::filter::Facet;
@@ -259,7 +260,7 @@ impl App {
         self.normalize_entry_order();
         let today = Local::now().date_naive();
 
-        let live = self.live_entry.map(|id| (id, Local::now().time()));
+        let live = self.live_entry.map(|id| (id, Local::now().naive_local()));
         self.filtered_rows = flatten(&self.file, &self.filters, today, live);
 
         self.rebuild_day_summaries();
@@ -1329,18 +1330,47 @@ impl App {
         self.persist_and_report();
     }
 
-    /// Give the live entry a concrete end time (the current clock).
+    /// Give the live entry a concrete end time: the current clock, or 23:59
+    /// if it is on an earlier day.
     fn write_live_end_time(&mut self) {
         let Some(live_id) = self.live_entry else {
             return;
         };
-        let now_str = Local::now().format("%H:%M").to_string();
+        let now = Local::now().naive_local();
         if let Some((date, entry_index)) = self.locate_entry(live_id)
             && let Some(entries) = self.file.days.get_mut(&date)
             && let Some(entry) = entries.get_mut(entry_index)
         {
-            entry.end_time = Some(now_str);
+            entry.end_time = Some(format_hh_mm(live_end(date, now)));
         }
+    }
+
+    /// After midnight: end the live entry at 23:59 on its day and track a copy
+    /// of it on `now`'s day from 00:00 (only one copy, however many days
+    /// passed). Returns whether it split.
+    pub(crate) fn split_live_at_midnight(&mut self, now: NaiveDateTime) -> bool {
+        let Some(live_id) = self.live_entry else {
+            return false;
+        };
+        let Some((date, entry_index)) = self.locate_entry(live_id) else {
+            return false;
+        };
+        if date >= now.date() {
+            return false;
+        }
+        let Some(entry) = self.file.days.get_mut(&date).and_then(|e| e.get_mut(entry_index)) else {
+            return false;
+        };
+        entry.end_time = Some(format_hh_mm(live_end(date, now)));
+        let next = live_continuation(entry);
+        self.live_entry = Some(next.id);
+        self.file.days.entry(now.date()).or_default().push(next);
+        self.last_auto_save = Instant::now();
+        self.push_app_message(AppMessageKind::Info, "Live tracking continues on today from 00:00");
+        self.persist_and_report();
+        self.refresh_metadata();
+        self.recompute();
+        true
     }
 
     /// Re-open the live entry after a save materialized its end time.
@@ -1361,6 +1391,9 @@ impl App {
             return;
         }
         if self.live_entry.is_none() {
+            return;
+        }
+        if self.split_live_at_midnight(Local::now().naive_local()) {
             return;
         }
         self.recompute();
@@ -2282,6 +2315,28 @@ mod sort_index_invariant_tests {
     /// Regression (create flow): changing the Start field mid-form re-sorts
     /// the day; the session must keep pointing at the draft, otherwise the
     /// next field commit overwrites an unrelated sibling entry.
+
+    #[test]
+    fn live_tracking_continues_past_midnight_on_a_copy() {
+        let path = std::env::temp_dir().join("rtime_midnight_split_test.yaml");
+        let mut app = app_with_days(vec![(DATE, vec![entry("23:00", None, "late")])]);
+        app.path = path.clone();
+        app.watch = FileWatch::new(&path, false);
+        app.live_entry = Some(app.file.days[&DATE][0].id);
+
+        let same_day = DATE.and_hms_opt(23, 30, 0).unwrap();
+        assert!(!app.split_live_at_midnight(same_day));
+
+        let next_day = OTHER_DATE;
+        assert!(app.split_live_at_midnight(next_day.and_hms_opt(0, 5, 0).unwrap()));
+        assert_eq!(app.file.days[&DATE][0].end_time.as_deref(), Some("23:59"));
+        let (date, index) = app.locate_entry(app.live_entry.unwrap()).unwrap();
+        assert_eq!(date, next_day);
+        let copy = &app.file.days[&date][index];
+        assert_eq!((copy.start.as_str(), copy.end_time.as_deref()), ("00:00", None));
+        assert_eq!(copy.description, "late");
+        let _ = std::fs::remove_file(&path);
+    }
     #[test]
     fn create_form_start_edit_keeps_session_on_draft() {
         // Fill 01:00..23:45 so the wall-clock draft start collides with the
