@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use chrono::{Local, NaiveDate};
 use rtime_core::config::{self, FavoritesSource};
 use rtime_core::edit::resumes_in_place;
-use rtime_core::filter::{BillableFilter, DateFilter, Facet, Filters};
+use rtime_core::filter::{BillableFilter, DateFilter, Facet, Filters, FlatRow};
 use rtime_core::model::{EntryId, TimeEntry};
 use rtime_core::session::{EntryRef, Session};
 
@@ -489,6 +489,9 @@ fn build_overview(session: &Session) -> Overview {
     let filters = session.filters();
     let invalid: std::collections::HashSet<(NaiveDate, usize)> =
         view.invalid.iter().map(|r| (r.date, r.index)).collect();
+    // Rows come in date order: one pass groups them by day.
+    let rows_by_date: std::collections::HashMap<NaiveDate, &[FlatRow]> =
+        view.rows.chunk_by(|a, b| a.date == b.date).map(|rows| (rows[0].date, rows)).collect();
 
     let days = view
         .days
@@ -503,10 +506,11 @@ fn build_overview(session: &Session) -> Overview {
             billable_minutes: d.billable_minutes,
             break_minutes: d.break_minutes,
             projects: d.projects.clone(),
-            entries: view
-                .rows
+            entries: rows_by_date
+                .get(&d.date)
+                .copied()
+                .unwrap_or_default()
                 .iter()
-                .filter(|r| r.date == d.date)
                 .map(|r| EntryRow {
                     key: entry_key(session, EntryRef { date: r.date, index: r.entry_index }),
                     start: r.start.clone(),
@@ -567,20 +571,19 @@ fn build_overview(session: &Session) -> Overview {
             tags: view.names.tags.clone(),
         },
         total_entries: view.total_entries as u32,
-        total_minutes: view.days.iter().map(|d| d.total_minutes).sum(),
-        billable_minutes: view.days.iter().map(|d| d.billable_minutes).sum(),
+        total_minutes: view.totals.total_minutes,
+        billable_minutes: view.totals.billable_minutes,
         days,
         accounts,
         live: view.live.and_then(|at| {
             let entry = session.entry(at).ok()?;
-            let now = local_now().time();
             Some(LiveEntry {
                 key: entry_key(session, at),
                 project: entry.project.clone(),
                 account: entry.account.clone(),
                 description: entry.description.clone(),
                 start: entry.start.clone(),
-                minutes: entry.net_minutes_until(now).unwrap_or(0),
+                minutes: view.live_minutes.unwrap_or(0),
             })
         }),
         warnings: view.warnings,
@@ -599,7 +602,7 @@ fn build_overview(session: &Session) -> Overview {
                 BillableFilter::NonBillable => Billable::NonBillable,
             },
             sections,
-            hidden: (view.total_entries - view.rows.len()) as u32,
+            hidden: view.hidden as u32,
         },
     }
 }

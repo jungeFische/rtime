@@ -16,7 +16,7 @@ use rtime_core::edit::{
 use crate::editor;
 pub(crate) use rtime_core::filter::Facet;
 use rtime_core::filter::{
-    account_summaries, day_summaries, flatten, offered, sync_active, AccountSummary,
+    account_summaries, day_summaries, flatten, offered, sync_active, totals, AccountSummary,
     BillableFilter, DateFilter, DaySummary, Filters, FlatRow,
 };
 use rtime_core::model::{
@@ -592,15 +592,8 @@ impl App {
     }
 
     pub(crate) fn summary(&self) -> (i64, i64, i64) {
-        let mut total = 0i64;
-        let mut billable = 0i64;
-        for row in &self.filtered_rows {
-            total += row.net_minutes;
-            if row.billable {
-                billable += row.net_minutes;
-            }
-        }
-        (total, billable, total - billable)
+        let t = totals(&self.filtered_rows);
+        (t.total_minutes, t.billable_minutes, t.non_billable_minutes())
     }
 
     // -- Facets (accounts, projects, tags) ------------------------------------

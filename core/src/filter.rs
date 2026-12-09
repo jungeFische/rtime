@@ -2,7 +2,7 @@
 //!
 //! [`Filters`] holds the date range, the billable mode and the active accounts,
 //! projects and tags. [`flatten`] turns a timesheet into the rows that pass them,
-//! and [`day_summaries`] / [`account_summaries`] total those rows up. The TUI and
+//! and [`totals`] / [`day_summaries`] / [`account_summaries`] total those rows up. The TUI and
 //! any other front end share this, so every view reports the same numbers.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -374,6 +374,30 @@ pub fn flatten(
         }
     }
     rows
+}
+
+/// Minutes over all rows of a view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Totals {
+    pub total_minutes: i64,
+    pub billable_minutes: i64,
+}
+
+impl Totals {
+    pub fn non_billable_minutes(&self) -> i64 {
+        self.total_minutes - self.billable_minutes
+    }
+}
+
+/// Totals over all `rows`.
+pub fn totals(rows: &[FlatRow]) -> Totals {
+    rows.iter().fold(Totals::default(), |mut t, row| {
+        t.total_minutes += row.net_minutes;
+        if row.billable {
+            t.billable_minutes += row.net_minutes;
+        }
+        t
+    })
 }
 
 /// Totals per day, oldest day first.
