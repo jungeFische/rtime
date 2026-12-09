@@ -22,8 +22,8 @@ use crate::edit::{
     clone_entry_for_new, collect_entry_metadata, default_new_entry, last_entry_on_date, resumes_in_place,
 };
 use crate::filter::{
-    account_summaries, day_summaries, flatten, offered, sync_active, AccountSummary, DaySummary,
-    Facet, Filters, FlatRow,
+    account_summaries, day_summaries, flatten, offered, sync_active, totals, AccountSummary,
+    DaySummary, Facet, Filters, FlatRow, Totals,
 };
 use crate::model::{
     collect_overlap_warnings, sort_timesheet_by_start, timesheet_yaml, validate_timesheet, EntryId,
@@ -103,8 +103,12 @@ pub struct View {
     pub rows: Vec<FlatRow>,
     pub days: Vec<DaySummary>,
     pub accounts: Vec<AccountSummary>,
+    /// Over all `rows`.
+    pub totals: Totals,
     /// Entries in the file, filtered or not.
     pub total_entries: usize,
+    /// Entries the filters hide.
+    pub hidden: usize,
     /// Entries that overlap another one on the same day.
     pub invalid: Vec<EntryRef>,
     pub warnings: Vec<String>,
@@ -114,6 +118,8 @@ pub struct View {
     pub labels: FilterLabels,
     /// The entry being tracked; its row runs until now.
     pub live: Option<EntryRef>,
+    /// Net minutes of the live entry until now, also when the filters hide it.
+    pub live_minutes: Option<i64>,
 }
 
 pub struct Session {
@@ -220,15 +226,22 @@ impl Session {
         let today = now.date();
         let live = self.live.map(|id| (id, now.time()));
         let rows = flatten(&self.file, &self.filters, today, live);
-        let all = || self.file.days.values().flatten();
+        let total_entries = self.file.days.values().map(Vec::len).sum::<usize>();
+        let live_at = self.live();
+        // The same minutes as the live row in `flatten`.
+        let live_minutes = live_at
+            .and_then(|at| self.entry(at).ok())
+            .map(|entry| entry.net_minutes_until(now.time()).unwrap_or(0));
         View {
             path: self.path.display().to_string(),
             today,
             filters: self.filters.clone(),
             days: day_summaries(&rows),
             accounts: account_summaries(&rows),
+            totals: totals(&rows),
+            hidden: total_entries.saturating_sub(rows.len()),
             rows,
-            total_entries: all().count(),
+            total_entries,
             invalid: validate_timesheet(&self.file)
                 .into_iter()
                 .map(|v| EntryRef { date: v.date, index: v.index })
@@ -240,7 +253,8 @@ impl Session {
                 month: self.filters.month_label(),
                 week: self.filters.week_label(),
             },
-            live: self.live.and_then(|id| locate(&self.file, id)),
+            live: live_at,
+            live_minutes,
         }
     }
 
@@ -399,7 +413,7 @@ impl Session {
     pub fn switch_project(&mut self) -> SessionResult<(NaiveDate, TimeEntry)> {
         let now = self.now();
         let today = now.date();
-        let source = match self.live.and_then(|id| locate(&self.file, id)) {
+        let source = match self.live() {
             Some(at) => {
                 let source = self.entry(at)?.clone();
                 self.stop_live()?;
@@ -672,6 +686,31 @@ mod tests {
         assert!(view.total_entries > 0);
         assert_eq!(view.rows.len(), view.total_entries);
         assert!(view.invalid.is_empty(), "example has no overlaps");
+        assert_eq!(view.hidden, 0);
+        assert_eq!(view.totals, crate::filter::totals(&view.rows));
+        assert_eq!(view.totals.total_minutes, view.days.iter().map(|d| d.total_minutes).sum::<i64>());
+    }
+
+    #[test]
+    fn view_reports_hidden_entries_and_live_minutes_even_when_filtered() {
+        let (mut s, clock) = session_with_clock("view-live");
+        let at = todays_entry(&mut s, "13:00");
+        s.start_live(at).unwrap();
+        *clock.lock().unwrap() = time(14, 30);
+        let expected = 90 - s.entry(at).unwrap().break_mins as i64;
+        let view = s.view();
+        assert_eq!(view.live_minutes, Some(expected));
+        let row = view.rows.iter().find(|r| (r.date, r.entry_index) == (at.date, at.index)).unwrap();
+        assert_eq!(row.net_minutes, expected, "same minutes as the live row");
+
+        // Show only an account the live entry does not have.
+        let account = s.entry(at).unwrap().account.clone();
+        let other = s.view().names.accounts.into_iter().find(|a| *a != account).unwrap();
+        s.filters_mut().show_only(Facet::Account, &other);
+        let view = s.view();
+        assert!(view.hidden > 0);
+        assert_eq!(view.hidden, view.total_entries - view.rows.len());
+        assert_eq!(view.live_minutes, Some(expected));
     }
 
     #[test]

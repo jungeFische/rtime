@@ -59,17 +59,6 @@
     }
   }
 
-  const totals = $derived.by(() => {
-    if (!view) return null;
-    let total = 0;
-    let billable = 0;
-    for (const day of view.days) {
-      total += day.total_minutes;
-      billable += day.billable_minutes;
-    }
-    return { total, billable, hidden: view.total_entries - view.rows.length };
-  });
-
   /** Run a filter command, e.g. `filter((a) => a.setBillable('billable'))`. */
   const filter = (command) => apply(command(api));
   const resetFilters = () => filter((a) => a.resetFilters());
@@ -146,12 +135,12 @@
       <FilterSidebar {view} onfilter={filter} />
       <main>
         <div class="summary">
-          <span>Total <b>{formatHm(totals.total)}</b></span>
-          <span>Billable <b>{formatHm(totals.billable)}</b></span>
-          <span>Non-billable <b>{formatHm(totals.total - totals.billable)}</b></span>
-          {#if totals.hidden > 0}
+          <span>Total <b>{formatHm(view.totals.total_minutes)}</b></span>
+          <span>Billable <b>{formatHm(view.totals.billable_minutes)}</b></span>
+          <span>Non-billable <b>{formatHm(view.totals.total_minutes - view.totals.billable_minutes)}</b></span>
+          {#if view.hidden > 0}
             <span class="badge" title="Some entries are hidden by filters">
-              Filtered · {totals.hidden} hidden
+              Filtered · {view.hidden} hidden
             </span>
             <button class="link" onclick={resetFilters}>Reset</button>
           {/if}
