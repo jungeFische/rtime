@@ -21,12 +21,12 @@ use rtime_core::filter::{
 };
 use rtime_core::model::{
     collect_overlap_warnings, sort_timesheet_by_start,
-    EntryId, EntryValidation, TimeEntry, TimesheetFile, save_timesheet, validate_timesheet,
+    EntryId, EntryValidation, TimeEntry, TimesheetFile, timesheet_yaml, validate_timesheet,
     validation_status_summary,
 };
 use rtime_core::suggest::DescriptionUse;
 use crate::tui::theme::Theme;
-use rtime_core::watcher::FileWatch;
+use rtime_core::watcher::{file_mtime, FileWatch};
 
 // ---------------------------------------------------------------------------
 // Enums & small types
@@ -916,19 +916,27 @@ impl App {
     }
 
     fn save_to_disk(&mut self) -> io::Result<()> {
+        self.write_file()?;
+        self.persist_failed = false;
+        self.recompute();
+        Ok(())
+    }
+
+    /// Write the file and tell the watcher which contents are ours.
+    fn write_file(&mut self) -> io::Result<()> {
         // The live entry is materialized with a concrete end time on disk
         // only; write it before the save and restore the open-ended state
         // after. Both target the entry by id, so the sort inside
-        // `save_timesheet` cannot redirect the restore.
+        // `timesheet_yaml` cannot redirect the restore.
         self.write_live_end_time();
-        let result = save_timesheet(&self.path, &mut self.file);
+        let result = timesheet_yaml(&mut self.file)
+            .and_then(|yaml| std::fs::write(&self.path, &yaml).map(|()| yaml));
         // Always restore the open-ended state in memory, even if the write
         // failed, so the live entry never lingers with a stale end time.
         self.restore_live_end_none();
-        result?;
-        self.watch.note_write(&self.path);
-        self.persist_failed = false;
-        self.recompute();
+        let yaml = result?;
+        // A write by someone else right after ours is still reported.
+        self.watch.note_own_write(&self.path, &yaml);
         Ok(())
     }
 
@@ -1199,6 +1207,8 @@ impl App {
 
     fn reload(&mut self) -> io::Result<()> {
         let ctx = self.snapshot_reload_context();
+        // The mtime from before the read: a write after it is still reported.
+        let mtime = file_mtime(&self.path);
         let contents = std::fs::read_to_string(&self.path)?;
         let file: TimesheetFile = serde_saphyr::from_str(&contents)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -1217,7 +1227,7 @@ impl App {
         self.undo_slot = None;
         self.persist_failed = false;
         self.restore_reload_context(ctx);
-        self.watch.note_write(&self.path);
+        self.watch.note_mtime(mtime);
         Ok(())
     }
 
@@ -1368,15 +1378,7 @@ impl App {
         if self.last_auto_save.elapsed() < Duration::from_secs(60) {
             return;
         }
-        // Write/restore target the live entry by id (see `save_to_disk`), so
-        // the sort inside `save_timesheet` cannot redirect the restore.
-        self.write_live_end_time();
-        let saved = save_timesheet(&self.path, &mut self.file).is_ok();
-        // Restore the open-ended state regardless of the write outcome.
-        self.restore_live_end_none();
-        if saved {
-            self.watch.note_write(&self.path);
-        }
+        let _ = self.write_file();
         self.last_auto_save = Instant::now();
     }
 
@@ -2127,7 +2129,7 @@ mod quick_action_tests {
     /// Regression: saving while a day's in-memory order has drifted out of
     /// start-time order must not clear the wrong entry's end time. Previously
     /// `save_to_disk` wrote a temporary end at the live index, let
-    /// `save_timesheet` sort, then restored `None` at the *same* index — which
+    /// `timesheet_yaml` sort, then restored `None` at the *same* index — which
     /// then pointed at a different (completed) entry, wiping its end time.
     #[test]
     fn save_preserves_end_times_when_memory_order_drifts() {
@@ -2137,7 +2139,7 @@ mod quick_action_tests {
         app.watch = FileWatch::new(&path, false);
 
         // Force an unsorted layout: the live (open-ended) entry sits *before*
-        // an earlier completed entry, so `save_timesheet`'s sort will reorder.
+        // an earlier completed entry, so `timesheet_yaml`'s sort will reorder.
         app.file.days.insert(
             DATE,
             vec![live_open("18:00"), completed("09:00", "12:00", "morning")],
