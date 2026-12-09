@@ -7,9 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 
+use crate::edit::{format_hh_mm, live_end};
 use crate::model::{EntryId, TimeEntry, TimesheetFile};
 
 /// The values a filter section offers for `facet`: the known `names`, plus
@@ -331,13 +332,13 @@ pub struct AccountSummary {
 }
 
 /// The entries of `file` that pass `filters`, in file order. `live` is the
-/// entry being tracked right now and the current time: that entry runs until
-/// then.
+/// entry being tracked right now and the current date and time: that entry
+/// runs until then, or until 23:59 if it is on an earlier day ([`live_end`]).
 pub fn flatten(
     file: &TimesheetFile,
     filters: &Filters,
     today: NaiveDate,
-    live: Option<(EntryId, NaiveTime)>,
+    live: Option<(EntryId, NaiveDateTime)>,
 ) -> Vec<FlatRow> {
     let mut rows = Vec::new();
     for (date, entries) in &file.days {
@@ -349,10 +350,10 @@ pub fn flatten(
                 continue;
             }
             let (end_time, net_minutes) = match live {
-                Some((id, now)) if id == entry.id => (
-                    format!("{:02}:{:02}", now.hour(), now.minute()),
-                    entry.net_minutes_until(now).unwrap_or(0),
-                ),
+                Some((id, now)) if id == entry.id => {
+                    let end = live_end(*date, now);
+                    (format_hh_mm(end), entry.net_minutes_until(end).unwrap_or(0))
+                }
                 _ => (
                     entry.end_time.clone().unwrap_or_else(|| "live".to_string()),
                     entry.net_minutes().unwrap_or(0),
@@ -539,10 +540,22 @@ mod tests {
         let open = entry("Beta", "13:00", None, true, &[]);
         let id = open.id;
         file.days.get_mut(&date(2026, 10, 1)).unwrap().push(open);
-        let now = NaiveTime::from_hms_opt(14, 15, 0).unwrap();
+        let now = date(2026, 10, 1).and_hms_opt(14, 15, 0).unwrap();
         let rows = flatten(&file, &unfiltered(&file), date(2026, 10, 1), Some((id, now)));
         let live = rows.last().unwrap();
         assert_eq!((live.end_time.as_str(), live.net_minutes), ("14:15", 75));
+    }
+
+    #[test]
+    fn a_live_entry_from_yesterday_runs_until_2359() {
+        let mut file = sheet();
+        let open = entry("Beta", "23:00", None, true, &[]);
+        let id = open.id;
+        file.days.get_mut(&date(2026, 10, 1)).unwrap().push(open);
+        let now = date(2026, 10, 2).and_hms_opt(0, 5, 0).unwrap();
+        let rows = flatten(&file, &unfiltered(&file), now.date(), Some((id, now)));
+        let live = rows.iter().find(|r| r.start == "23:00").unwrap();
+        assert_eq!((live.end_time.as_str(), live.net_minutes), ("23:59", 59));
     }
 
     #[test]
