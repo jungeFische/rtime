@@ -12,6 +12,7 @@
 //! The TUI keeps its own state (`App` in the CLI) and does not use this.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
 use serde::{Deserialize, Serialize};
@@ -31,7 +32,7 @@ use crate::model::{
 use crate::suggest::{
     collect_description_history, rank_suggestions, visible_suggestions, DescriptionUse, Suggestion,
 };
-use crate::watcher::{FileWatch, WatchEvent};
+use crate::watcher::{file_mtime, FileWatch, WatchEvent};
 
 /// Errors are messages meant for the user.
 pub type SessionResult<T> = Result<T, String>;
@@ -139,12 +140,13 @@ impl Session {
     /// Load `path` with nothing filtered; month and week start at today's.
     pub fn open(path: impl Into<PathBuf>, clock: Clock) -> SessionResult<Self> {
         let path = path.into();
-        let (file, on_disk) = load(&path)?;
+        let (file, on_disk, mtime) = load(&path)?;
         let names = collect_names(&file);
         let history = collect_description_history(&file);
         let now = clock();
         let filters = Filters::new(now.date(), &names.accounts, &names.projects, &names.tags);
-        let watch = FileWatch::new(&path, true);
+        let mut watch = FileWatch::new(&path, true);
+        watch.note_mtime(mtime);
         Ok(Self {
             path,
             file,
@@ -414,7 +416,8 @@ impl Session {
 
     /// Call periodically (e.g. with [`Session::poll_external_change`]): while an
     /// entry is live, saves the file every [`LIVE_SAVE_INTERVAL`]. Returns
-    /// whether it saved.
+    /// whether it saved. A failed save is tried again after the same interval,
+    /// not on every call.
     pub fn tick(&mut self) -> SessionResult<bool> {
         let elapsed = self.now() - self.last_save;
         // A clock that went back (end of daylight saving time) saves at once
@@ -423,7 +426,10 @@ impl Session {
         if self.live.is_none() || !due {
             return Ok(false);
         }
-        self.update(|_| Ok(()))?;
+        if let Err(e) = self.update(|_| Ok(())) {
+            self.last_save = self.now();
+            return Err(e);
+        }
         Ok(true)
     }
 
@@ -457,7 +463,7 @@ impl Session {
             let at = locate(&self.file, id)?;
             Some((at.date, self.entry(at).ok()?.clone()))
         });
-        let (mut file, on_disk) = load(&self.path)?;
+        let (mut file, on_disk, mtime) = load(&self.path)?;
         self.live = live.and_then(|(date, was)| {
             let written = self.live_end_on_disk.as_ref()?;
             let entry = file.days.get_mut(&date)?.iter_mut().find(|e| {
@@ -475,7 +481,7 @@ impl Session {
         self.file = file;
         self.on_disk = on_disk;
         self.refresh_names();
-        self.watch.note_write(&self.path);
+        self.watch.note_mtime(mtime);
         Ok(())
     }
 
@@ -512,16 +518,26 @@ impl Session {
         let current = std::fs::read_to_string(&self.path)
             .map_err(|e| format!("Error reading '{}': {e}", self.path.display()))?;
         if current != self.on_disk {
+            // Make sure the change gets reported, even if the watcher took
+            // its mtime for one of ours, so the front end reloads.
+            self.watch.forget();
             return Err(CHANGED_ON_DISK.to_string());
         }
         std::fs::write(&self.path, &yaml).map_err(save_error)?;
+        // Only an mtime that belongs to our own contents counts as known: a
+        // write that slipped in right after ours must still be reported.
+        let mtime = file_mtime(&self.path);
+        if std::fs::read_to_string(&self.path).is_ok_and(|now| now == yaml) {
+            self.watch.note_mtime(mtime);
+        } else {
+            self.watch.forget();
+        }
         sort_timesheet_by_start(&mut next);
         self.file = next;
         self.on_disk = yaml;
         self.live = live;
         self.live_end_on_disk = live_end;
         self.last_save = self.now();
-        self.watch.note_write(&self.path);
         self.refresh_names();
         Ok(())
     }
@@ -542,14 +558,16 @@ impl Session {
     }
 }
 
-/// The parsed file and its contents as read.
-fn load(path: &Path) -> SessionResult<(TimesheetFile, String)> {
+/// The parsed file, its contents as read and its mtime from before the read
+/// (a write after it then shows as a newer mtime).
+fn load(path: &Path) -> SessionResult<(TimesheetFile, String, SystemTime)> {
+    let mtime = file_mtime(path);
     let contents = std::fs::read_to_string(path)
         .map_err(|e| format!("Error reading '{}': {e}", path.display()))?;
     let mut file: TimesheetFile = serde_saphyr::from_str(&contents)
         .map_err(|e| format!("Error parsing '{}': {e}", path.display()))?;
     sort_timesheet_by_start(&mut file);
-    Ok((file, contents))
+    Ok((file, contents, mtime))
 }
 
 fn collect_names(file: &TimesheetFile) -> Names {
@@ -907,6 +925,38 @@ mod tests {
         *clock.lock().unwrap() = time(14, 10);
         assert_eq!(s.tick(), Err(CHANGED_ON_DISK.to_string()));
         assert!(on_disk(&s).ends_with("# edited elsewhere\n"));
+        assert_eq!(s.tick(), Ok(false), "a failed save waits for the next interval");
+    }
+
+    #[test]
+    fn a_refused_save_reports_the_change_even_if_the_watcher_missed_it() {
+        let mut s = session("external-missed");
+        external_edit(&s, |yaml| yaml + "\n# edited elsewhere\n");
+        // The race: the watcher took the external write's mtime for ours.
+        let path = s.path().to_path_buf();
+        s.watch.note_write(&path);
+        assert!(!s.poll_external_change());
+
+        let entry = s.entry(first_ref(&s)).unwrap().clone();
+        assert_eq!(s.save_entry(None, date(10), entry), Err(CHANGED_ON_DISK.to_string()));
+        s.poll_external_change();
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        assert!(s.poll_external_change(), "the front end gets told to reload");
+    }
+
+    #[test]
+    fn a_live_copy_starts_where_the_previous_live_entry_ends() {
+        let (mut s, clock) = session_with_clock("live-exact");
+        let older = todays_entry(&mut s, "09:00");
+        let newest = todays_entry(&mut s, "11:00");
+        s.start_live(newest).unwrap();
+
+        *clock.lock().unwrap() = time(14, 8);
+        let older = s.find(s.entry(older).unwrap().id).unwrap();
+        let copy = s.start_live(older).unwrap();
+        assert_eq!(s.entry(copy).unwrap().start, "14:08");
+        let newest = s.find(s.entry(newest).unwrap().id).unwrap();
+        assert_eq!(s.entry(newest).unwrap().end_time.as_deref(), Some("14:08"));
     }
 
     #[test]
