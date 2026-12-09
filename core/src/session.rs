@@ -538,14 +538,7 @@ impl Session {
             return Err(CHANGED_ON_DISK.to_string());
         }
         std::fs::write(&self.path, &yaml).map_err(save_error)?;
-        // Only an mtime that belongs to our own contents counts as known: a
-        // write that slipped in right after ours must still be reported.
-        let mtime = file_mtime(&self.path);
-        if std::fs::read_to_string(&self.path).is_ok_and(|now| now == yaml) {
-            self.watch.note_mtime(mtime);
-        } else {
-            self.watch.forget();
-        }
+        self.watch.note_own_write(&self.path, &yaml);
         sort_timesheet_by_start(&mut next);
         self.file = next;
         self.on_disk = yaml;

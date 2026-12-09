@@ -58,6 +58,18 @@ impl FileWatch {
         self.notified_mtime = None;
     }
 
+    /// Call right after writing `written` to `path`. The new mtime counts as
+    /// known only if the file still holds `written`; a write that slipped in
+    /// right after ours is reported by the next polls.
+    pub fn note_own_write(&mut self, path: &Path, written: &str) {
+        let mtime = file_mtime(path);
+        if std::fs::read_to_string(path).is_ok_and(|now| now == written) {
+            self.note_mtime(mtime);
+        } else {
+            self.forget();
+        }
+    }
+
     /// Treat the file as unknown: the next polls report it as changed.
     pub fn forget(&mut self) {
         self.note_mtime(UNIX_EPOCH);
@@ -143,6 +155,26 @@ mod tests {
         watch.note_write(&path);
 
         assert_eq!(watch.poll(&path), WatchEvent::Unchanged);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn own_write_is_known_only_while_the_file_holds_it() {
+        let path = temp_yaml("rtime_watch_own_write.yaml");
+        fs::write(&path, "# ours\n").unwrap();
+        let mut watch = FileWatch::new(&path, true);
+        watch.note_own_write(&path, "# ours\n");
+        assert_eq!(watch.poll(&path), WatchEvent::Unchanged);
+        thread::sleep(DEBOUNCE + Duration::from_millis(50));
+        assert_eq!(watch.poll(&path), WatchEvent::Unchanged);
+
+        // Someone wrote right after us, before the watcher looked.
+        fs::write(&path, "# theirs\n").unwrap();
+        watch.note_own_write(&path, "# ours\n");
+        assert_eq!(watch.poll(&path), WatchEvent::Unchanged);
+        thread::sleep(DEBOUNCE + Duration::from_millis(50));
+        assert_eq!(watch.poll(&path), WatchEvent::Changed);
 
         let _ = fs::remove_file(&path);
     }
