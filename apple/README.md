@@ -16,7 +16,7 @@ dialog is open, the app reloads once the dialog closes.
 
 Live tracking works as in the TUI: **Switch Project** (⇧⌘N, `p` in the TUI) stops
 the running entry and opens a new one starting now. The context menu continues
-today's newest entry, tracks any other entry again as a copy for today, or stops
+today's newest entry once it has started, tracks any other entry again as a copy for today, or stops
 tracking; ⌘. stops it. The toolbar shows the running entry and
 its time, and the file is saved once a minute while it runs. The description
 field suggests favorites (★, from the same `~/.config/rtime/config.yaml` as the

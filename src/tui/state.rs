@@ -1276,7 +1276,7 @@ impl App {
         if self.live_entry.is_some() {
             self.stop_live_tracking();
         }
-        if resumes_in_place(&self.file, date, entry_index, Local::now().date_naive()) {
+        if resumes_in_place(&self.file, date, entry_index, Local::now().naive_local()) {
             self.start_live_tracking(date, entry_index);
         } else {
             self.start_live_copy(date, entry_index);

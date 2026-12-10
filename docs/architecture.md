@@ -78,14 +78,17 @@ or wrote; if someone else changed it, the save is refused with `CHANGED_ON_DISK`
 instead of overwriting their change. `poll_external_change()` reports changes made by someone else, and
 `reload()` reads the file again while keeping the filters.
 
-Live tracking works as in the TUI: `start_live(at)` (today's newest entry continues,
-any other entry gets a copy for today, see `edit::resumes_in_place`) / `stop_live()` and
+Live tracking works as in the TUI: `start_live(at)` (today's newest entry continues once
+it has started, any other entry gets a copy for today, see `edit::resumes_in_place`) / `stop_live()` and
 `switch_project()` (stops the live entry and returns a draft for the next one; save
 it with `save_new_live`, one write). In memory the live entry has no end; every save
 writes the current time as its end, and `tick()`, called periodically, saves once a
 minute (`LIVE_SAVE_INTERVAL`, at once if the clock went back) while an entry is
 live. `reload()` keeps the live entry when the file still has it as last written,
-and ends tracking when someone changed it. `suggestions(account, query)` ranks descriptions like
+and ends tracking when someone changed it. A live entry is always on today: `save_new_live` and
+`save_entry` refuse another date for it. `save_entry` also refuses to save the entry whose
+tracking ended last (stopped, or split at midnight) without an end, which a form opened while
+it ran would do. `suggestions(account, query)` ranks descriptions like
 the TUI's picker, with favorites from `set_favorites(FavoritesSource)`;
 `refresh_favorites()` re-reads that file.
 

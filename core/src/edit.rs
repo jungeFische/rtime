@@ -77,13 +77,14 @@ pub fn default_entry_times_at(now: NaiveTime) -> (String, String) {
 }
 
 /// Whether live tracking may continue the entry itself: only the newest entry
-/// of today. Any other entry would grow by the hours until now, so tracking
-/// starts a copy of it for today instead (`L` in the TUI, Start Tracking in
-/// the apps).
-pub fn resumes_in_place(file: &TimesheetFile, date: NaiveDate, index: usize, today: NaiveDate) -> bool {
+/// of today, and only once it has started. Any other entry would grow by the
+/// hours until now, and one that starts later would end before its start, so
+/// tracking starts a copy of it for today instead (`L` in the TUI, Track from
+/// now in the apps).
+pub fn resumes_in_place(file: &TimesheetFile, date: NaiveDate, index: usize, now: NaiveDateTime) -> bool {
     // Compare parsed times: as strings "9:00" would beat "13:00", and an entry
     // whose start does not parse is never the newest.
-    date == today
+    date == now.date()
         && file
             .days
             .get(&date)
@@ -94,7 +95,7 @@ pub fn resumes_in_place(file: &TimesheetFile, date: NaiveDate, index: usize, tod
                     .filter_map(|(i, e)| e.try_parse_start().ok().map(|start| (i, start)))
                     .max_by_key(|&(_, start)| start)
             })
-            .is_some_and(|(newest, _)| newest == index)
+            .is_some_and(|(newest, start)| newest == index && start <= now.time())
 }
 
 /// Last entry on a specific day, if any.
@@ -547,10 +548,36 @@ mod tests {
         let mut file = TimesheetFile { days: Default::default() };
         file.days.insert(today, vec![entry("13:00"), entry("09:00")]);
         file.days.insert(today.pred_opt().unwrap(), vec![entry("09:00")]);
+        let now = today.and_hms_opt(14, 0, 0).unwrap();
 
-        assert!(resumes_in_place(&file, today, 0, today), "13:00 is the newest, wherever it sits");
-        assert!(!resumes_in_place(&file, today, 1, today));
-        assert!(!resumes_in_place(&file, today.pred_opt().unwrap(), 0, today));
+        assert!(resumes_in_place(&file, today, 0, now), "13:00 is the newest, wherever it sits");
+        assert!(!resumes_in_place(&file, today, 1, now));
+        assert!(!resumes_in_place(&file, today.pred_opt().unwrap(), 0, now));
+    }
+
+    #[test]
+    fn an_entry_that_starts_later_today_does_not_resume_in_place() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 9).unwrap();
+        let mut planned = TimeEntry {
+            id: EntryId::fresh(),
+            project: "P".into(),
+            account: "A".into(),
+            start: "16:00".into(),
+            end_time: Some("17:00".into()),
+            break_mins: 0,
+            billable: true,
+            description: String::new(),
+            tags: Vec::new(),
+        };
+        let mut file = TimesheetFile { days: Default::default() };
+        file.days.insert(today, vec![planned.clone()]);
+
+        assert!(!resumes_in_place(&file, today, 0, today.and_hms_opt(14, 5, 0).unwrap()));
+        assert!(resumes_in_place(&file, today, 0, today.and_hms_opt(16, 0, 0).unwrap()), "it has started");
+
+        planned.start = "14:05".into();
+        file.days.insert(today, vec![planned]);
+        assert!(resumes_in_place(&file, today, 0, today.and_hms_opt(14, 5, 30).unwrap()));
     }
 
     #[test]
@@ -569,10 +596,11 @@ mod tests {
         };
         let mut file = TimesheetFile { days: Default::default() };
         file.days.insert(today, vec![entry("9:00"), entry("13:00"), entry("bad")]);
+        let now = today.and_hms_opt(14, 0, 0).unwrap();
 
-        assert!(resumes_in_place(&file, today, 1, today), "13:00 is later than 9:00");
-        assert!(!resumes_in_place(&file, today, 0, today));
-        assert!(!resumes_in_place(&file, today, 2, today), "an unparsable start is never the newest");
+        assert!(resumes_in_place(&file, today, 1, now), "13:00 is later than 9:00");
+        assert!(!resumes_in_place(&file, today, 0, now));
+        assert!(!resumes_in_place(&file, today, 2, now), "an unparsable start is never the newest");
     }
 
     #[test]
