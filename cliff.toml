@@ -31,8 +31,8 @@ conventional_commits = true
 filter_unconventional = false
 commit_parsers = [
   # This changelog is the CLI's (core changes ship in it too); app front ends
-  # (scopes tauri, apple) are released and described separately.
-  { message = "^[a-z]+\\((tauri|apple)\\)!?:", skip = true },
+  # (scopes tauri, apple, egui) are released and described separately.
+  { message = "^[a-z]+\\((tauri|apple|egui)\\)!?:", skip = true },
   { message = "^release:", skip = true },
   { message = "^chore", skip = true },
   { message = "^ci", skip = true },

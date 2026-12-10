@@ -2,12 +2,15 @@
 
 ## Module Architecture
 
-The repository is a Cargo workspace with two crates. **`rtime-core`** (`core/`,
+The repository is a Cargo workspace. **`rtime-core`** (`core/`,
 imported as `rtime_core::…`) holds the timesheet model and everything a front end
 needs, with no terminal code and no terminal dependencies. **`rtime`** (the root
 package: `src/main.rs` + `plain.rs` + `editor.rs` + `tui/`) is the CLI and TUI built
 on top of it. App front ends that need platform toolchains (Tauri, Xcode) live
-outside the workspace as projects of their own and depend on `core/` by path.
+outside the workspace as projects of their own and depend on `core/` by path. The
+egui desktop app (`egui/`, see [egui/README.md](../egui/README.md)) needs no such
+toolchain: it is a workspace member, but not a default member, so `cargo build` and
+`cargo test` in the root leave it out (`-p rtime-egui` builds it).
 
 ```
 core/src/          rtime-core

@@ -14,9 +14,11 @@ shlex = "2"
 tui-input = "0.15"
 
 # The CLI (this package) and the shared core. App front ends (tauri/, apple/)
-# need platform toolchains and stay outside as their own workspaces.
+# need platform toolchains and stay outside as their own workspaces. The egui
+# app (egui/) needs none, so it is a member, but not built by default:
+# `cargo run -p rtime-egui`.
 [workspace]
-members = ["core"]
+members = ["core", "egui"]
 default-members = [".", "core"]
 
 [workspace.dependencies]
