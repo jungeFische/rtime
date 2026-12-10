@@ -4,6 +4,9 @@ testfiles
 /tmp/
 *.pyc
 
+# Personal Claude Code instructions
+CLAUDE.local.md
+
 # Tauri app (tauri/)
 tauri/node_modules
 tauri/dist
