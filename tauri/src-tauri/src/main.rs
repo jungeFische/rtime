@@ -171,17 +171,24 @@ fn remember_last_file(app: &AppHandle, path: &str) {
     }
 }
 
-/// `RTIME_FILE`, else the first argument, else the file opened last time.
+/// `RTIME_FILE`, else the first argument, else the file opened last time:
+/// the first of them that exists.
 fn initial_file(app: &AppHandle) -> Option<PathBuf> {
-    std::env::var_os(FILE_ENV_VAR)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::args_os().nth(1).map(PathBuf::from))
-        .or_else(|| {
-            let stored = std::fs::read_to_string(last_file_path(app)?).ok()?;
-            Some(PathBuf::from(stored.trim()))
-        })
-        .filter(|p| p.is_file())
+    let last = last_file_path(app)
+        .and_then(|store| std::fs::read_to_string(store).ok())
+        .map(|stored| PathBuf::from(stored.trim()));
+    first_existing([
+        std::env::var_os(FILE_ENV_VAR).map(PathBuf::from),
+        std::env::args_os().nth(1).map(PathBuf::from),
+        last,
+    ])
+}
+
+fn first_existing(candidates: [Option<PathBuf>; 3]) -> Option<PathBuf> {
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|p| !p.as_os_str().is_empty() && p.is_file())
 }
 
 /// Poll the open file and tell the front end when someone else changed it.
@@ -232,4 +239,22 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running rtime");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_file_falls_back_to_the_next_candidate() {
+        let existing = std::env::temp_dir().join(format!("rtime-tauri-test-{}.yaml", std::process::id()));
+        std::fs::write(&existing, "").unwrap();
+        let missing = PathBuf::from("/nonexistent/old/path.yaml");
+        assert_eq!(
+            first_existing([Some(missing), Some(PathBuf::new()), Some(existing.clone())]),
+            Some(existing.clone())
+        );
+        assert_eq!(first_existing([None, None, None]), None);
+        let _ = std::fs::remove_file(existing);
+    }
 }
