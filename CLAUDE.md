@@ -2,10 +2,6 @@
 
 ## Git
 
-- Commit only after asking first. Before every commit, show what would be committed
-  (files, commit message) and wait for an explicit OK, even if a plan mentions
-  committing.
-- Never push; the user pushes and finishes releases themselves.
 - One repository, one long-lived branch (`main`). Work happens on short-lived
   branches that are merged back soon; no long-lived branch per front end.
 
