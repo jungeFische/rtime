@@ -268,7 +268,7 @@ The design follows the Tauri and Apple apps, so users see the same thing everywh
 
 ## Phases
 
-Each phase ends usable and gets its own commit or merge request (scope `egui`).
+Each phase ends usable and gets its own commit or pull request (scope `egui`).
 
 ### Phase 0: spike and decision (≈ 1–2 days)
 
@@ -307,7 +307,7 @@ This brings it past the Tauri app, which has neither live tracking nor suggestio
 
 - Icon (window and executable), `.desktop` file for Linux, Windows resource via
   `embed-resource` or `winresource`.
-- GitLab CI: `cargo clippy -p rtime-egui`, `cargo test -p rtime-egui`, and a
+- GitHub Actions: `cargo clippy -p rtime-egui`, `cargo test -p rtime-egui`, and a
   Linux release build as an artifact. Add a Windows build (runner or
   cross-compile with `cargo-xwin`) once the app is meant for users.
 - Decide whether `scripts/release.sh` ships the binary. Until then it is built manually.

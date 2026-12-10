@@ -1,35 +1,30 @@
 #!/usr/bin/env bash
-# Install rtime from the GitLab Generic Package Registry.
+# Install rtime from the project's GitHub releases.
 #
 # Usage:
 #   bash scripts/install.sh
 #
 # One-liner:
-#   curl -fsSL "https://gitlab.puzzle.ch/pitcde/theos-spielwiese/rtime/-/raw/main/scripts/install.sh" \
+#   curl -fsSL "https://raw.githubusercontent.com/jungeFische/rtime/main/scripts/install.sh" \
 #     | bash
 set -euo pipefail
 
-RTIME_GITLAB_HOST="${RTIME_GITLAB_HOST:-gitlab.puzzle.ch}"
-RTIME_GITLAB_PROJECT="${RTIME_GITLAB_PROJECT:-pitcde/theos-spielwiese/rtime}"
+RTIME_GITHUB_REPO="${RTIME_GITHUB_REPO:-jungeFische/rtime}"
 RTIME_VERSION="${RTIME_VERSION:-}"
 RTIME_INSTALL_DIR="${RTIME_INSTALL_DIR:-${HOME}/.local/bin}"
-RTIME_GITLAB_TOKEN="${RTIME_GITLAB_TOKEN:-}"
 
 usage() {
   cat <<'EOF'
-Install rtime from a GitLab project's Generic Package Registry.
+Install rtime from a GitHub repository's releases.
 
 Optional environment variables:
-  RTIME_GITLAB_PROJECT   GitLab project path (default: pitcde/theos-spielwiese/rtime)
-                         or numeric project ID.
-  RTIME_GITLAB_HOST      GitLab hostname (default: gitlab.puzzle.ch)
-  RTIME_VERSION          Release tag to install (default: latest release)
-  RTIME_INSTALL_DIR      Install directory (default: ~/.local/bin)
-  RTIME_GITLAB_TOKEN     Personal/group access token for private projects
+  RTIME_GITHUB_REPO   GitHub repository (default: jungeFische/rtime)
+  RTIME_VERSION       Release tag to install (default: latest CLI release)
+  RTIME_INSTALL_DIR   Install directory (default: ~/.local/bin)
 
 Examples:
   bash scripts/install.sh
-  RTIME_VERSION=v0.1.0 bash scripts/install.sh
+  RTIME_VERSION=v0.6.0 bash scripts/install.sh
 EOF
 }
 
@@ -40,19 +35,6 @@ die() {
 
 need_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
-}
-
-urlencode() {
-  local value="$1"
-  local length="${#value}"
-  local i char
-  for ((i = 0; i < length; i++)); do
-    char="${value:i:1}"
-    case "$char" in
-      [a-zA-Z0-9.~_-]) printf '%s' "$char" ;;
-      *) printf '%%%02X' "'$char" ;;
-    esac
-  done
 }
 
 detect_platform() {
@@ -69,54 +51,25 @@ detect_platform() {
   esac
 }
 
-api_get() {
-  local url="$1"
-  if [[ -n "${RTIME_GITLAB_TOKEN}" ]]; then
-    curl --fail --show-error --silent \
-      --header "PRIVATE-TOKEN: ${RTIME_GITLAB_TOKEN}" \
-      "$url"
-  else
-    curl --fail --show-error --silent "$url"
-  fi
-}
-
-api_download() {
-  local url="$1" dest="$2"
-  if [[ -n "${RTIME_GITLAB_TOKEN}" ]]; then
-    curl --fail --show-error --silent --location \
-      --header "PRIVATE-TOKEN: ${RTIME_GITLAB_TOKEN}" \
-      --output "$dest" \
-      "$url"
-  else
-    curl --fail --show-error --silent --location \
-      --output "$dest" \
-      "$url"
-  fi
-}
-
-resolve_project_ref() {
-  if [[ "${RTIME_GITLAB_PROJECT}" =~ ^[0-9]+$ ]]; then
-    echo "${RTIME_GITLAB_PROJECT}"
-  else
-    urlencode "${RTIME_GITLAB_PROJECT}"
-  fi
-}
-
+# The highest CLI release (tag vX.Y.Z). App releases (tauri-v…, apple-v…) share
+# the repository, so GitHub's "latest release" is not used.
 resolve_version() {
   if [[ -n "${RTIME_VERSION}" ]]; then
     echo "${RTIME_VERSION}"
     return
   fi
 
-  local project_ref response release_tag
-  project_ref="$(resolve_project_ref)"
-  response="$(api_get "https://${RTIME_GITLAB_HOST}/api/v4/projects/${project_ref}/releases/permalink/latest")"
+  local response release_tag
+  response="$(curl --fail --show-error --silent \
+    --header "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/${RTIME_GITHUB_REPO}/releases?per_page=100")"
 
-  if command -v python3 >/dev/null 2>&1; then
-    release_tag="$(printf '%s' "${response}" | python3 -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])')"
-  else
-    release_tag="$(printf '%s' "${response}" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-  fi
+  release_tag="$(printf '%s' "${response}" \
+    | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"v[0-9]*\.[0-9]*\.[0-9]*"' \
+    | sed 's/.*"v\([0-9.]*\)"$/\1/' \
+    | sort -t . -k 1,1n -k 2,2n -k 3,3n \
+    | tail -n 1 \
+    | sed 's/^/v/')" || true
 
   [[ -n "${release_tag}" ]] || die "could not determine latest release; set RTIME_VERSION explicitly"
   echo "${release_tag}"
@@ -133,18 +86,19 @@ main() {
   need_cmd chmod
   need_cmd mkdir
 
-  local platform project_ref version asset_name download_url tmpdir
+  local platform version asset_name download_url tmpdir
   platform="$(detect_platform)"
-  project_ref="$(resolve_project_ref)"
   version="$(resolve_version)"
   asset_name="rtime-${platform}"
-  download_url="https://${RTIME_GITLAB_HOST}/api/v4/projects/${project_ref}/packages/generic/rtime/${version}/${asset_name}"
+  download_url="https://github.com/${RTIME_GITHUB_REPO}/releases/download/${version}/${asset_name}"
 
   tmpdir="$(mktemp -d)"
   trap 'rm -rf "${tmpdir}"' EXIT
 
   echo "Installing rtime ${version} (${platform}) to ${RTIME_INSTALL_DIR}"
-  api_download "${download_url}" "${tmpdir}/rtime"
+  curl --fail --show-error --silent --location \
+    --output "${tmpdir}/rtime" \
+    "${download_url}"
   chmod +x "${tmpdir}/rtime"
 
   mkdir -p "${RTIME_INSTALL_DIR}"

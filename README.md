@@ -32,29 +32,24 @@ auto|dark|light` or `RTIME_THEME` — see [docs/usage.md](docs/usage.md#color-th
 
 ## Installation
 
-Team members can install pre-built binaries from GitLab:
+Install a pre-built binary from the GitHub releases:
 
 ```bash
-curl -fsSL "https://gitlab.puzzle.ch/pitcde/theos-spielwiese/rtime/-/raw/main/scripts/install.sh" \
-  | RTIME_GITLAB_PROJECT=pitcde/theos-spielwiese/rtime bash
+curl -fsSL "https://raw.githubusercontent.com/jungeFische/rtime/main/scripts/install.sh" | bash
 ```
 
-For private projects, see [docs/installation.md](docs/installation.md).
+Other options are in [docs/installation.md](docs/installation.md).
 
 Developers with Rust installed can also run:
 
 ```bash
-cargo install --git git@gitlab.puzzle.ch:pitcde/theos-spielwiese/rtime.git --tag v0.1.0
+cargo install --git https://github.com/jungeFische/rtime.git --tag v0.6.0
 ```
 
 ## Reporting issues
 
-Use the issue templates when opening a GitLab issue:
-
-- [Report a bug](https://gitlab.puzzle.ch/pitcde/theos-spielwiese/rtime/-/issues/new?issue%5Bdescription_template%5D=Bug_Report)
-- [Request a feature](https://gitlab.puzzle.ch/pitcde/theos-spielwiese/rtime/-/issues/new?issue%5Bdescription_template%5D=Feature_Request)
-
-Agile planning templates (Epic, User Story, Task) are available in the **Choose a template** dropdown when creating an issue.
+Report bugs and request features in the
+[GitHub issues](https://github.com/jungeFische/rtime/issues).
 
 ## Documentation
 

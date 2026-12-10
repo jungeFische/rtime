@@ -35,4 +35,4 @@ Conventional commits with the component as scope:
 | `apple` | macOS and iOS apps and the Swift bridge (`apple/`)      |
 
 Example: `feat(apple): show day totals in the sidebar`. A change to the core that
-also adapts front ends goes into one commit/merge request, scoped `core`.
+also adapts front ends goes into one commit/pull request, scoped `core`.
