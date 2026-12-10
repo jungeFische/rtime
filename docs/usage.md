@@ -4,14 +4,13 @@ rtime is a command-line tool that evaluates YAML-based time tracking files. It p
 
 ## Installation
 
-For team installs (pre-built binaries, private GitLab repos, and release publishing), see [installation.md](installation.md).
+For all install options (pre-built binaries, cargo, building from source), see [installation.md](installation.md).
 
 Quick options:
 
 ```bash
-# Pre-built binary (recommended for team members)
-curl -fsSL "https://gitlab.puzzle.ch/pitcde/theos-spielwiese/rtime/-/raw/main/scripts/install.sh" \
-  | RTIME_GITLAB_PROJECT=pitcde/theos-spielwiese/rtime bash
+# Pre-built binary (recommended)
+curl -fsSL "https://raw.githubusercontent.com/jungeFische/rtime/main/scripts/install.sh" | bash
 
 # From source (developers)
 cargo build --release
