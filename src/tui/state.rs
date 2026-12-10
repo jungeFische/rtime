@@ -21,7 +21,7 @@ use rtime_core::filter::{
     BillableFilter, DateFilter, DaySummary, Filters, FlatRow,
 };
 use rtime_core::model::{
-    collect_overlap_warnings, sort_timesheet_by_start,
+    collect_overlap_warnings, parse_timesheet, sort_timesheet_by_start,
     EntryId, EntryValidation, TimeEntry, TimesheetFile, timesheet_yaml, validate_timesheet,
     validation_status_summary,
 };
@@ -1211,7 +1211,7 @@ impl App {
         // The mtime from before the read: a write after it is still reported.
         let mtime = file_mtime(&self.path);
         let contents = std::fs::read_to_string(&self.path)?;
-        let file: TimesheetFile = serde_saphyr::from_str(&contents)
+        let file = parse_timesheet(&contents)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         self.file = file;
         sort_timesheet_by_start(&mut self.file);
@@ -2201,8 +2201,8 @@ mod quick_action_tests {
         );
 
         // On disk the live entry is materialized with a concrete end time.
-        let saved: TimesheetFile =
-            serde_saphyr::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let saved =
+            rtime_core::model::parse_timesheet(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let disk_evening = saved.days[&DATE]
             .iter()
             .find(|e| e.start == "18:00")
@@ -3286,7 +3286,7 @@ mod filter_tests {
     const EXAMPLE: &str = include_str!("../../examples/timesheet.yaml");
 
     fn example_app() -> App {
-        let file: rtime_core::model::TimesheetFile = serde_saphyr::from_str(EXAMPLE).unwrap();
+        let file = rtime_core::model::parse_timesheet(EXAMPLE).unwrap();
         app_with_days(file.days.into_iter().collect())
     }
 
@@ -3295,7 +3295,7 @@ mod filter_tests {
     /// in rtime's own save format is checked by `model::tests::round_trip_serialization`.
     #[test]
     fn example_stays_a_complete_filter_demo() {
-        let file: rtime_core::model::TimesheetFile = serde_saphyr::from_str(EXAMPLE).unwrap();
+        let file = rtime_core::model::parse_timesheet(EXAMPLE).unwrap();
         assert!(rtime_core::model::validate_timesheet(&file).is_empty(), "example has overlaps");
 
         let mut app = example_app();

@@ -22,4 +22,4 @@ default-members = [".", "core"]
 [workspace.dependencies]
 chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
-serde-saphyr = "0.0.28"
+serde-saphyr = "3"

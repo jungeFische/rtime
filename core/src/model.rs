@@ -282,10 +282,26 @@ pub fn save_timesheet(path: &Path, file: &mut TimesheetFile) -> io::Result<()> {
     std::fs::write(path, timesheet_yaml(file)?)
 }
 
+/// Parses timesheet file contents. Every reader of a timesheet goes through
+/// here: only `true` and `false` are booleans, as in the YAML 1.2 rules
+/// [`timesheet_yaml`] writes with, so a value it leaves unquoted (`no`, `on`,
+/// `y`) reads back as the same string.
+pub fn parse_timesheet(contents: &str) -> Result<TimesheetFile, serde_saphyr::Error> {
+    let mut options = serde_saphyr::Options::default();
+    options.strict_booleans = true;
+    serde_saphyr::from_str_with_options(contents, options)
+}
+
 /// The file contents [`save_timesheet`] writes (it sorts `file` first).
 pub fn timesheet_yaml(file: &mut TimesheetFile) -> io::Result<String> {
     sort_timesheet_by_start(file);
-    serde_saphyr::to_string(file).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    // YAML 1.2 rules: dates and times stay unquoted (`2026-09-01:`, `end: 12:00`),
+    // as every rtime version has written them; no `%YAML` directive.
+    let mut options = serde_saphyr::SerializerOptions::default();
+    options.yaml_12 = true;
+    options.no_lang_directive = true;
+    serde_saphyr::to_string_with_options(file, options)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
 }
 
 #[cfg(test)]
@@ -475,19 +491,19 @@ mod tests {
         };
         let yaml = serde_saphyr::to_string(&file).unwrap();
         assert!(!yaml.contains("end:"));
-        let round: TimesheetFile = serde_saphyr::from_str(&yaml).unwrap();
+        let round = parse_timesheet(&yaml).unwrap();
         assert_eq!(round.days[&date][0].end_time, None);
     }
 
     #[test]
     fn round_trip_serialization() {
         let contents = include_str!("../../examples/timesheet.yaml");
-        let mut file: TimesheetFile = serde_saphyr::from_str(contents).unwrap();
+        let mut file = parse_timesheet(contents).unwrap();
         let mut path = std::env::temp_dir();
         path.push("rtime_roundtrip_test.yaml");
         save_timesheet(&path, &mut file).unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
-        let round: TimesheetFile = serde_saphyr::from_str(&saved).unwrap();
+        let round = parse_timesheet(&saved).unwrap();
         assert_eq!(file.days.len(), round.days.len());
         // The example is kept in rtime's own save format, so opening it in the
         // TUI and saving does not leave a formatting diff behind.
@@ -496,6 +512,48 @@ mod tests {
             "examples/timesheet.yaml is not in rtime's save format; open it in rtime and press s"
         );
         let _ = std::fs::remove_file(path);
+    }
+
+    /// Strings a YAML reader could take for something else. Saved and read
+    /// back, each must come back as the same string.
+    #[test]
+    fn round_trip_keeps_ambiguous_strings() {
+        let date = NaiveDate::from_ymd_opt(2026, 6, 24).unwrap();
+        let values = [
+            "no", "yes", "y", "n", "Y", "N", "on", "off", "On", "OFF", "NO", "Yes", "true",
+            "True", "false", "null", "~", "", "1_000", "0b101", "017", "0o17", "0x1F", "1:20",
+            "12:00", "2026-09-01", "2026-09-01 10:00:00", "<<", "=", "1.5", ".inf", "-.inf",
+            ".nan", "1e3", "+1", "nan", "inf",
+        ];
+        for value in values {
+            let mut e = entry("09:00", "12:00");
+            e.project = value.into();
+            e.account = value.into();
+            e.description = value.into();
+            e.tags = vec![value.into()];
+            let mut file = TimesheetFile {
+                days: BTreeMap::from([(date, vec![e])]),
+            };
+            let yaml = timesheet_yaml(&mut file).unwrap();
+            let round = parse_timesheet(&yaml)
+                .unwrap_or_else(|err| panic!("{value:?} does not read back: {err}\n{yaml}"));
+            let e = &round.days[&date][0];
+            assert_eq!(
+                (e.project.as_str(), e.account.as_str(), e.description.as_str()),
+                (value, value, value),
+                "{yaml}"
+            );
+            assert_eq!(e.tags, vec![value.to_string()], "{yaml}");
+        }
+    }
+
+    #[test]
+    fn parse_timesheet_reads_true_and_false() {
+        let yaml = "2026-06-24:\n- project: P\n  account: A\n  start: 09:00\n  billable: false\n- project: P\n  account: A\n  start: 10:00\n  billable: true\n";
+        let file = parse_timesheet(yaml).unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 6, 24).unwrap();
+        assert!(!file.days[&date][0].billable);
+        assert!(file.days[&date][1].billable);
     }
 
     #[test]
@@ -568,7 +626,7 @@ mod tests {
     #[test]
     fn parsed_entries_get_distinct_ids() {
         let yaml = "2026-06-24:\n  - project: P\n    account: A\n    start: \"09:00\"\n  - project: P\n    account: A\n    start: \"13:00\"\n";
-        let file: TimesheetFile = serde_saphyr::from_str(yaml).unwrap();
+        let file = parse_timesheet(yaml).unwrap();
         let date = NaiveDate::from_ymd_opt(2026, 6, 24).unwrap();
         assert_ne!(file.days[&date][0].id, file.days[&date][1].id);
     }
@@ -587,8 +645,7 @@ mod tests {
         let mut path = std::env::temp_dir();
         path.push("rtime_sort_save_test.yaml");
         save_timesheet(&path, &mut file).unwrap();
-        let saved: TimesheetFile =
-            serde_saphyr::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let saved = parse_timesheet(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved.days[&date][0].start, "09:00");
         assert_eq!(saved.days[&date][1].start, "13:00");
         assert_eq!(file.days[&date][0].start, "09:00");

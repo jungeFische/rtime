@@ -100,7 +100,7 @@ which also covers in-progress edits, live entries and the sidebar cursor.
 
 ### `TimesheetFile`
 
-Root deserialization target. Uses `#[serde(flatten)]` so that the date keys sit directly at the YAML root without needing a wrapper object. All types also derive `Serialize` for write-back via `save_timesheet()`.
+Root deserialization target. Uses `#[serde(flatten)]` so that the date keys sit directly at the YAML root without needing a wrapper object. All types also derive `Serialize` for write-back via `save_timesheet()`, which writes with serde-saphyr's YAML 1.2 rules (`yaml_12`, no `%YAML` directive): dates and times stay unquoted (`2026-09-01:`, `end: 12:00`), as every rtime version has written them. Every reader goes through `parse_timesheet()`, which reads with `strict_booleans`: only `true` and `false` are booleans, so a string the writer leaves unquoted under YAML 1.2 (`no`, `on`, `y`) reads back as that string. A hand-written `billable: yes` must be `true`.
 
 ```rust
 struct TimesheetFile {
@@ -574,7 +574,7 @@ The `E` key binding uses `src/editor.rs` to resolve and launch the external edit
 **`App::reload()`** — re-reads the YAML file from disk and restores UI context:
 
 1. Snapshots filters, expanded days, and selection via `snapshot_reload_context()`
-2. Re-parses the file with `serde_saphyr` and refreshes tag/project metadata
+2. Re-parses the file with `parse_timesheet()` and refreshes tag/project metadata
 3. Restores prior filter state (date range including month/week, billable, accounts, projects, tags); newly discovered accounts/projects/tags are enabled by default
 4. Restores expanded days and selection where still valid
 5. Calls `recompute()` to rebuild derived rows and summaries
