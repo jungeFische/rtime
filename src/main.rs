@@ -13,7 +13,7 @@ use clap::Parser;
 
 use rtime_core::config::{self, FavoritesSource};
 use rtime_core::edit::seed_today_if_empty;
-use rtime_core::model::{sort_timesheet_by_start, TimesheetFile};
+use rtime_core::model::{parse_timesheet, sort_timesheet_by_start};
 use tui::ThemeMode;
 
 #[derive(Parser)]
@@ -92,7 +92,7 @@ fn main() {
         process::exit(1);
     });
 
-    let mut file: TimesheetFile = serde_saphyr::from_str(&contents).unwrap_or_else(|e| {
+    let mut file = parse_timesheet(&contents).unwrap_or_else(|e| {
         eprintln!("Error parsing YAML file: {}", e);
         process::exit(1);
     });

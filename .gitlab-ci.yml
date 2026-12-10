@@ -9,7 +9,8 @@ variables:
   CROSS_IMAGE: ghcr.io/rust-cross/cargo-zigbuild:0.23
 
 default:
-  image: rust:1.88-bookworm
+  # serde-saphyr 3 needs Rust 1.89. The egui app (1.95) is not built here.
+  image: rust:1.89-bookworm
 
 .cache:
   cache:

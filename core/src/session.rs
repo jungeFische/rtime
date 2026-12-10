@@ -27,8 +27,8 @@ use crate::filter::{
     DaySummary, Facet, Filters, FlatRow, Totals,
 };
 use crate::model::{
-    collect_overlap_warnings, sort_timesheet_by_start, timesheet_yaml, validate_timesheet, EntryId,
-    TimeEntry, TimesheetFile,
+    collect_overlap_warnings, parse_timesheet, sort_timesheet_by_start, timesheet_yaml,
+    validate_timesheet, EntryId, TimeEntry, TimesheetFile,
 };
 use crate::suggest::{
     collect_description_history, rank_suggestions, visible_suggestions, DescriptionUse, Suggestion,
@@ -599,7 +599,7 @@ fn load(path: &Path) -> SessionResult<(TimesheetFile, String, SystemTime)> {
     let mtime = file_mtime(path);
     let contents = std::fs::read_to_string(path)
         .map_err(|e| format!("Error reading '{}': {e}", path.display()))?;
-    let mut file: TimesheetFile = serde_saphyr::from_str(&contents)
+    let mut file = parse_timesheet(&contents)
         .map_err(|e| format!("Error parsing '{}': {e}", path.display()))?;
     sort_timesheet_by_start(&mut file);
     Ok((file, contents, mtime))
@@ -684,7 +684,7 @@ mod tests {
 
     /// The entry with the given start on `date`, as read back from the file.
     fn disk_entry(s: &Session, date: NaiveDate, start: &str) -> TimeEntry {
-        let file: TimesheetFile = serde_saphyr::from_str(&on_disk(s)).unwrap();
+        let file = parse_timesheet(&on_disk(s)).unwrap();
         file.days[&date].iter().find(|e| e.start == start).unwrap().clone()
     }
 
