@@ -486,6 +486,7 @@ fn time_entry(d: EntryDraft) -> TimeEntry {
 fn build_overview(session: &Session) -> Overview {
     let view = session.view();
     let today = view.today;
+    let now = session.now();
     let filters = session.filters();
     let invalid: std::collections::HashSet<(NaiveDate, usize)> =
         view.invalid.iter().map(|r| (r.date, r.index)).collect();
@@ -524,7 +525,7 @@ fn build_overview(session: &Session) -> Overview {
                     billable: r.billable,
                     invalid: invalid.contains(&(r.date, r.entry_index)),
                     live: view.live == Some(EntryRef { date: r.date, index: r.entry_index }),
-                    continues_live: resumes_in_place(session.file(), r.date, r.entry_index, today),
+                    continues_live: resumes_in_place(session.file(), r.date, r.entry_index, now),
                 })
                 .collect(),
         })

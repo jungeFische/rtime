@@ -375,7 +375,7 @@ Press `n` to create a new entry or `Enter` on an entry row to edit. Both open th
 | `p` | Switch project: end live entry, start new live entry with empty project and description, form on Project |
 | `x` | Delete selected entry (saved immediately) |
 | `u` | Undo last delete |
-| `L` | Toggle live tracking on selected entry. Today's newest entry continues; any other entry is tracked as a copy for today starting now, so past entries keep their times |
+| `L` | Toggle live tracking on selected entry. Today's newest entry continues once it has started; any other entry is tracked as a copy for today starting now, so past entries keep their times |
 
 Tags appear in the Description column as `[tag1,tag2]` and in the form's Tags field.
 

@@ -50,6 +50,16 @@ pub const LIVE_SAVE_INTERVAL: TimeDelta = TimeDelta::seconds(60);
 pub const CHANGED_ON_DISK: &str =
     "The file was changed outside this app. Reload it, then make your change again.";
 
+/// Returned when an entry would be tracked on a day other than today: the
+/// next tick would book every hour from its start until now.
+const LIVE_ONLY_TODAY: &str =
+    "A tracked entry must be on today. To save it on another day, give it an end time.";
+
+/// Returned when a form that still shows the entry as running saves it without
+/// an end after tracking ended (stopped, or split at midnight).
+const NO_LONGER_TRACKED: &str = "This entry is no longer tracked (stopped, or split at midnight). \
+     Enter an end time, or start tracking it again.";
+
 /// An entry by its day and position within that day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryRef {
@@ -137,6 +147,9 @@ pub struct Session {
     live: Option<EntryId>,
     /// The end last written for the live entry, to recognize it after a reload.
     live_end_on_disk: Option<String>,
+    /// The entry that last stopped being live. A form opened while it ran
+    /// still has no end for it; saving that must not take away its end.
+    ended: Option<EntryId>,
     last_save: NaiveDateTime,
     /// The file as last read or written; a save first checks it is still there.
     on_disk: String,
@@ -164,6 +177,7 @@ impl Session {
             clock,
             live: None,
             live_end_on_disk: None,
+            ended: None,
             last_save: now,
             on_disk,
             favorites: FavoritesSource::default(),
@@ -175,7 +189,8 @@ impl Session {
         self.favorites = favorites;
     }
 
-    fn now(&self) -> NaiveDateTime {
+    /// The current time by the session's clock.
+    pub fn now(&self) -> NaiveDateTime {
         (self.clock)()
     }
 
@@ -307,14 +322,27 @@ impl Session {
     /// Create (`at` is `None`) or replace the entry at `at`, storing it on `date`
     /// (which may differ from `at.date` to move it). Saves the file and returns
     /// where the entry ended up. Replacing the live entry keeps it live unless
-    /// the new version has an end.
+    /// the new version has an end; a live entry stays on today.
+    ///
+    /// Refused without an end for the entry whose tracking ended last: a form
+    /// opened while it ran would otherwise take away the end it got since.
     pub fn save_entry(&mut self, at: Option<EntryRef>, date: NaiveDate, entry: TimeEntry) -> SessionResult<EntryRef> {
         entry.try_parse_start()?;
         entry.try_parse_end()?;
-        let replaces_live = match at {
-            Some(at) => self.live == Some(self.entry(at)?.id),
-            None => false,
+        let target = match at {
+            Some(at) => Some(self.entry(at)?),
+            None => None,
         };
+        let replaces_live = target.is_some_and(|t| self.live == Some(t.id));
+        let reopens_ended = target.is_some_and(|t| t.end_time.is_some() && self.ended == Some(t.id));
+        if entry.end_time.is_none() {
+            if reopens_ended {
+                return Err(NO_LONGER_TRACKED.to_string());
+            }
+            if replaces_live && date != self.now().date() {
+                return Err(LIVE_ONLY_TODAY.to_string());
+            }
+        }
         let live = if replaces_live {
             entry.end_time.is_none().then_some(entry.id)
         } else {
@@ -357,7 +385,7 @@ impl Session {
         }
         let now = self.now();
         let previous = self.live.map(|id| (id, live_end_hm(&self.file, id, now)));
-        let (live, copy) = if resumes_in_place(&self.file, at.date, at.index, now.date()) {
+        let (live, copy) = if resumes_in_place(&self.file, at.date, at.index, now) {
             (source.id, None)
         } else {
             let copy = clone_entry_for_new(&source, now.time(), true);
@@ -378,9 +406,12 @@ impl Session {
 
     /// Save a new entry and track it from now on, in one write (the end of
     /// `p` in the TUI, after [`Session::switch_project`]). A different live
-    /// entry is stopped.
+    /// entry is stopped. `date` must be today.
     pub fn save_new_live(&mut self, date: NaiveDate, mut entry: TimeEntry) -> SessionResult<EntryRef> {
         entry.try_parse_start()?;
+        if date != self.now().date() {
+            return Err(LIVE_ONLY_TODAY.to_string());
+        }
         entry.end_time = None;
         let id = entry.id;
         let previous = self.live.map(|prev| (prev, live_end_hm(&self.file, prev, self.now())));
@@ -524,6 +555,8 @@ impl Session {
         if self.live.is_none() {
             self.live_end_on_disk = None;
         }
+        // Every entry has a new id now.
+        self.ended = None;
         self.file = file;
         self.on_disk = on_disk;
         self.refresh_names();
@@ -574,6 +607,9 @@ impl Session {
         sort_timesheet_by_start(&mut next);
         self.file = next;
         self.on_disk = yaml;
+        if let Some(previous) = self.live.filter(|previous| live != Some(*previous)) {
+            self.ended = Some(previous);
+        }
         self.live = live;
         self.live_end_on_disk = live_end;
         self.last_save = self.now();
@@ -1077,6 +1113,7 @@ mod tests {
     fn live_tracking_continues_past_midnight_on_a_copy() {
         let (mut s, clock) = session_with_clock("midnight");
         let at = todays_entry(&mut s, "23:00");
+        *clock.lock().unwrap() = time(23, 0);
         s.start_live(at).unwrap();
 
         *clock.lock().unwrap() = days_later(1, 0, 5);
@@ -1100,6 +1137,7 @@ mod tests {
     fn after_several_midnights_only_today_gets_a_copy() {
         let (mut s, clock) = session_with_clock("midnights");
         let at = todays_entry(&mut s, "23:00");
+        *clock.lock().unwrap() = time(23, 0);
         s.start_live(at).unwrap();
 
         *clock.lock().unwrap() = days_later(3, 8, 0);
@@ -1114,6 +1152,7 @@ mod tests {
     fn stopping_after_midnight_ends_the_old_day_at_2359() {
         let (mut s, clock) = session_with_clock("midnight-stop");
         let at = todays_entry(&mut s, "23:00");
+        *clock.lock().unwrap() = time(23, 0);
         s.start_live(at).unwrap();
 
         *clock.lock().unwrap() = days_later(1, 0, 5);
@@ -1121,6 +1160,80 @@ mod tests {
         assert_eq!(s.live(), None);
         assert_eq!(s.entry(at).unwrap().end_time.as_deref(), Some("23:59"));
         assert!(!s.file.days.contains_key(&days_later(1, 0, 0).date()), "no copy");
+    }
+
+    #[test]
+    fn an_edit_form_from_before_midnight_cannot_take_the_end_away() {
+        let (mut s, clock) = session_with_clock("midnight-form");
+        let at = todays_entry(&mut s, "23:00");
+        *clock.lock().unwrap() = time(23, 0);
+        s.start_live(at).unwrap();
+        // The form opens on the running entry: no end.
+        let mut form = s.entry(at).unwrap().clone();
+        form.description = "late".into();
+
+        *clock.lock().unwrap() = days_later(1, 0, 5);
+        s.tick().unwrap();
+        let before = on_disk(&s);
+        let at = s.find(form.id).unwrap();
+        assert_eq!(
+            s.save_entry(Some(at), today(), form.clone()),
+            Err(NO_LONGER_TRACKED.to_string())
+        );
+        assert_eq!(on_disk(&s), before);
+
+        form.end_time = Some("23:59".into());
+        s.save_entry(Some(at), today(), form).unwrap();
+        assert_eq!(disk_entry(&s, today(), "23:00").description, "late");
+        assert_eq!(s.live().unwrap().date, days_later(1, 0, 0).date(), "the copy keeps running");
+    }
+
+    #[test]
+    fn a_stopped_entry_keeps_its_end_but_other_entries_may_be_opened() {
+        let (mut s, clock) = session_with_clock("stopped-form");
+        let other = todays_entry(&mut s, "08:00");
+        let at = todays_entry(&mut s, "09:00");
+        s.start_live(at).unwrap();
+        let form = s.entry(at).unwrap().clone();
+        *clock.lock().unwrap() = time(14, 30);
+        s.stop_live().unwrap();
+        let at = s.find(form.id).unwrap();
+        assert_eq!(s.save_entry(Some(at), today(), form), Err(NO_LONGER_TRACKED.to_string()));
+
+        let other = s.find(s.entry(other).unwrap().id).unwrap();
+        let mut open = s.entry(other).unwrap().clone();
+        open.end_time = None;
+        s.save_entry(Some(other), today(), open).unwrap();
+    }
+
+    #[test]
+    fn a_live_entry_stays_on_today() {
+        let mut s = session("live-today");
+        let (_, mut draft) = s.switch_project().unwrap();
+        draft.project = "Next".into();
+        let yesterday = today().pred_opt().unwrap();
+        assert_eq!(s.save_new_live(yesterday, draft.clone()), Err(LIVE_ONLY_TODAY.to_string()));
+        assert_eq!(s.live(), None);
+
+        let at = s.save_new_live(today(), draft).unwrap();
+        let mut moved = s.entry(at).unwrap().clone();
+        assert_eq!(s.save_entry(Some(at), yesterday, moved.clone()), Err(LIVE_ONLY_TODAY.to_string()));
+        moved.end_time = Some("15:00".into());
+        let at = s.save_entry(Some(at), yesterday, moved).unwrap();
+        assert_eq!(at.date, yesterday);
+        assert_eq!(s.live(), None);
+    }
+
+    #[test]
+    fn tracking_an_entry_that_starts_later_today_starts_a_copy() {
+        let mut s = session("live-planned");
+        let planned = todays_entry(&mut s, "16:00");
+        let planned_id = s.entry(planned).unwrap().id;
+        let live = s.start_live(planned).unwrap();
+        assert_ne!(s.entry(live).unwrap().id, planned_id, "a copy");
+        assert_eq!(s.entry(live).unwrap().start, "14:05");
+        let planned = s.find(planned_id).unwrap();
+        assert_eq!(s.entry(planned).unwrap().end_time.as_deref(), Some("16:10"));
     }
 
     #[test]
