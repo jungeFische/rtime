@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag (vX.Y.Z)"
+        description: "Existing release tag, e.g. v0.6.0 (the v may be left out)"
         required: true
 
 permissions:
@@ -20,21 +20,24 @@ env:
   CARGO_TERM_COLOR: always
   # serde-saphyr 3 needs Rust 1.89.
   RUST_TOOLCHAIN: "1.89"
-  TAG: ${{ inputs.tag || github.ref_name }}
+  # A tag entered by hand gets its v prefix if it lacks one (0.6.0 -> v0.6.0).
+  TAG: ${{ inputs.tag && (startsWith(inputs.tag, 'v') && inputs.tag || format('v{0}', inputs.tag)) || github.ref_name }}
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: refs/tags/${{ env.TAG }}
-      - name: Tag matches Cargo.toml version
+      - name: Tag is a CLI release tag
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
             echo "::error::$TAG is not a CLI release tag (vX.Y.Z)"
             exit 1
           }
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - name: Tag matches Cargo.toml version
+        run: |
           CARGO_VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
           TAG_VERSION="${TAG#v}"
           test "$CARGO_VERSION" = "$TAG_VERSION" || {
@@ -68,7 +71,7 @@ jobs:
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@master
@@ -80,7 +83,7 @@ jobs:
           key: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - run: cp target/${{ matrix.target }}/release/rtime ${{ matrix.asset }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset }}
           path: ${{ matrix.asset }}
@@ -92,10 +95,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ env.TAG }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
