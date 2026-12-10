@@ -60,8 +60,6 @@ Report bugs and request features in the
 - [Desktop app](tauri/README.md) — experimental Tauri app for Linux, Windows and macOS
 - [egui desktop app](egui/README.md) — experimental Rust-only desktop app, a candidate to replace the Tauri app
 - [Mac app](apple/README.md) — experimental SwiftUI app on the same core
-- [Pushing entries to PuzzleTime](docs/puzzletime-push.md) — upload a timesheet.yaml via `scripts/push_puzzletime.py`
-- [PuzzleTime dev setup](docs/puzzletime-dev-setup.md) — PuzzleTime internals and running a local test instance
 
 ## License
 

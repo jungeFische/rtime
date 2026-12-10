@@ -446,7 +446,7 @@ rtime looks for the file in this order:
 
 A missing file means no favorites. If the file cannot be read or parsed, including unknown keys such as a misspelled `favourites:`, a warning appears in the messages panel and the last good favorites stay in use.
 
-Favorites live outside the timesheet on purpose: the timesheet has only dates at its top level, and tools that read it, such as `scripts/push_puzzletime.py`, rely on that.
+Favorites live outside the timesheet on purpose: the timesheet has only dates at its top level, and tools that read it rely on that.
 
 File-watcher reload is deferred while the form is open. External editor (`E`) is always available.
 
