@@ -502,15 +502,11 @@ fn draw_summary(f: &mut Frame, app: &App, area: Rect) {
 
     let theme = &app.theme;
     let mut status_spans = vec![];
-    if app.persist_failed {
-        status_spans.push(Span::styled(" ! ", theme.adapt(theme.bar, theme.error)));
-    } else {
-        status_spans.push(Span::raw("   "));
-    }
-    if app.watch.enabled() {
+    status_spans.push(Span::raw("   "));
+    if app.watch {
         status_spans.push(Span::styled("W● ", theme.adapt(theme.bar, theme.accent)));
     }
-    if app.live_entry.is_some() {
+    if app.session.live().is_some() {
         status_spans.push(Span::styled("L● ", theme.adapt(theme.bar, theme.warn)));
     }
     if app.filter_summary().is_some() {
@@ -607,21 +603,17 @@ fn draw_messages_panel(f: &mut Frame, app: &mut App, area: Rect) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeSet, HashSet};
-    use std::time::Instant;
+    use std::collections::BTreeSet;
 
     use chrono::NaiveDate;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event;
     use ratatui::style::Color;
-    use ratatui::widgets::TableState;
 
-    use rtime_core::model::{EntryId, TimeEntry, TimesheetFile};
+    use rtime_core::model::{EntryId, TimeEntry};
     use crate::tui::state::AppMessage;
-    use rtime_core::filter::Filters;
-    use crate::tui::{AppMessageKind, MESSAGES_VIEWPORT_LINES, ThemeMode};
-    use rtime_core::watcher::FileWatch;
+    use crate::tui::{AppMessageKind, ThemeMode};
 
     use super::*;
 
@@ -648,68 +640,28 @@ mod tests {
     /// billable and a non-billable entry, overlapping entries (so the validation
     /// indicator and an error message render), and the messages panel.
     fn sample_app(mode: ThemeMode) -> App {
-        let mut file = TimesheetFile {
-            days: Default::default(),
-        };
         // A valid billable entry, a valid non-billable one, and a third that
         // overlaps the second so the invalid-entry style renders too.
-        file.days.insert(
+        let mut app = crate::tui::state::test_support::app_with_days(vec![(
             DATE,
             vec![
                 entry("09:00", "12:00", true),
                 entry("13:00", "17:00", false),
                 entry("16:00", "18:00", true),
             ],
-        );
-
-        let (all_tags, all_projects, all_accounts, all_descriptions) =
-            rtime_core::edit::collect_entry_metadata(&file);
-        let mut app = App {
-            file,
-            path: std::env::temp_dir().join("rtime_draw_test.yaml"),
-            filters: Filters::new(chrono::NaiveDate::default(), &all_accounts, &all_projects, &all_tags),
-            theme: Theme::new(mode),
-            focus: Panel::Entries,
-            filter_cursor: 0,
-            show_help: false,
-            collapsed_table_state: TableState::default(),
-            expanded_days: BTreeSet::from([DATE]),
-            newest_first: true,
-            group_by_account: false,
-            account_table_state: TableState::default(),
-            filtered_rows: Vec::new(),
-            day_summaries: Vec::new(),
-            display_rows: Vec::new(),
-            account_summaries: Vec::new(),
-            validation_issues: Vec::new(),
-            invalid_entries: HashSet::new(),
-            all_tags,
-            all_projects,
-            all_accounts,
-            all_descriptions,
-            favorites: rtime_core::config::FavoritesSource::default(),
-            edit: None,
-            undo_slot: None,
-            persist_failed: true,
-            message_log: vec![
-                AppMessage {
-                    kind: AppMessageKind::Info,
-                    text: "Saved".into(),
-                },
-                AppMessage {
-                    kind: AppMessageKind::Error,
-                    text: "Could not save".into(),
-                },
-            ],
-            message_scroll_offset: 0,
-            message_scroll_pending: false,
-            messages_panel_width: 80,
-            messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
-            validation_summary: None,
-            watch: FileWatch::new(&std::env::temp_dir().join("rtime_draw_test.yaml"), false),
-            live_entry: None,
-            last_auto_save: Instant::now(),
-        };
+        )]);
+        app.theme = Theme::new(mode);
+        app.expanded_days = BTreeSet::from([DATE]);
+        app.message_log.extend([
+            AppMessage {
+                kind: AppMessageKind::Info,
+                text: "Saved".into(),
+            },
+            AppMessage {
+                kind: AppMessageKind::Error,
+                text: "Could not save".into(),
+            },
+        ]);
         app.recompute();
         app.collapsed_table_state.select(Some(1));
         // Guard the fixture itself: if these stop holding, the tests below quietly
@@ -776,16 +728,16 @@ mod tests {
     fn description_picker_shows_favorites_and_where_suggestions_come_from() {
         use rtime_core::config::{Favorites, FavoritesSource};
         let mut app = sample_app(ThemeMode::Auto);
-        app.file.days.insert(
+        crate::tui::state::test_support::add(
+            &mut app,
             DATE - chrono::Duration::days(1),
-            vec![TimeEntry {
+            TimeEntry {
                 account: "OTHER".into(),
                 description: "Elsewhere".into(),
                 ..entry("09:00", "10:00", true)
-            }],
+            },
         );
-        app.refresh_metadata();
-        app.favorites = FavoritesSource::fixed(Favorites::from_pairs(&[("ACME", &["Daily"])]));
+        app.session.set_favorites(FavoritesSource::fixed(Favorites::from_pairs(&[("ACME", &["Daily"])])));
         open_active_field(&mut app, crate::tui::edit::EditField::Description);
 
         let text = screen_text(&render(&mut app));

@@ -201,12 +201,10 @@ impl FieldWidget {
                 },
                 None,
             ),
-            EditField::Project => (Self::list_select(&app.all_projects, &entry.project), None),
-            EditField::Account => (Self::list_select(&app.all_accounts, &entry.account), None),
+            EditField::Project => (Self::list_select(&app.session.names().projects, &entry.project), None),
+            EditField::Account => (Self::list_select(&app.session.names().accounts, &entry.account), None),
             EditField::Description => {
-                let favorites = app.favorites.favorites().for_account(&entry.account);
-                let suggestions =
-                    suggest::rank_suggestions(&app.all_descriptions, &favorites, &entry.account);
+                let suggestions = app.session.ranked_suggestions(&entry.account);
                 (
                     Self::DescriptionCombo(DescriptionCombo::new(
                         &entry.description,
@@ -217,7 +215,7 @@ impl FieldWidget {
                 )
             }
             EditField::Tags => {
-                let mut items: Vec<String> = app.all_tags.to_vec();
+                let mut items: Vec<String> = app.session.names().tags.to_vec();
                 for tag in &entry.tags {
                     if !items.iter().any(|t| t == tag) {
                         items.push(tag.clone());

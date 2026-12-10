@@ -1,33 +1,24 @@
 use std::collections::{BTreeSet, HashSet};
-use std::io;
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
-use chrono::{Local, NaiveDate, NaiveDateTime};
+use chrono::{NaiveDate, NaiveDateTime};
 use ratatui::{
     DefaultTerminal,
     widgets::TableState,
 };
 
-use rtime_core::config::FavoritesSource;
-use rtime_core::edit::{
-    clone_entry_for_new, collect_entry_metadata, default_new_entry, format_hh_mm, last_entry_on_date,
-    live_continuation, live_end, resumes_in_place,
-};
+use rtime_core::edit::{clone_entry_for_new, default_new_entry, format_hh_mm, last_entry_on_date, live_end};
 use crate::editor;
 pub(crate) use rtime_core::filter::Facet;
 use rtime_core::filter::{
-    account_summaries, day_summaries, flatten, offered, sync_active, totals, AccountSummary,
-    BillableFilter, DateFilter, DaySummary, Filters, FlatRow,
+    account_summaries, day_summaries, flatten, totals, AccountSummary, BillableFilter, DateFilter,
+    DaySummary, Filters, FlatRow,
 };
 use rtime_core::model::{
-    collect_overlap_warnings, parse_timesheet, sort_timesheet_by_start,
-    EntryId, EntryValidation, TimeEntry, TimesheetFile, timesheet_yaml, validate_timesheet,
-    validation_status_summary,
+    collect_overlap_warnings, has_time_entries, EntryId, EntryValidation, TimeEntry, TimesheetFile,
+    validate_timesheet, validation_status_summary,
 };
-use rtime_core::suggest::DescriptionUse;
+use rtime_core::session::{EntryRef, Session, SessionResult, CHANGED_ON_DISK};
 use crate::tui::theme::Theme;
-use rtime_core::watcher::{file_mtime, FileWatch};
 
 // ---------------------------------------------------------------------------
 // Enums & small types
@@ -86,10 +77,6 @@ pub(crate) enum FilterKind {
 use super::edit::{EditField, EditSession};
 
 struct ReloadContext {
-    filters: Filters,
-    known_tags: Vec<String>,
-    known_projects: Vec<String>,
-    known_accounts: Vec<String>,
     expanded_days: BTreeSet<NaiveDate>,
     selected_date: Option<NaiveDate>,
     selected_entry_index: Option<usize>,
@@ -193,9 +180,13 @@ fn validation_indicator_text(base: &str, total_invalid: usize, visible_invalid: 
 // ---------------------------------------------------------------------------
 
 pub(crate) struct App {
-    pub(crate) file: TimesheetFile,
-    pub(crate) path: PathBuf,
-    pub(crate) filters: Filters,
+    /// The open file, its filters and live tracking. Every change goes
+    /// through it and is saved at once, or refused when someone else changed
+    /// the file since rtime last read or wrote it.
+    pub(crate) session: Session,
+    /// Reload as soon as the file changes on disk (`-w`, toggled with `W`).
+    /// Without it a change is noticed at the next save, which then reloads.
+    pub(crate) watch: bool,
     // UI
     pub(crate) theme: Theme,
     pub(crate) focus: Panel,
@@ -216,52 +207,107 @@ pub(crate) struct App {
     pub(crate) account_summaries: Vec<AccountSummary>,
     pub(crate) validation_issues: Vec<EntryValidation>,
     pub(crate) invalid_entries: HashSet<(NaiveDate, usize)>,
-    // Reference
-    pub(crate) all_tags: Vec<String>,
-    pub(crate) all_projects: Vec<String>,
-    pub(crate) all_accounts: Vec<String>,
-    pub(crate) all_descriptions: Vec<DescriptionUse>,
-    pub(crate) favorites: FavoritesSource,
     // Editing
     pub(crate) edit: Option<EditSession>,
     pub(crate) undo_slot: Option<(NaiveDate, TimeEntry)>,
-    pub(crate) persist_failed: bool,
     pub(crate) message_log: Vec<AppMessage>,
     pub(crate) message_scroll_offset: usize,
     pub(crate) message_scroll_pending: bool,
     pub(crate) messages_panel_width: u16,
     pub(crate) messages_viewport_lines: u16,
     pub(crate) validation_summary: Option<String>,
-    pub(crate) watch: FileWatch,
-    pub(crate) live_entry: Option<EntryId>,
-    pub(crate) last_auto_save: Instant,
 }
 
 impl App {
-    /// Canonical in-memory order: every day sorted by start time. All entry
-    /// references (`live_entry`, `undo_slot`, the edit session) are stored
-    /// as `EntryId`s and resolved to positions on demand, so re-sorting
-    /// never invalidates anything.
-    fn normalize_entry_order(&mut self) {
-        sort_timesheet_by_start(&mut self.file);
+    pub(crate) fn file(&self) -> &TimesheetFile {
+        self.session.file()
     }
 
-    /// Resolve an entry id to its current `(date, index)` position.
+    pub(crate) fn filters(&self) -> &Filters {
+        self.session.filters()
+    }
+
+    pub(crate) fn filters_mut(&mut self) -> &mut Filters {
+        self.session.filters_mut()
+    }
+
+    /// The current time, from the session's clock.
+    pub(crate) fn now(&self) -> NaiveDateTime {
+        self.session.now()
+    }
+
+    pub(crate) fn today(&self) -> NaiveDate {
+        self.now().date()
+    }
+
+    /// The entry being tracked.
+    pub(crate) fn live_id(&self) -> Option<EntryId> {
+        let at = self.session.live()?;
+        self.session.entry(at).ok().map(|e| e.id)
+    }
+
+    /// Resolve an entry id to its current `(date, index)` position. The file
+    /// stays sorted by start time, so positions change; ids do not (until a
+    /// reload).
     pub(crate) fn locate_entry(&self, id: EntryId) -> Option<(NaiveDate, usize)> {
-        for (date, entries) in &self.file.days {
-            if let Some(idx) = entries.iter().position(|e| e.id == id) {
-                return Some((*date, idx));
-            }
+        self.session.find(id).map(|at| (at.date, at.index))
+    }
+
+    /// Where `original`, which an edit form opened on `date`, is now: by id,
+    /// or after a reload (new ids) by its contents. `None` when it was changed
+    /// or deleted outside rtime.
+    pub(crate) fn locate_original(&self, date: NaiveDate, original: &TimeEntry) -> Option<EntryRef> {
+        if let Some(at) = self.session.find(original.id) {
+            return Some(at);
         }
-        None
+        let index = self.file().days.get(&date)?.iter().position(|e| {
+            *e == TimeEntry {
+                id: e.id,
+                ..original.clone()
+            }
+        })?;
+        Some(EntryRef { date, index })
+    }
+
+    /// A new, empty timesheet gets one entry for today to start from.
+    pub(crate) fn seed_if_empty(&mut self) {
+        if has_time_entries(self.file()) {
+            return;
+        }
+        let now = self.now();
+        let entry = default_new_entry(self.file(), now.time());
+        match self.session.save_entry(None, now.date(), entry) {
+            Ok(at) => {
+                self.recompute();
+                self.select_collapsed_entry(at.date, at.index);
+            }
+            Err(e) => self.report_error(e),
+        }
+    }
+
+    /// Show why a change was not saved. When someone else changed the file,
+    /// reload it, so the next try starts from what is on disk.
+    pub(crate) fn report_error(&mut self, err: String) {
+        if err != CHANGED_ON_DISK {
+            self.push_app_message(AppMessageKind::Error, err);
+            return;
+        }
+        match self.reload() {
+            Ok(()) => self.push_app_message(
+                AppMessageKind::Error,
+                "The file was changed outside rtime, so it was reloaded. Make your change again.",
+            ),
+            Err(e) => self.push_app_message(
+                AppMessageKind::Error,
+                format!("The file was changed outside rtime and could not be reloaded: {e}"),
+            ),
+        }
     }
 
     pub(crate) fn recompute(&mut self) {
-        self.normalize_entry_order();
-        let today = Local::now().date_naive();
-
-        let live = self.live_entry.map(|id| (id, Local::now().naive_local()));
-        self.filtered_rows = flatten(&self.file, &self.filters, today, live);
+        let now = self.now();
+        let live = self.live_id().map(|id| (id, now));
+        self.filtered_rows = flatten(self.file(), self.filters(), now.date(), live);
 
         self.rebuild_day_summaries();
         self.rebuild_account_summaries();
@@ -271,7 +317,7 @@ impl App {
     }
 
     fn update_validation(&mut self) {
-        let issues = validate_timesheet(&self.file);
+        let issues = validate_timesheet(self.file());
         let changed = issues != self.validation_issues;
         self.validation_issues = issues;
         self.invalid_entries = self
@@ -295,7 +341,7 @@ impl App {
         // session messages remain at the top where offset-0 shows them.
         self.message_log
             .retain(|m| m.kind != AppMessageKind::Validation);
-        let warnings = collect_overlap_warnings(&self.file);
+        let warnings = collect_overlap_warnings(self.file());
         for text in warnings {
             self.message_log.push(AppMessage {
                 kind: AppMessageKind::Validation,
@@ -521,7 +567,7 @@ impl App {
 
     pub(crate) fn start_edit_by_index(&mut self, date: NaiveDate, entry_index: usize) {
         let Some(entry) = self
-            .file
+            .file()
             .days
             .get(&date)
             .and_then(|entries| entries.get(entry_index))
@@ -548,47 +594,47 @@ impl App {
     }
 
     pub(crate) fn delete_entry_by_index(&mut self, date: NaiveDate, entry_index: usize) {
-        let Some(entries) = self.file.days.get(&date) else {
+        let at = EntryRef { date, index: entry_index };
+        let Ok(entry) = self.session.entry(at) else {
             return;
         };
-        if entry_index >= entries.len() {
+        let mut removed = entry.clone();
+        // A live entry has no end in memory; brought back, it is no longer
+        // tracked, so it keeps the end it has now.
+        if self.session.live() == Some(at) {
+            removed.end_time = Some(format_hh_mm(live_end(date, self.now())));
+        }
+        if let Err(e) = self.session.delete_entry(at) {
+            self.report_error(e);
             return;
         }
-        let removed = entries[entry_index].clone();
-        if self.live_entry == Some(removed.id) {
-            self.live_entry = None;
-        }
         self.undo_slot = Some((date, removed));
-
-        if let Some(entries) = self.file.days.get_mut(&date) {
-            entries.remove(entry_index);
-            if entries.is_empty() {
-                self.file.days.remove(&date);
-                self.expanded_days.remove(&date);
-            }
+        if !self.file().days.contains_key(&date) {
+            self.expanded_days.remove(&date);
         }
         self.edit = None;
-        self.refresh_metadata();
         self.recompute();
         self.clamp_selections();
-        self.persist_and_report();
     }
 
     pub(crate) fn undo_delete(&mut self) {
         let Some((date, entry)) = self.undo_slot.take() else {
             return;
         };
-        let id = entry.id;
-        self.file.days.entry(date).or_default().push(entry);
-        self.expanded_days.insert(date);
-        self.refresh_metadata();
-        self.recompute();
-        if let Some((date, entry_index)) = self.locate_entry(id) {
-            self.select_collapsed_entry(date, entry_index);
-        }
-        self.persist_and_report();
-        if !self.persist_failed {
-            self.push_app_message(AppMessageKind::Info, "Restored deleted entry");
+        match self.session.save_entry(None, date, entry.clone()) {
+            Ok(at) => {
+                self.recompute();
+                self.select_collapsed_entry(at.date, at.index);
+                self.push_app_message(AppMessageKind::Info, "Restored deleted entry");
+            }
+            Err(e) => {
+                // After a reload the entry may exist again; only keep it for
+                // another try when the file did not change.
+                if e != CHANGED_ON_DISK {
+                    self.undo_slot = Some((date, entry));
+                }
+                self.report_error(e);
+            }
         }
     }
 
@@ -600,21 +646,12 @@ impl App {
     // -- Facets (accounts, projects, tags) ------------------------------------
 
     pub(crate) fn facet_active(&self, facet: Facet) -> &BTreeSet<String> {
-        self.filters.active(facet)
+        self.filters().active(facet)
     }
 
-
-    fn facet_all(&self, facet: Facet) -> &[String] {
-        match facet {
-            Facet::Account => &self.all_accounts,
-            Facet::Project => &self.all_projects,
-            Facet::Tag => &self.all_tags,
-        }
-    }
-
-    /// The values the sidebar offers for `facet` (see [`offered`]).
+    /// The values the sidebar offers for `facet` (see [`Session::offered`]).
     pub(crate) fn facet_names(&self, facet: Facet) -> Vec<String> {
-        offered(facet, self.facet_all(facet), &self.file)
+        self.session.offered(facet)
     }
 
     /// How `facet` narrows the view: `None` when every value is shown, the value
@@ -622,7 +659,7 @@ impl App {
     fn facet_restriction(&self, facet: Facet) -> Option<String> {
         let names = self.facet_names(facet);
         let active = self.facet_active(facet);
-        let count = self.filters.active_count(facet, &names);
+        let count = self.filters().active_count(facet, &names);
         if count == names.len() {
             return None;
         }
@@ -637,18 +674,19 @@ impl App {
 
     pub(crate) fn build_filter_items(&self) -> Vec<FilterItem> {
         let mut items = Vec::new();
+        let filters = self.filters();
 
         items.push(FilterItem::label(
             " Date Range",
-            self.filters.date != DateFilter::All,
+            filters.date != DateFilter::All,
         ));
         for (df, label) in [
             (DateFilter::All, "All".to_string()),
-            (DateFilter::Month, self.filters.month_label()),
-            (DateFilter::Week, self.filters.week_label()),
+            (DateFilter::Month, filters.month_label()),
+            (DateFilter::Week, filters.week_label()),
             (DateFilter::Today, "Today".to_string()),
         ] {
-            let marker = if self.filters.date == df { "◉" } else { "○" };
+            let marker = if filters.date == df { "◉" } else { "○" };
             items.push(FilterItem::option(
                 format!("  {marker} {label}"),
                 FilterKind::DateRadio(df),
@@ -658,14 +696,14 @@ impl App {
         items.push(FilterItem::label("", false));
         items.push(FilterItem::label(
             " Billable",
-            self.filters.billable != BillableFilter::All,
+            filters.billable != BillableFilter::All,
         ));
         for (bf, label) in [
             (BillableFilter::All, "All"),
             (BillableFilter::Billable, "Billable"),
             (BillableFilter::NonBillable, "Non-billable"),
         ] {
-            let marker = if self.filters.billable == bf { "◉" } else { "○" };
+            let marker = if filters.billable == bf { "◉" } else { "○" };
             items.push(FilterItem::option(
                 format!("  {marker} {label}"),
                 FilterKind::BillableRadio(bf),
@@ -675,7 +713,7 @@ impl App {
         for facet in Facet::ALL {
             let names = self.facet_names(facet);
             let active = self.facet_active(facet);
-            let count = self.filters.active_count(facet, &names);
+            let count = filters.active_count(facet, &names);
             let restricting = count < names.len();
             let heading = if restricting {
                 format!(" {} {count}/{}", facet.title(), names.len())
@@ -717,7 +755,7 @@ impl App {
         if let Some(FilterKind::DateRadio(df @ (DateFilter::Month | DateFilter::Week))) =
             self.current_filter_kind()
         {
-            self.filters.date = df;
+            self.filters_mut().date = df;
             self.step_period(delta);
         }
     }
@@ -726,11 +764,12 @@ impl App {
         let Some(kind) = self.current_filter_kind() else {
             return;
         };
+        let filters = self.filters_mut();
         match kind {
             FilterKind::Label => return,
-            FilterKind::DateRadio(df) => self.filters.date = df,
-            FilterKind::BillableRadio(bf) => self.filters.billable = bf,
-            FilterKind::Value(facet, name) => self.filters.toggle(facet, &name),
+            FilterKind::DateRadio(df) => filters.date = df,
+            FilterKind::BillableRadio(bf) => filters.billable = bf,
+            FilterKind::Value(facet, name) => filters.toggle(facet, &name),
         }
         self.recompute();
     }
@@ -747,7 +786,7 @@ impl App {
     /// the only active value, re-enable the whole section instead.
     pub(crate) fn isolate_value(&mut self, facet: Facet, name: String) {
         let names = self.facet_names(facet);
-        self.filters.isolate(facet, &name, &names);
+        self.filters_mut().isolate(facet, &name, &names);
         self.recompute();
     }
 
@@ -792,7 +831,7 @@ impl App {
         let Some(account) = self.selected_account() else {
             return;
         };
-        self.filters.accounts = BTreeSet::from([account]);
+        self.filters_mut().accounts = BTreeSet::from([account]);
         self.group_by_account = false;
         self.recompute();
         self.collapsed_table_state
@@ -812,27 +851,13 @@ impl App {
 
     /// Clear every filter: all dates, billable and non-billable, every value.
     pub(crate) fn reset_filters(&mut self) {
-        self.filters.reset(&self.all_accounts, &self.all_projects, &self.all_tags);
+        self.session.reset_filters();
         self.recompute();
-    }
-
-    pub(crate) fn refresh_metadata(&mut self) {
-        let (all_tags, all_projects, all_accounts, all_descriptions) =
-            collect_entry_metadata(&self.file);
-        // Only auto-enable names that are brand-new; preserve the user's filter
-        // choices, and drop active names that no longer exist.
-        sync_active(&mut self.filters.tags, &self.all_tags, &all_tags);
-        sync_active(&mut self.filters.projects, &self.all_projects, &all_projects);
-        sync_active(&mut self.filters.accounts, &self.all_accounts, &all_accounts);
-        self.all_tags = all_tags;
-        self.all_projects = all_projects;
-        self.all_accounts = all_accounts;
-        self.all_descriptions = all_descriptions;
     }
 
     /// Re-read the favorites file so edits to it apply without a restart.
     pub(crate) fn refresh_favorites(&mut self) {
-        if let Some(msg) = self.favorites.refresh() {
+        if let Some(msg) = self.session.refresh_favorites() {
             self.push_app_message(AppMessageKind::Warning, msg);
         }
     }
@@ -859,7 +884,6 @@ impl App {
             }
             session.discard(self);
         }
-        self.maybe_retry_auto_reload();
     }
 
     pub(crate) fn save_edit(&mut self) {
@@ -869,7 +893,6 @@ impl App {
         match session.save(self) {
             Ok(()) => {
                 self.push_app_message(AppMessageKind::Info, "Entry saved");
-                self.persist_failed = false;
             }
             Err(err) => {
                 self.push_app_message(AppMessageKind::Error, err);
@@ -889,56 +912,13 @@ impl App {
         self.edit = Some(session);
     }
 
-    /// Write-through save. If an external change is pending (reload is
-    /// deferred while the form is open), the in-app mutation wins: skipping
-    /// the write here would let the deferred reload silently drop the user's
-    /// change, so we overwrite and warn instead.
-    pub(crate) fn persist(&mut self) -> io::Result<()> {
-        if self.watch.has_unacknowledged_change() {
-            self.push_app_message(
-                AppMessageKind::Warning,
-                "Disk changed externally — overwritten by in-app change",
-            );
+    /// `s`: write the file as it is now (a live entry ending now). Every change
+    /// is saved on its own already, so this only refreshes the live end.
+    pub(crate) fn save(&mut self) {
+        match self.session.save() {
+            Ok(()) => self.push_app_message(AppMessageKind::Info, "Saved"),
+            Err(e) => self.report_error(e),
         }
-        self.save_to_disk()
-    }
-
-    /// Persist and surface failures in the message log; sets `persist_failed`
-    /// so the summary bar shows `!` and quitting is blocked until a manual save.
-    pub(crate) fn persist_and_report(&mut self) {
-        if let Err(e) = self.persist() {
-            self.push_app_message(AppMessageKind::Error, format!("Save failed: {e}"));
-            self.persist_failed = true;
-        }
-    }
-
-    pub(crate) fn save(&mut self) -> io::Result<()> {
-        self.save_to_disk()
-    }
-
-    fn save_to_disk(&mut self) -> io::Result<()> {
-        self.write_file()?;
-        self.persist_failed = false;
-        self.recompute();
-        Ok(())
-    }
-
-    /// Write the file and tell the watcher which contents are ours.
-    fn write_file(&mut self) -> io::Result<()> {
-        // The live entry is materialized with a concrete end time on disk
-        // only; write it before the save and restore the open-ended state
-        // after. Both target the entry by id, so the sort inside
-        // `timesheet_yaml` cannot redirect the restore.
-        self.write_live_end_time();
-        let result = timesheet_yaml(&mut self.file)
-            .and_then(|yaml| std::fs::write(&self.path, &yaml).map(|()| yaml));
-        // Always restore the open-ended state in memory, even if the write
-        // failed, so the live entry never lingers with a stale end time.
-        self.restore_live_end_none();
-        let yaml = result?;
-        // A write by someone else right after ours is still reported.
-        self.watch.note_own_write(&self.path, &yaml);
-        Ok(())
     }
 
     fn clone_source_for_new_entry(&self, date: NaiveDate) -> TimeEntry {
@@ -947,7 +927,7 @@ impl App {
         {
             let row = &self.filtered_rows[*ri];
             if let Some(entry) = self
-                .file
+                .file()
                 .days
                 .get(&row.date)
                 .and_then(|e| e.get(row.entry_index))
@@ -955,138 +935,55 @@ impl App {
                 return entry.clone();
             }
         }
-        last_entry_on_date(&self.file, date)
+        last_entry_on_date(self.file(), date)
             .or_else(|| {
-                self.file
+                self.file()
                     .days
                     .values()
                     .next_back()
                     .and_then(|v| v.last())
                     .cloned()
             })
-            .unwrap_or_else(|| default_new_entry(&self.file, Local::now().time()))
+            .unwrap_or_else(|| default_new_entry(self.file(), self.now().time()))
     }
 
+    /// `n`: open the form for a new entry on `date`, prefilled from the
+    /// selected entry. Nothing is saved until the form is.
     pub(crate) fn add_entry_and_start_edit(&mut self, date: NaiveDate) {
-        let now = Local::now().time();
         let source = self.clone_source_for_new_entry(date);
-        let entry = clone_entry_for_new(&source, now, false);
-        self.file.days.entry(date).or_default().push(entry.clone());
-        self.refresh_metadata();
-        self.recompute();
-
-        if let Some((date, entry_index)) = self.locate_entry(entry.id) {
-            self.select_collapsed_entry(date, entry_index);
-        }
-
-        let (session, warn) = EditSession::new_create(self, date, entry, EditField::Project);
-        if let Some(msg) = warn {
-            self.push_app_message(AppMessageKind::Warning, msg);
-        }
-        self.edit = Some(session);
+        let entry = clone_entry_for_new(&source, self.now().time(), false);
+        self.open_create_form(date, entry, false);
     }
 
+    /// `p`: stop the live entry (saved right away) and open the form for the
+    /// next one, which is tracked from now on once the form is saved.
     pub(crate) fn switch_project(&mut self) {
-        let now = Local::now().time();
-        let (date, source) = if let Some(live_id) = self.live_entry {
-            self.write_live_end_time();
-            self.live_entry = None;
-            let source = self
-                .locate_entry(live_id)
-                .and_then(|(d, i)| self.file.days.get(&d).and_then(|e| e.get(i)))
-                .cloned()
-                .unwrap_or_else(|| default_new_entry(&self.file, now));
-            self.persist_and_report();
-            // The new live entry starts now, so it belongs to today even if
-            // the previous live entry was started on an earlier day.
-            (Local::now().date_naive(), source)
-        } else {
-            let date = self
-                .selected_day()
-                .unwrap_or_else(|| Local::now().date_naive());
-            (date, self.clone_source_for_new_entry(date))
-        };
-
-        let mut entry = clone_entry_for_new(&source, now, true);
-        // The new entry is about different work, so the old project and
-        // description would almost always be wrong.
-        entry.project.clear();
-        entry.description.clear();
-        self.file.days.entry(date).or_default().push(entry.clone());
-        self.live_entry = Some(entry.id);
-        self.refresh_metadata();
-        self.recompute();
-        if let Some((date, entry_index)) = self.locate_entry(entry.id) {
-            self.select_collapsed_entry(date, entry_index);
+        match self.session.switch_project() {
+            Ok((date, entry)) => {
+                self.recompute();
+                self.open_create_form(date, entry, true);
+            }
+            Err(e) => self.report_error(e),
         }
-        let (session, warn) = EditSession::new_create(self, date, entry, EditField::Project);
+    }
+
+    fn open_create_form(&mut self, date: NaiveDate, entry: TimeEntry, live: bool) {
+        let (session, warn) = EditSession::new_create(self, date, entry, EditField::Project, live);
         if let Some(msg) = warn {
             self.push_app_message(AppMessageKind::Warning, msg);
         }
         self.edit = Some(session);
-    }
-
-    /// Remove an entry wherever it currently lives. Clears live tracking if
-    /// it pointed at the removed entry.
-    pub(crate) fn remove_entry_by_id(&mut self, id: EntryId) {
-        let Some((date, entry_index)) = self.locate_entry(id) else {
-            return;
-        };
-        if let Some(entries) = self.file.days.get_mut(&date) {
-            entries.remove(entry_index);
-            if entries.is_empty() {
-                self.file.days.remove(&date);
-                self.expanded_days.remove(&date);
-            }
-        }
-        if self.live_entry == Some(id) {
-            self.live_entry = None;
-        }
-    }
-
-    /// Move an entry to another day. Identity (and therefore live tracking
-    /// and any open edit session) travels with it.
-    pub(crate) fn move_entry(&mut self, id: EntryId, to: NaiveDate) {
-        let Some((from, entry_index)) = self.locate_entry(id) else {
-            return;
-        };
-        if from == to {
-            return;
-        }
-        let entry = self
-            .file
-            .days
-            .get_mut(&from)
-            .map(|v| v.remove(entry_index));
-        if self
-            .file
-            .days
-            .get(&from)
-            .is_some_and(|v| v.is_empty())
-        {
-            self.file.days.remove(&from);
-            self.expanded_days.remove(&from);
-        }
-        if let Some(entry) = entry {
-            self.file.days.entry(to).or_default().push(entry);
-        }
-        self.refresh_metadata();
-        self.recompute();
-    }
-
-    pub(crate) fn clear_live_entry(&mut self) {
-        self.live_entry = None;
     }
 
     // -- Date range and billable shortcuts -----------------------------------
 
     pub(crate) fn set_month_filter(&mut self, date: NaiveDate) {
-        self.filters.set_month(date);
+        self.filters_mut().set_month(date);
         self.recompute();
     }
 
     pub(crate) fn set_week_filter(&mut self, date: NaiveDate) {
-        self.filters.set_week(date);
+        self.filters_mut().set_week(date);
         self.recompute();
     }
 
@@ -1094,14 +991,15 @@ impl App {
     /// steppable range active (All, Today) this switches to the month filter
     /// and steps from the remembered month.
     pub(crate) fn step_period(&mut self, delta: i32) {
-        self.filters.step_period(delta);
+        self.filters_mut().step_period(delta);
         self.recompute();
     }
 
     /// Cycle billable visibility: all → billable only → non-billable only → all.
     /// The filter badge shows the result, so no message is logged.
     pub(crate) fn cycle_billable(&mut self) {
-        self.filters.billable = match self.filters.billable {
+        let filters = self.filters_mut();
+        filters.billable = match filters.billable {
             BillableFilter::All => BillableFilter::Billable,
             BillableFilter::Billable => BillableFilter::NonBillable,
             BillableFilter::NonBillable => BillableFilter::All,
@@ -1115,13 +1013,14 @@ impl App {
     /// `Sep 2026 · billable · ACME`, or `None` when nothing is filtered.
     pub(crate) fn filter_summary(&self) -> Option<String> {
         let mut parts = Vec::new();
-        match self.filters.date {
+        let filters = self.filters();
+        match filters.date {
             DateFilter::All => {}
-            DateFilter::Month => parts.push(self.filters.month_label()),
-            DateFilter::Week => parts.push(self.filters.week_number_label()),
+            DateFilter::Month => parts.push(filters.month_label()),
+            DateFilter::Week => parts.push(filters.week_number_label()),
             DateFilter::Today => parts.push("Today".to_string()),
         }
-        match self.filters.billable {
+        match filters.billable {
             BillableFilter::All => {}
             BillableFilter::Billable => parts.push("billable".to_string()),
             BillableFilter::NonBillable => parts.push("non-billable".to_string()),
@@ -1141,7 +1040,7 @@ impl App {
 
     /// Number of entries in the file that the current filters hide.
     pub(crate) fn hidden_entry_count(&self) -> usize {
-        let total: usize = self.file.days.values().map(Vec::len).sum();
+        let total: usize = self.file().days.values().map(Vec::len).sum();
         total.saturating_sub(self.filtered_rows.len())
     }
 
@@ -1172,10 +1071,6 @@ impl App {
         selected_entry_index: Option<usize>,
     ) -> ReloadContext {
         ReloadContext {
-            filters: self.filters.clone(),
-            known_tags: self.all_tags.clone(),
-            known_projects: self.all_projects.clone(),
-            known_accounts: self.all_accounts.clone(),
             expanded_days: self.expanded_days.clone(),
             selected_date,
             selected_entry_index,
@@ -1183,236 +1078,113 @@ impl App {
     }
 
     fn restore_reload_context(&mut self, ctx: ReloadContext) {
-        self.filters.date = ctx.filters.date;
-        self.filters.month = ctx.filters.month;
-        self.filters.week = ctx.filters.week;
-        self.filters.billable = ctx.filters.billable;
-
-        // Keep the user's choices; names new since the snapshot start active.
-        self.filters.tags = ctx.filters.tags;
-        sync_active(&mut self.filters.tags, &ctx.known_tags, &self.all_tags);
-        self.filters.projects = ctx.filters.projects;
-        sync_active(&mut self.filters.projects, &ctx.known_projects, &self.all_projects);
-        self.filters.accounts = ctx.filters.accounts;
-        sync_active(&mut self.filters.accounts, &ctx.known_accounts, &self.all_accounts);
-
         self.expanded_days = ctx
             .expanded_days
             .into_iter()
-            .filter(|date| self.file.days.contains_key(date))
+            .filter(|date| self.session.file().days.contains_key(date))
             .collect();
 
         self.recompute();
         self.restore_selection(ctx.selected_date, ctx.selected_entry_index);
     }
 
-    fn reload(&mut self) -> io::Result<()> {
+    /// Read the file again. Filters, open days, the selection and an open
+    /// form stay; so does live tracking unless someone changed that entry.
+    pub(crate) fn reload(&mut self) -> SessionResult<()> {
         let ctx = self.snapshot_reload_context();
-        // The mtime from before the read: a write after it is still reported.
-        let mtime = file_mtime(&self.path);
-        let contents = std::fs::read_to_string(&self.path)?;
-        let file = parse_timesheet(&contents)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        self.file = file;
-        sort_timesheet_by_start(&mut self.file);
-
-        let (all_tags, all_projects, all_accounts, all_descriptions) =
-            collect_entry_metadata(&self.file);
-        self.all_tags = all_tags;
-        self.all_projects = all_projects;
-        self.all_accounts = all_accounts;
-        self.all_descriptions = all_descriptions;
-
-        self.edit = None;
-        self.live_entry = None;
+        let live_before = self.session.live().and_then(|at| self.session.entry(at).ok().cloned());
+        self.session.reload()?;
         self.undo_slot = None;
-        self.persist_failed = false;
         self.restore_reload_context(ctx);
-        self.watch.note_mtime(mtime);
+        if let Some(before) = live_before {
+            self.report_live_after_reload(&before);
+        }
         Ok(())
     }
 
-    pub(crate) fn try_auto_reload(&mut self) {
-        if self.edit.is_some() {
-            return;
+    /// Tell what a reload did to live tracking, which otherwise goes unnoticed.
+    fn report_live_after_reload(&mut self, before: &TimeEntry) {
+        let after = self.session.live().and_then(|at| self.session.entry(at).ok().cloned());
+        match after {
+            None => self.push_app_message(
+                AppMessageKind::Warning,
+                "Live tracking ended: the tracked entry was deleted, moved to another day \
+                 or changed beyond recognition outside rtime.",
+            ),
+            Some(after) if after != (TimeEntry { id: after.id, ..before.clone() }) => self.push_app_message(
+                AppMessageKind::Info,
+                "The tracked entry was changed outside rtime; live tracking continues with the changes.",
+            ),
+            Some(_) => {}
         }
+    }
+
+    pub(crate) fn try_auto_reload(&mut self) {
         match self.reload() {
             Ok(()) => self.push_app_message(AppMessageKind::Info, "Reloaded from disk"),
             Err(e) => self.push_app_message(AppMessageKind::Error, format!("Reload failed: {e}")),
         }
     }
 
-    pub(crate) fn maybe_retry_auto_reload(&mut self) {
-        if self.watch.has_unacknowledged_change() && self.edit.is_none() {
-            self.try_auto_reload();
-        }
-    }
-
     pub(crate) fn toggle_watch(&mut self) {
-        let enabled = !self.watch.enabled();
-        self.watch.set_enabled(enabled);
+        self.watch = !self.watch;
         self.push_app_message(
             AppMessageKind::Info,
-            if enabled { "Watch on" } else { "Watch off" },
+            if self.watch { "Watch on" } else { "Watch off" },
         );
     }
 
     pub(crate) fn is_live_entry(&self, date: NaiveDate, entry_index: usize) -> bool {
-        let Some(live_id) = self.live_entry else {
-            return false;
-        };
-        self.file
-            .days
-            .get(&date)
-            .and_then(|entries| entries.get(entry_index))
-            .is_some_and(|entry| entry.id == live_id)
+        self.session.live() == Some(EntryRef { date, index: entry_index })
     }
 
+    /// `L`: stop tracking the live entry, or track this one from now on.
+    /// Today's newest entry continues itself; any other gets a copy for today
+    /// (see [`Session::start_live`]).
     pub(crate) fn toggle_live_tracking(&mut self, date: NaiveDate, entry_index: usize) {
-        if self.is_live_entry(date, entry_index) {
-            self.stop_live_tracking();
+        let at = EntryRef { date, index: entry_index };
+        if self.session.live() == Some(at) {
+            match self.session.stop_live() {
+                Ok(()) => self.push_app_message(AppMessageKind::Info, "Live tracking off"),
+                Err(e) => self.report_error(e),
+            }
+            self.recompute();
             return;
         }
-        if self.live_entry.is_some() {
-            self.stop_live_tracking();
-        }
-        if resumes_in_place(&self.file, date, entry_index, Local::now().naive_local()) {
-            self.start_live_tracking(date, entry_index);
-        } else {
-            self.start_live_copy(date, entry_index);
+        let Ok(source) = self.session.entry(at).map(|e| e.id) else {
+            return;
+        };
+        match self.session.start_live(at) {
+            Ok(live) => {
+                let in_place = self.session.entry(live).is_ok_and(|e| e.id == source);
+                self.push_app_message(
+                    AppMessageKind::Info,
+                    if in_place { "Live tracking on" } else { "Live tracking on a copy for today" },
+                );
+                self.recompute();
+                self.select_collapsed_entry(live.date, live.index);
+            }
+            Err(e) => self.report_error(e),
         }
     }
 
-    /// Live tracking on an entry that is not today's newest: track a copy of
-    /// it for today, starting now, so the past entry keeps its times.
-    fn start_live_copy(&mut self, date: NaiveDate, entry_index: usize) {
-        let Some(source) = self.file.days.get(&date).and_then(|e| e.get(entry_index)).cloned() else {
-            return;
-        };
-        let now = Local::now();
-        let entry = clone_entry_for_new(&source, now.time(), true);
-        let id = entry.id;
-        self.file.days.entry(now.date_naive()).or_default().push(entry);
-        self.live_entry = Some(id);
-        self.last_auto_save = Instant::now();
-        self.push_app_message(AppMessageKind::Info, "Live tracking on a copy for today");
-        self.persist_and_report();
-        self.refresh_metadata();
-        self.recompute();
-        if let Some((date, entry_index)) = self.locate_entry(id) {
-            self.select_collapsed_entry(date, entry_index);
-        }
-    }
-
-    fn start_live_tracking(&mut self, date: NaiveDate, entry_index: usize) {
-        let Some(entries) = self.file.days.get_mut(&date) else {
-            return;
-        };
-        let Some(entry) = entries.get_mut(entry_index) else {
-            return;
-        };
-        entry.end_time = None;
-        self.live_entry = Some(entry.id);
-        self.last_auto_save = Instant::now();
-        self.recompute();
-        self.push_app_message(AppMessageKind::Info, "Live tracking on");
-        self.persist_and_report();
-    }
-
-    fn stop_live_tracking(&mut self) {
-        if self.live_entry.is_none() {
-            return;
-        }
-        self.write_live_end_time();
-        self.live_entry = None;
-        self.recompute();
-        self.push_app_message(AppMessageKind::Info, "Live tracking off");
-        self.persist_and_report();
-    }
-
-    /// Give the live entry a concrete end time: the current clock, or 23:59
-    /// if it is on an earlier day.
-    fn write_live_end_time(&mut self) {
-        let Some(live_id) = self.live_entry else {
-            return;
-        };
-        let now = Local::now().naive_local();
-        if let Some((date, entry_index)) = self.locate_entry(live_id)
-            && let Some(entries) = self.file.days.get_mut(&date)
-            && let Some(entry) = entries.get_mut(entry_index)
-        {
-            entry.end_time = Some(format_hh_mm(live_end(date, now)));
-        }
-    }
-
-    /// After midnight: end the live entry at 23:59 on its day and track a copy
-    /// of it on `now`'s day from 00:00 (only one copy, however many days
-    /// passed). Returns whether it split.
-    pub(crate) fn split_live_at_midnight(&mut self, now: NaiveDateTime) -> bool {
-        let Some(live_id) = self.live_entry else {
-            return false;
-        };
-        let Some((date, entry_index)) = self.locate_entry(live_id) else {
-            return false;
-        };
-        if date >= now.date() {
-            return false;
-        }
-        let Some(entry) = self.file.days.get_mut(&date).and_then(|e| e.get_mut(entry_index)) else {
-            return false;
-        };
-        entry.end_time = Some(format_hh_mm(live_end(date, now)));
-        let next = live_continuation(entry);
-        self.live_entry = Some(next.id);
-        self.file.days.entry(now.date()).or_default().push(next);
-        self.last_auto_save = Instant::now();
-        self.push_app_message(AppMessageKind::Info, "Live tracking continues on today from 00:00");
-        self.persist_and_report();
-        self.refresh_metadata();
-        self.recompute();
-        true
-    }
-
-    /// Re-open the live entry after a save materialized its end time.
-    fn restore_live_end_none(&mut self) {
-        let Some(live_id) = self.live_entry else {
-            return;
-        };
-        if let Some((date, entry_index)) = self.locate_entry(live_id)
-            && let Some(entries) = self.file.days.get_mut(&date)
-            && let Some(entry) = entries.get_mut(entry_index)
-        {
-            entry.end_time = None;
-        }
-    }
-
+    /// Called while no key is pressed: saves the live entry every minute and
+    /// moves it onto the new day after midnight ([`Session::tick`]).
     pub(crate) fn tick_live(&mut self) {
-        if self.edit.is_some() {
+        let Some(before) = self.session.live() else {
             return;
-        }
-        if self.live_entry.is_none() {
-            return;
-        }
-        if self.split_live_at_midnight(Local::now().naive_local()) {
-            return;
+        };
+        match self.session.tick() {
+            Ok(true) if before.date < self.today() => self.push_app_message(
+                AppMessageKind::Info,
+                "Live tracking continues on today from 00:00",
+            ),
+            Ok(_) => {}
+            // Nothing of the user's was refused: pick up the other change.
+            Err(e) if e == CHANGED_ON_DISK => self.try_auto_reload(),
+            Err(e) => self.report_error(e),
         }
         self.recompute();
-    }
-
-    pub(crate) fn maybe_auto_save(&mut self) {
-        // Don't flush while the form is open: a creation draft (e.g. from `p`)
-        // sits in the file with placeholder values until the user saves.
-        if self.edit.is_some() {
-            return;
-        }
-        if self.live_entry.is_none() {
-            return;
-        }
-        if self.last_auto_save.elapsed() < Duration::from_secs(60) {
-            return;
-        }
-        let _ = self.write_file();
-        self.last_auto_save = Instant::now();
     }
 
     fn restore_selection(
@@ -1462,7 +1234,7 @@ impl App {
 
     fn selected_entry_line(&self) -> Option<usize> {
         let (date, entry_index) = self.selected_file_entry()?;
-        editor::entry_line_on_disk(&self.path, date, entry_index)
+        editor::entry_line_on_disk(self.session.path(), date, entry_index)
     }
 
     fn selected_file_entry(&self) -> Option<(NaiveDate, usize)> {
@@ -1484,17 +1256,108 @@ impl App {
         ratatui::restore();
         // Let the terminal fully leave the alternate screen before launching a GUI editor.
         std::thread::sleep(std::time::Duration::from_millis(250));
-        let result = editor::spawn_editor(&self.path, line);
+        let path = self.session.path().to_path_buf();
+        let result = editor::spawn_editor(&path, line);
         std::thread::sleep(std::time::Duration::from_millis(100));
         *terminal = ratatui::init();
 
         match result {
-            Ok(()) => match self.reload() {
-                Ok(()) => self.push_app_message(AppMessageKind::Info, "Reloaded from disk"),
-                Err(e) => self.push_app_message(AppMessageKind::Error, format!("Reload failed: {e}")),
-            },
+            Ok(()) => self.try_auto_reload(),
             Err(e) => self.push_app_message(AppMessageKind::Error, format!("Editor failed: {e}")),
         }
+    }
+}
+
+/// Apps on a private temp file, with a clock that stands still.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use chrono::{NaiveDate, NaiveDateTime};
+
+    use rtime_core::model::{timesheet_yaml, TimeEntry, TimesheetFile};
+    use rtime_core::session::Session;
+
+    use super::App;
+    use crate::tui::ThemeMode;
+
+    /// The day most tests use.
+    pub(crate) const DATE: NaiveDate = match NaiveDate::from_ymd_opt(2026, 6, 24) {
+        Some(d) => d,
+        None => panic!("invalid test date"),
+    };
+
+    /// "Now" in the tests: noon on [`DATE`].
+    pub(crate) fn test_now() -> NaiveDateTime {
+        DATE.and_hms_opt(12, 0, 0).unwrap()
+    }
+
+    /// A file of its own for every app, so tests can run in parallel.
+    pub(crate) fn temp_path() -> std::path::PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("rtime-tui-tests-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(format!("{}.yaml", NEXT.fetch_add(1, Ordering::Relaxed)))
+    }
+
+    /// An app on a file with `days`, at `now`.
+    pub(crate) fn app_at(days: Vec<(NaiveDate, Vec<TimeEntry>)>, now: NaiveDateTime) -> App {
+        let mut file = TimesheetFile {
+            days: days.into_iter().collect(),
+        };
+        let path = temp_path();
+        std::fs::write(&path, timesheet_yaml(&mut file).unwrap()).unwrap();
+        let session = Session::open(path, Box::new(move || now)).unwrap();
+        App::new(session, false, ThemeMode::default())
+    }
+
+    /// A clock a test can move.
+    pub(crate) type TestClock = std::sync::Arc<std::sync::Mutex<NaiveDateTime>>;
+
+    /// An app on a file with `days` and a clock starting at `now`.
+    pub(crate) fn app_with_clock(days: Vec<(NaiveDate, Vec<TimeEntry>)>, now: NaiveDateTime) -> (App, TestClock) {
+        let mut file = TimesheetFile {
+            days: days.into_iter().collect(),
+        };
+        let path = temp_path();
+        std::fs::write(&path, timesheet_yaml(&mut file).unwrap()).unwrap();
+        let clock: TestClock = std::sync::Arc::new(std::sync::Mutex::new(now));
+        let shared = clock.clone();
+        let session = Session::open(path, Box::new(move || *shared.lock().unwrap())).unwrap();
+        (App::new(session, false, ThemeMode::default()), clock)
+    }
+
+    /// Change the file the way another program would.
+    pub(crate) fn edit_on_disk(app: &App, change: impl FnOnce(&mut TimesheetFile)) {
+        let mut file = on_disk(app);
+        change(&mut file);
+        std::fs::write(app.session.path(), timesheet_yaml(&mut file).unwrap()).unwrap();
+    }
+
+    /// An app on a file with `days`, at [`test_now`].
+    pub(crate) fn app_with_days(days: Vec<(NaiveDate, Vec<TimeEntry>)>) -> App {
+        app_at(days, test_now())
+    }
+
+    /// An app on a file with `entries` on [`DATE`].
+    pub(crate) fn app_with_day(entries: Vec<TimeEntry>) -> App {
+        app_with_days(vec![(DATE, entries)])
+    }
+
+    /// An app on an empty file.
+    pub(crate) fn empty_app() -> App {
+        app_with_days(Vec::new())
+    }
+
+    /// Add `entry` on `date` the way the app saves it.
+    pub(crate) fn add(app: &mut App, date: NaiveDate, entry: TimeEntry) {
+        app.session.save_entry(None, date, entry).unwrap();
+        app.recompute();
+    }
+
+    /// The file as written to disk.
+    pub(crate) fn on_disk(app: &App) -> TimesheetFile {
+        rtime_core::model::parse_timesheet(&std::fs::read_to_string(app.session.path()).unwrap()).unwrap()
     }
 }
 
@@ -1579,94 +1442,52 @@ mod creation_flow_tests {
 
     use chrono::{NaiveDate, Timelike};
 
-    use rtime_core::edit::last_entry_defaults;
-    use rtime_core::model::{TimeEntry, TimesheetFile};
+    use rtime_core::model::TimeEntry;
     use crate::tui::edit::widgets::FieldWidget;
 
+    use super::test_support::{add, app_with_days, empty_app, on_disk, test_now, DATE};
     use super::*;
 
-    fn test_app() -> App {
-        App {
-            file: TimesheetFile {
-                days: Default::default(),
-            },
-            path: std::env::temp_dir().join("rtime_tui_test.yaml"),
-            filters: Filters::new(chrono::NaiveDate::default(), &[], &[], &[]),
-            theme: Theme::default(),
-            focus: Panel::Entries,
-            filter_cursor: 0,
-            show_help: false,
-            collapsed_table_state: TableState::default(),
-            expanded_days: BTreeSet::new(),
-            newest_first: true,
-            group_by_account: false,
-            account_table_state: TableState::default(),
-            filtered_rows: Vec::new(),
-            day_summaries: Vec::new(),
-            display_rows: Vec::new(),
-            account_summaries: Vec::new(),
-            validation_issues: Vec::new(),
-            invalid_entries: HashSet::new(),
-            all_tags: Vec::new(),
-            all_projects: Vec::new(),
-            all_accounts: Vec::new(),
-            all_descriptions: Vec::new(),
-            favorites: rtime_core::config::FavoritesSource::default(),
-            edit: None,
-            undo_slot: None,
-            persist_failed: false,
-            message_log: Vec::new(),
-            message_scroll_offset: 0,
-            message_scroll_pending: false,
-            messages_panel_width: 80,
-            messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
-            validation_summary: None,
-            watch: FileWatch::new(&std::env::temp_dir().join("rtime_tui_test.yaml"), false),
-            live_entry: None,
-            last_auto_save: Instant::now(),
-        }
+    fn draft(app: &App) -> &TimeEntry {
+        &app.edit.as_ref().expect("form open").draft
     }
-
-    const DATE: NaiveDate = match NaiveDate::from_ymd_opt(2026, 6, 24) {
-        Some(d) => d,
-        None => panic!("invalid test date"),
-    };
 
     #[test]
     fn add_entry_opens_form_on_project() {
-        let mut app = test_app();
+        let mut app = empty_app();
         app.add_entry_and_start_edit(DATE);
         assert!(app.edit.as_ref().is_some_and(|e| e.is_creating()));
         assert!(matches!(
             app.edit.as_ref().unwrap().focus,
             EditField::Project
         ));
-        assert_eq!(app.file.days[&DATE].len(), 1);
+        assert!(app.file().days.is_empty(), "the draft is not in the file until saved");
     }
 
     #[test]
     fn cancel_edit_discards_draft_entry() {
-        let mut app = test_app();
+        let mut app = empty_app();
         app.add_entry_and_start_edit(DATE);
         app.cancel_edit();
         assert!(app.edit.is_none());
-        assert!(!app.file.days.contains_key(&DATE));
+        assert!(!app.file().days.contains_key(&DATE));
+        assert!(on_disk(&app).days.is_empty());
     }
 
     #[test]
     fn save_creation_closes_form() {
-        let mut app = test_app();
+        let mut app = empty_app();
         app.add_entry_and_start_edit(DATE);
         app.save_edit();
         assert!(app.edit.is_none());
-        assert_eq!(app.file.days[&DATE].len(), 1);
+        assert_eq!(app.file().days[&DATE].len(), 1);
+        assert_eq!(on_disk(&app).days[&DATE].len(), 1, "saved to disk at once");
     }
 
     #[test]
     fn add_entry_seeds_defaults_from_last_entry() {
         let prior_date = NaiveDate::from_ymd_opt(2026, 6, 23).unwrap();
-        let mut app = test_app();
-        app.file.days.insert(
+        let mut app = app_with_days(vec![(
             prior_date,
             vec![TimeEntry {
                 id: rtime_core::model::EntryId::fresh(),
@@ -1679,10 +1500,10 @@ mod creation_flow_tests {
                 description: "Prior work".into(),
                 tags: vec!["backend".into(), "dev".into()],
             }],
-        );
+        )]);
         app.add_entry_and_start_edit(DATE);
 
-        let entry = &app.file.days[&DATE][0];
+        let entry = draft(&app);
         assert_eq!(entry.project, "Alpha");
         assert_eq!(entry.account, "ACC-1");
         assert!(!entry.billable);
@@ -1695,49 +1516,31 @@ mod creation_flow_tests {
     fn add_entry_seeds_start_from_rounded_now() {
         use rtime_core::edit::round_to_nearest_quarter_hour;
 
-        let now = chrono::Local::now().time();
-        let expected_start = format!(
-            "{:02}:{:02}",
-            round_to_nearest_quarter_hour(now).hour(),
-            round_to_nearest_quarter_hour(now).minute()
-        );
-        let mut app = test_app();
+        let now = round_to_nearest_quarter_hour(test_now().time());
+        let expected_start = format!("{:02}:{:02}", now.hour(), now.minute());
+        let mut app = empty_app();
         app.add_entry_and_start_edit(DATE);
 
-        let entry = &app.file.days[&DATE][0];
-        assert_eq!(entry.start, expected_start);
+        assert_eq!(draft(&app).start, expected_start);
     }
 
     #[test]
     fn add_entry_uses_empty_sheet_fallback() {
-        let mut app = test_app();
+        let mut app = empty_app();
         app.add_entry_and_start_edit(DATE);
 
-        let entry = &app.file.days[&DATE][0];
+        let entry = draft(&app);
         assert!(entry.project.is_empty());
         assert!(entry.account.is_empty());
         assert!(entry.billable);
         assert!(entry.tags.is_empty());
-        assert!(last_entry_defaults(&app.file).billable);
     }
 
     #[test]
-    fn n_opens_project_focus_in_creation_mode() {
-        let mut app = test_app();
-        let today = chrono::Local::now().date_naive();
-        app.add_entry_and_start_edit(today);
-        let edit = app.edit.as_ref().expect("edit should be open");
-        assert!(edit.is_creating());
-        assert!(matches!(edit.focus, EditField::Project));
-        assert_eq!(app.file.days[&today].len(), 1);
-    }
-
-    #[test]
-    fn date_move_during_creation_updates_day_key() {
-        let mut app = test_app();
+    fn date_change_during_creation_saves_on_the_new_day() {
+        let mut app = empty_app();
         let other_date = NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
         app.add_entry_and_start_edit(DATE);
-        assert!(app.file.days.contains_key(&DATE));
 
         let mut session = app.edit.take().expect("edit open");
         session.focus = EditField::Date;
@@ -1745,26 +1548,18 @@ mod creation_flow_tests {
         if let FieldWidget::DateInput { input } = &mut session.widget {
             *input = other_date.format("%Y-%m-%d").to_string().into();
         }
-        session.sync_widget_to_draft(&mut app).unwrap();
+        session.sync_widget_to_draft().unwrap();
         app.edit = Some(session);
+        app.save_edit();
 
-        assert!(!app.file.days.contains_key(&DATE));
-        assert!(app.file.days.contains_key(&other_date));
-        assert_eq!(app.file.days[&other_date].len(), 1);
-    }
-
-    #[test]
-    fn cancel_removes_draft_entry() {
-        let mut app = test_app();
-        app.add_entry_and_start_edit(DATE);
-        app.cancel_edit();
         assert!(app.edit.is_none());
-        assert!(!app.file.days.contains_key(&DATE));
+        assert!(!app.file().days.contains_key(&DATE));
+        assert_eq!(app.file().days[&other_date].len(), 1);
     }
 
     #[test]
     fn save_expands_day() {
-        let mut app = test_app();
+        let mut app = empty_app();
         app.add_entry_and_start_edit(DATE);
         app.save_edit();
         assert!(app.expanded_days.contains(&DATE));
@@ -1772,7 +1567,7 @@ mod creation_flow_tests {
 
     #[test]
     fn invalid_date_string_shows_error() {
-        let mut app = test_app();
+        let mut app = empty_app();
         app.add_entry_and_start_edit(DATE);
 
         let mut session = app.edit.take().expect("edit open");
@@ -1781,16 +1576,17 @@ mod creation_flow_tests {
         if let FieldWidget::DateInput { input } = &mut session.widget {
             *input = "not-a-date".to_string().into();
         }
-        let err = session.sync_widget_to_draft(&mut app);
+        let err = session.sync_widget_to_draft();
         app.edit = Some(session);
         assert!(err.is_err());
     }
 
     #[test]
     fn date_outside_filter_pushes_warning_on_save() {
-        let mut app = test_app();
-        app.filters.date = DateFilter::Today;
-        app.add_entry_and_start_edit(DATE);
+        let mut app = empty_app();
+        app.filters_mut().date = DateFilter::Today;
+        let yesterday = DATE.pred_opt().unwrap();
+        app.add_entry_and_start_edit(yesterday);
         app.save_edit();
 
         let has_filter_warning = app.message_log.iter().any(|m| {
@@ -1801,7 +1597,7 @@ mod creation_flow_tests {
 
     #[test]
     fn account_filter_hiding_saved_entry_pushes_warning() {
-        let mut app = test_app();
+        let mut app = empty_app();
         app.add_entry_and_start_edit(DATE);
         app.save_edit();
         let warned = |app: &App| {
@@ -1812,10 +1608,36 @@ mod creation_flow_tests {
         assert!(!warned(&app), "visible entry must not warn");
 
         // The draft has no account; hide entries without one.
-        app.filters.accounts.clear();
+        app.filters_mut().accounts.clear();
         app.add_entry_and_start_edit(DATE);
+        if let Some(edit) = &mut app.edit {
+            edit.draft.start = "14:00".into();
+            edit.draft.end_time = Some("15:00".into());
+        }
         app.save_edit();
         assert!(warned(&app), "expected a warning for an entry hidden by the account filter");
+    }
+
+    #[test]
+    fn a_new_entry_does_not_touch_the_others() {
+        let mut app = empty_app();
+        let first = TimeEntry {
+            id: rtime_core::model::EntryId::fresh(),
+            project: "Keep".into(),
+            account: "A".into(),
+            start: "08:00".into(),
+            end_time: Some("09:00".into()),
+            break_mins: 0,
+            billable: true,
+            description: "first".into(),
+            tags: Vec::new(),
+        };
+        add(&mut app, DATE, first.clone());
+        app.add_entry_and_start_edit(DATE);
+        app.save_edit();
+        let day = &on_disk(&app).days[&DATE];
+        assert_eq!(day.len(), 2);
+        assert!(day.iter().any(|e| e.description == "first" && e.end_time == first.end_time));
     }
 
     fn focus_cycle(app: &mut App, reverse: bool) -> Vec<Panel> {
@@ -1830,7 +1652,7 @@ mod creation_flow_tests {
 
     #[test]
     fn tab_skips_messages_panel_when_hidden() {
-        let mut app = test_app();
+        let mut app = empty_app();
         assert_eq!(
             focus_cycle(&mut app, false),
             vec![Panel::Entries, Panel::Filters, Panel::Entries]
@@ -1843,7 +1665,7 @@ mod creation_flow_tests {
 
     #[test]
     fn tab_includes_messages_panel_when_visible() {
-        let mut app = test_app();
+        let mut app = empty_app();
         app.push_app_message(AppMessageKind::Info, "hello");
         assert_eq!(
             focus_cycle(&mut app, false),
@@ -1859,16 +1681,10 @@ mod creation_flow_tests {
 #[cfg(test)]
 mod edit_session_tests {
 
-    use chrono::NaiveDate;
+    use rtime_core::model::TimeEntry;
 
-    use rtime_core::model::{TimeEntry, TimesheetFile};
-
+    use super::test_support::{app_with_day, on_disk, DATE};
     use super::*;
-
-    const DATE: NaiveDate = match NaiveDate::from_ymd_opt(2026, 6, 24) {
-        Some(d) => d,
-        None => panic!("invalid test date"),
-    };
 
     fn sample_entry() -> TimeEntry {
         TimeEntry {
@@ -1885,51 +1701,7 @@ mod edit_session_tests {
     }
 
     fn app_with_entry() -> App {
-        let mut file = TimesheetFile {
-            days: Default::default(),
-        };
-        file.days.insert(DATE, vec![sample_entry()]);
-        let (all_tags, all_projects, all_accounts, all_descriptions) =
-            rtime_core::edit::collect_entry_metadata(&file);
-        let mut app = App {
-            file,
-            path: std::env::temp_dir().join("rtime_tui_test.yaml"),
-            filters: Filters::new(chrono::NaiveDate::default(), &all_accounts, &all_projects, &all_tags),
-            theme: Theme::default(),
-            focus: Panel::Entries,
-            filter_cursor: 0,
-            show_help: false,
-            collapsed_table_state: TableState::default(),
-            expanded_days: BTreeSet::new(),
-            newest_first: true,
-            group_by_account: false,
-            account_table_state: TableState::default(),
-            filtered_rows: Vec::new(),
-            day_summaries: Vec::new(),
-            display_rows: Vec::new(),
-            account_summaries: Vec::new(),
-            validation_issues: Vec::new(),
-            invalid_entries: HashSet::new(),
-            all_tags,
-            all_projects,
-            all_accounts,
-            all_descriptions,
-            favorites: rtime_core::config::FavoritesSource::default(),
-            edit: None,
-            undo_slot: None,
-            persist_failed: false,
-            message_log: Vec::new(),
-            message_scroll_offset: 0,
-            message_scroll_pending: false,
-            messages_panel_width: 80,
-            messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
-            validation_summary: None,
-            watch: FileWatch::new(&std::env::temp_dir().join("rtime_tui_test.yaml"), false),
-            live_entry: None,
-            last_auto_save: Instant::now(),
-        };
-        app.recompute();
-        app
+        app_with_day(vec![sample_entry()])
     }
 
     #[test]
@@ -1942,7 +1714,7 @@ mod edit_session_tests {
         }
         app.cancel_edit();
         app.cancel_edit();
-        assert_eq!(app.file.days[&DATE][0].project, "P");
+        assert_eq!(app.file().days[&DATE][0].project, "P");
     }
 
     #[test]
@@ -1953,7 +1725,8 @@ mod edit_session_tests {
             edit.draft.project = "Updated".into();
         }
         app.save_edit();
-        assert_eq!(app.file.days[&DATE][0].project, "Updated");
+        assert_eq!(app.file().days[&DATE][0].project, "Updated");
+        assert_eq!(on_disk(&app).days[&DATE][0].project, "Updated");
         assert!(app.edit.is_none());
     }
 
@@ -1961,26 +1734,22 @@ mod edit_session_tests {
     fn delete_then_undo_restores_entry() {
         let mut app = app_with_entry();
         app.delete_entry_by_index(DATE, 0);
-        assert!(!app.file.days.contains_key(&DATE));
+        assert!(!app.file().days.contains_key(&DATE));
+        assert!(on_disk(&app).days.is_empty());
         app.undo_delete();
-        assert_eq!(app.file.days[&DATE].len(), 1);
-        assert_eq!(app.file.days[&DATE][0].project, "P");
+        assert_eq!(app.file().days[&DATE].len(), 1);
+        assert_eq!(app.file().days[&DATE][0].project, "P");
+        assert_eq!(on_disk(&app).days[&DATE][0].project, "P");
     }
 }
 
 #[cfg(test)]
 mod quick_action_tests {
 
-    use chrono::NaiveDate;
+    use rtime_core::model::TimeEntry;
 
-    use rtime_core::model::{TimeEntry, TimesheetFile};
-
+    use super::test_support::{app_with_day, on_disk, DATE};
     use super::*;
-
-    const DATE: NaiveDate = match NaiveDate::from_ymd_opt(2026, 6, 24) {
-        Some(d) => d,
-        None => panic!("invalid test date"),
-    };
 
     fn completed(start: &str, end: &str, description: &str) -> TimeEntry {
         TimeEntry {
@@ -1996,158 +1765,73 @@ mod quick_action_tests {
         }
     }
 
-    fn live_open(start: &str) -> TimeEntry {
-        TimeEntry {
-            id: rtime_core::model::EntryId::fresh(),
-            project: "Beta".into(),
-            account: "A".into(),
-            start: start.into(),
-            end_time: None,
-            break_mins: 0,
-            billable: true,
-            description: "live".into(),
-            tags: Vec::new(),
-        }
-    }
-
-    fn app_with_day(entries: Vec<TimeEntry>) -> App {
-        let mut file = TimesheetFile {
-            days: Default::default(),
-        };
-        file.days.insert(DATE, entries);
-        let (all_tags, all_projects, all_accounts, all_descriptions) =
-            rtime_core::edit::collect_entry_metadata(&file);
-        let mut app = App {
-            file,
-            path: std::env::temp_dir().join("rtime_tui_test.yaml"),
-            filters: Filters::new(chrono::NaiveDate::default(), &all_accounts, &all_projects, &all_tags),
-            theme: Theme::default(),
-            focus: Panel::Entries,
-            filter_cursor: 0,
-            show_help: false,
-            collapsed_table_state: TableState::default(),
-            expanded_days: BTreeSet::new(),
-            newest_first: true,
-            group_by_account: false,
-            account_table_state: TableState::default(),
-            filtered_rows: Vec::new(),
-            day_summaries: Vec::new(),
-            display_rows: Vec::new(),
-            account_summaries: Vec::new(),
-            validation_issues: Vec::new(),
-            invalid_entries: HashSet::new(),
-            all_tags,
-            all_projects,
-            all_accounts,
-            all_descriptions,
-            favorites: rtime_core::config::FavoritesSource::default(),
-            edit: None,
-            undo_slot: None,
-            persist_failed: false,
-            message_log: Vec::new(),
-            message_scroll_offset: 0,
-            message_scroll_pending: false,
-            messages_panel_width: 80,
-            messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
-            validation_summary: None,
-            watch: FileWatch::new(&std::env::temp_dir().join("rtime_tui_test.yaml"), false),
-            live_entry: None,
-            last_auto_save: Instant::now(),
-        };
-        app.recompute();
-        app
+    fn draft(app: &App) -> &TimeEntry {
+        &app.edit.as_ref().expect("form open").draft
     }
 
     #[test]
     fn switch_project_without_live_opens_live_draft() {
         let mut app = app_with_day(vec![completed("09:00", "12:00", "")]);
         app.switch_project();
-        assert!(app.live_entry.is_some());
-        assert!(app.edit.is_some());
-        assert!(matches!(
-            app.edit.as_ref().unwrap().focus,
-            EditField::Project
-        ));
-        let live_id = app.live_entry.unwrap();
-        let (live_date, live_idx) = app.locate_entry(live_id).expect("live entry in file");
-        assert_eq!(
-            app.file.days[&live_date][live_idx].project, "",
-            "switch_project should clear the cloned project"
-        );
+        let edit = app.edit.as_ref().expect("form open");
+        assert!(edit.is_creating());
+        assert!(matches!(edit.focus, EditField::Project));
+        assert_eq!(draft(&app).project, "", "switch_project should clear the cloned project");
+        assert_eq!(draft(&app).end_time, None);
+
+        app.save_edit();
+        let live = app.live_id().expect("tracked once saved");
+        let (date, index) = app.locate_entry(live).unwrap();
+        assert_eq!((date, app.file().days[&date][index].end_time.as_deref()), (DATE, None));
     }
 
     #[test]
     fn switch_project_starts_without_the_old_description() {
         let mut app = app_with_day(vec![completed("09:00", "12:00", "Old work")]);
         app.switch_project();
-        let (live_date, live_idx) = app
-            .locate_entry(app.live_entry.expect("live entry"))
-            .expect("live entry in file");
-        assert_eq!(app.file.days[&live_date][live_idx].description, "");
-        assert_eq!(app.edit.as_ref().unwrap().draft.description, "");
+        assert_eq!(draft(&app).description, "");
     }
 
-    /// Regression: after `switch_project` the edit session must point at the
-    /// same slot as the live entry. The new live entry starts at the current
-    /// clock time, so sorting by start moves it away from the last index; a
-    /// stale index would make the create draft overwrite an unrelated entry
-    /// (data loss / scrambled start & end times). See the `p` then save bug.
+    /// `p` while an entry runs: the running one gets its end at once (saved),
+    /// the next one is tracked from the save of the form on.
     #[test]
-    fn switch_project_edit_session_tracks_live_entry_after_sort() {
-        // Fill the whole day so that, whatever time "now" rounds to, the new
-        // live entry almost never lands on the last index — forcing the sort
-        // remap to be non-identity and exercising the index bookkeeping.
-        let entries: Vec<TimeEntry> = (0..96)
-            .map(|q| {
-                let mins = q * 15;
-                let start = format!("{:02}:{:02}", mins / 60, mins % 60);
-                let end_mins = mins + 5;
-                let end = format!("{:02}:{:02}", end_mins / 60, end_mins % 60);
-                completed(&start, &end, &format!("entry-{q}"))
-            })
-            .collect();
-        let mut app = app_with_day(entries);
+    fn switch_project_stops_the_live_entry_and_tracks_the_next() {
+        let mut app = app_with_day(vec![completed("09:00", "11:00", "first")]);
+        app.toggle_live_tracking(DATE, 0);
+        let first = app.live_id().expect("live");
 
         app.switch_project();
+        assert_eq!(app.live_id(), None, "the old entry is stopped");
+        let (d, i) = app.locate_entry(first).unwrap();
+        assert_eq!(app.file().days[&d][i].end_time.as_deref(), Some("12:00"));
 
-        let live_id = app.live_entry.expect("live entry set");
-        let (live_date, live_idx) = app.locate_entry(live_id).expect("live entry in file");
-        let session = app.edit.as_ref().expect("edit session open");
-        assert_eq!(
-            (session.date, session.entry_id),
-            (live_date, live_id),
-            "edit session must reference the same entry as live tracking"
-        );
-        let tracked = &app.file.days[&live_date][live_idx];
-        assert_eq!(tracked.project, "", "tracked entry must be the live draft");
-        assert!(
-            tracked.end_time.is_none(),
-            "tracked entry must be the live (open-ended) draft"
-        );
+        let mut edit = app.edit.take().expect("form open");
+        edit.draft.project = "Beta".into();
+        edit.reload_widget(&app);
+        app.edit = Some(edit);
+        app.save_edit();
+        let next = app.live_id().expect("the new entry is tracked");
+        let (d, i) = app.locate_entry(next).unwrap();
+        assert_eq!(app.file().days[&d][i].project, "Beta");
+        assert_eq!(app.file().days[&d][i].start, "12:00");
     }
 
-    /// Regression: pressing `p` on a historical day and then saving must not
-    /// mutate or drop any pre-existing entry. Previously the edit session
-    /// wrote its draft over a wrongly-indexed sibling, corrupting its
-    /// start/end times and duplicating rows.
+    /// Regression: pressing `p` and then saving must not mutate or drop any
+    /// pre-existing entry.
     #[test]
     fn switch_project_then_save_preserves_existing_entries() {
         let originals = vec![
-            completed("09:00", "12:00", "morning"),
-            completed("18:00", "19:38", "evening"),
-            completed("21:45", "23:16", "night"),
+            completed("09:00", "10:00", "morning"),
+            completed("10:00", "11:38", "late morning"),
+            completed("11:45", "11:55", "noon"),
         ];
         let mut app = app_with_day(originals.clone());
 
         app.switch_project();
         app.save_edit();
 
-        let day = &app.file.days[&DATE];
-        assert_eq!(
-            day.len(),
-            originals.len() + 1,
-            "exactly one new entry should be added"
-        );
+        let day = &on_disk(&app).days[&DATE];
+        assert_eq!(day.len(), originals.len() + 1, "exactly one new entry should be added");
         for original in &originals {
             assert!(
                 day.iter().any(|e| e.start == original.start
@@ -2159,58 +1843,22 @@ mod quick_action_tests {
         }
     }
 
-    /// Regression: saving while a day's in-memory order has drifted out of
-    /// start-time order must not clear the wrong entry's end time. Previously
-    /// `save_to_disk` wrote a temporary end at the live index, let
-    /// `timesheet_yaml` sort, then restored `None` at the *same* index — which
-    /// then pointed at a different (completed) entry, wiping its end time.
+    /// On disk the live entry always has a real end; in memory it stays open.
     #[test]
-    fn save_preserves_end_times_when_memory_order_drifts() {
-        let path = std::env::temp_dir().join("rtime_harden_save_test.yaml");
-        let mut app = app_with_day(vec![completed("09:00", "12:00", "morning")]);
-        app.path = path.clone();
-        app.watch = FileWatch::new(&path, false);
+    fn save_writes_the_live_end_and_keeps_tracking() {
+        let mut app = app_with_day(vec![completed("09:00", "10:00", "morning"), completed("11:00", "11:30", "late")]);
+        app.toggle_live_tracking(DATE, 1);
+        let live = app.live_id().expect("live");
 
-        // Force an unsorted layout: the live (open-ended) entry sits *before*
-        // an earlier completed entry, so `timesheet_yaml`'s sort will reorder.
-        app.file.days.insert(
-            DATE,
-            vec![live_open("18:00"), completed("09:00", "12:00", "morning")],
-        );
-        app.live_entry = Some(app.file.days[&DATE][0].id);
+        app.save();
 
-        app.save().expect("save succeeds");
-
-        let day = &app.file.days[&DATE];
-        let morning = day.iter().find(|e| e.start == "09:00").expect("morning");
-        assert_eq!(
-            morning.end_time.as_deref(),
-            Some("12:00"),
-            "completed entry must keep its end time"
-        );
-        let evening = day.iter().find(|e| e.start == "18:00").expect("evening");
-        assert!(
-            evening.end_time.is_none(),
-            "live entry must stay open-ended in memory after save"
-        );
-        let live_id = app.live_entry.expect("live entry retained");
-        let (ld, li) = app.locate_entry(live_id).expect("live entry in file");
-        assert_eq!(
-            app.file.days[&ld][li].start, "18:00",
-            "live_entry must still point at the open-ended entry"
-        );
-
-        // On disk the live entry is materialized with a concrete end time.
-        let saved =
-            rtime_core::model::parse_timesheet(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let disk_evening = saved.days[&DATE]
-            .iter()
-            .find(|e| e.start == "18:00")
-            .expect("evening on disk");
-        assert!(
-            disk_evening.end_time.is_some(),
-            "saved file should give the live entry a concrete end time"
-        );
+        let (d, i) = app.locate_entry(live).unwrap();
+        assert_eq!(app.file().days[&d][i].end_time, None, "open in memory");
+        let disk = on_disk(&app);
+        let late = disk.days[&DATE].iter().find(|e| e.start == "11:00").unwrap();
+        assert_eq!(late.end_time.as_deref(), Some("12:00"));
+        let morning = disk.days[&DATE].iter().find(|e| e.start == "09:00").unwrap();
+        assert_eq!(morning.end_time.as_deref(), Some("10:00"), "other entries keep their end");
     }
 }
 
@@ -2218,16 +1866,13 @@ mod quick_action_tests {
 mod sort_index_invariant_tests {
     use chrono::{NaiveDate, NaiveTime};
 
-    use rtime_core::model::{TimeEntry, TimesheetFile};
+    use rtime_core::model::TimeEntry;
     use crate::tui::edit::widgets::FieldWidget;
     use crate::tui::edit::EditField;
 
+    use super::test_support::{app_with_clock, app_with_days, edit_on_disk, on_disk, test_now, DATE};
     use super::*;
 
-    const DATE: NaiveDate = match NaiveDate::from_ymd_opt(2026, 6, 24) {
-        Some(d) => d,
-        None => panic!("invalid test date"),
-    };
     const OTHER_DATE: NaiveDate = match NaiveDate::from_ymd_opt(2026, 6, 25) {
         Some(d) => d,
         None => panic!("invalid test date"),
@@ -2247,60 +1892,8 @@ mod sort_index_invariant_tests {
         }
     }
 
-    pub(super) fn app_with_days(days: Vec<(NaiveDate, Vec<TimeEntry>)>) -> App {
-        let mut file = TimesheetFile {
-            days: Default::default(),
-        };
-        for (date, entries) in days {
-            file.days.insert(date, entries);
-        }
-        let (all_tags, all_projects, all_accounts, all_descriptions) =
-            rtime_core::edit::collect_entry_metadata(&file);
-        let path = std::env::temp_dir().join("rtime_sort_invariant_test.yaml");
-        let mut app = App {
-            file,
-            path: path.clone(),
-            filters: Filters::new(chrono::NaiveDate::default(), &all_accounts, &all_projects, &all_tags),
-            theme: Theme::default(),
-            focus: Panel::Entries,
-            filter_cursor: 0,
-            show_help: false,
-            collapsed_table_state: TableState::default(),
-            expanded_days: BTreeSet::new(),
-            newest_first: true,
-            group_by_account: false,
-            account_table_state: TableState::default(),
-            filtered_rows: Vec::new(),
-            day_summaries: Vec::new(),
-            display_rows: Vec::new(),
-            account_summaries: Vec::new(),
-            validation_issues: Vec::new(),
-            invalid_entries: HashSet::new(),
-            all_tags,
-            all_projects,
-            all_accounts,
-            all_descriptions,
-            favorites: rtime_core::config::FavoritesSource::default(),
-            edit: None,
-            undo_slot: None,
-            persist_failed: false,
-            message_log: Vec::new(),
-            message_scroll_offset: 0,
-            message_scroll_pending: false,
-            messages_panel_width: 80,
-            messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
-            validation_summary: None,
-            watch: FileWatch::new(&path, false),
-            live_entry: None,
-            last_auto_save: Instant::now(),
-        };
-        app.recompute();
-        app
-    }
-
     /// Every quarter hour from `from_q` (inclusive) to `to_q` (exclusive)
-    /// gets a completed 5-minute entry, so a wall-clock-timed draft almost
-    /// always sorts strictly *before* later entries (non-identity remap).
+    /// gets a completed 5-minute entry.
     fn quarter_hour_entries(from_q: u32, to_q: u32) -> Vec<TimeEntry> {
         (from_q..to_q)
             .map(|q| {
@@ -2312,156 +1905,136 @@ mod sort_index_invariant_tests {
             .collect()
     }
 
-    /// Regression (create flow): changing the Start field mid-form re-sorts
-    /// the day; the session must keep pointing at the draft, otherwise the
-    /// next field commit overwrites an unrelated sibling entry.
+    fn set_start(session: &mut crate::tui::edit::EditSession, h: u32, m: u32) {
+        if let FieldWidget::Time { time, .. } = &mut session.widget {
+            *time = NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        } else {
+            panic!("expected Time widget for Start");
+        }
+        session.modified = true;
+    }
+
+    fn has_message(app: &App, text: &str) -> bool {
+        app.message_log.iter().any(|m| m.text.contains(text))
+    }
 
     #[test]
     fn live_tracking_continues_past_midnight_on_a_copy() {
-        let path = std::env::temp_dir().join("rtime_midnight_split_test.yaml");
-        let mut app = app_with_days(vec![(DATE, vec![entry("23:00", None, "late")])]);
-        app.path = path.clone();
-        app.watch = FileWatch::new(&path, false);
-        app.live_entry = Some(app.file.days[&DATE][0].id);
+        let late = DATE.and_hms_opt(23, 0, 0).unwrap();
+        let (mut app, clock) = app_with_clock(vec![(DATE, vec![entry("22:00", Some("22:30"), "late")])], late);
+        app.toggle_live_tracking(DATE, 0);
+        assert!(app.live_id().is_some());
 
-        let same_day = DATE.and_hms_opt(23, 30, 0).unwrap();
-        assert!(!app.split_live_at_midnight(same_day));
+        *clock.lock().unwrap() = DATE.and_hms_opt(23, 30, 0).unwrap();
+        app.tick_live();
+        assert_eq!(app.file().days.len(), 1, "no split before midnight");
 
-        let next_day = OTHER_DATE;
-        assert!(app.split_live_at_midnight(next_day.and_hms_opt(0, 5, 0).unwrap()));
-        assert_eq!(app.file.days[&DATE][0].end_time.as_deref(), Some("23:59"));
-        let (date, index) = app.locate_entry(app.live_entry.unwrap()).unwrap();
-        assert_eq!(date, next_day);
-        let copy = &app.file.days[&date][index];
+        *clock.lock().unwrap() = OTHER_DATE.and_hms_opt(0, 5, 0).unwrap();
+        app.tick_live();
+        assert_eq!(app.file().days[&DATE][0].end_time.as_deref(), Some("23:59"));
+        let (date, index) = app.locate_entry(app.live_id().expect("live")).unwrap();
+        assert_eq!(date, OTHER_DATE);
+        let copy = &app.file().days[&date][index];
         assert_eq!((copy.start.as_str(), copy.end_time.as_deref()), ("00:00", None));
         assert_eq!(copy.description, "late");
-        let _ = std::fs::remove_file(&path);
+        assert!(has_message(&app, "continues on today"));
     }
+
+    /// Moving through the form of a new entry changes nothing in the file;
+    /// saving adds exactly the draft.
     #[test]
-    fn create_form_start_edit_keeps_session_on_draft() {
-        // Fill 01:00..23:45 so the wall-clock draft start collides with the
-        // day and the forced 00:00 start moves the draft to index 0.
+    fn create_form_navigation_leaves_the_file_alone() {
         let originals = quarter_hour_entries(4, 96);
         let mut app = app_with_days(vec![(DATE, originals.clone())]);
 
         app.add_entry_and_start_edit(DATE);
-
-        // Simulate the real key flow: focus Start, type 00:00, Tab, Tab.
         let mut session = app.edit.take().expect("edit open");
         session.focus = EditField::Start;
         session.reload_widget(&app);
-        if let FieldWidget::Time { time, .. } = &mut session.widget {
-            *time = NaiveTime::from_hms_opt(0, 0, 0).unwrap();
-        } else {
-            panic!("expected Time widget for Start");
-        }
-        session.move_focus(&mut app, 1); // commits start, re-sorts the day
-        session.move_focus(&mut app, 1); // commits next field at session index
+        set_start(&mut session, 0, 0);
+        session.move_focus(&mut app, 1);
+        session.move_focus(&mut app, 1);
         app.edit = Some(session);
+        assert_eq!(app.file().days[&DATE].len(), originals.len(), "nothing saved yet");
 
-        let day = &app.file.days[&DATE];
+        app.save_edit();
+        let day = &on_disk(&app).days[&DATE];
         assert_eq!(day.len(), originals.len() + 1, "no entry may be lost");
         for original in &originals {
             assert!(
                 day.iter().any(|e| e.start == original.start
                     && e.end_time == original.end_time
                     && e.description == original.description),
-                "pre-existing entry {:?} must survive the form navigation",
+                "pre-existing entry {:?} must survive",
                 original.description
             );
         }
-        let session = app.edit.as_ref().unwrap();
-        let (_, draft_idx) = app.locate_entry(session.entry_id).expect("draft in file");
-        assert_eq!(
-            day[draft_idx].start, "00:00",
-            "session must track the draft across the re-sort"
-        );
+        assert_eq!(day[0].start, "00:00");
     }
 
-    /// Regression: `move_entry` places the moved entry at its sorted
-    /// position on the target day, not at the last index.
+    /// Changing the date of an existing entry moves it to its sorted
+    /// position on the other day.
     #[test]
-    fn move_entry_returns_sorted_index() {
+    fn edit_date_change_moves_the_entry() {
         let mut app = app_with_days(vec![
             (DATE, vec![entry("09:00", Some("10:00"), "moved")]),
             (OTHER_DATE, vec![entry("18:00", Some("19:00"), "existing")]),
         ]);
-        let moved_id = app.file.days[&DATE][0].id;
+        app.start_edit_by_index(DATE, 0);
+        if let Some(edit) = &mut app.edit {
+            edit.date = OTHER_DATE;
+        }
+        app.save_edit();
 
-        app.move_entry(moved_id, OTHER_DATE);
-
-        let day = &app.file.days[&OTHER_DATE];
-        assert_eq!(day.len(), 2);
-        let (_, idx) = app.locate_entry(moved_id).expect("moved entry on target day");
-        assert_eq!(
-            day[idx].description, "moved",
-            "moved entry must be findable at its sorted position"
-        );
+        assert!(app.edit.is_none());
+        assert!(!app.file().days.contains_key(&DATE));
+        let day = &app.file().days[&OTHER_DATE];
+        assert_eq!(day[0].description, "moved");
+        assert_eq!(day[1].description, "existing");
     }
 
-    /// Regression: moving the live entry to another day keeps live tracking
-    /// on the same entry (by id), so save's write/restore of the temporary
-    /// end time cannot hit an unrelated entry on the old day.
+    /// A tracked entry stays on today: moving it away without an end is
+    /// refused and the form stays open.
     #[test]
-    fn move_entry_remaps_live_entry() {
-        let live = entry("09:00", None, "live");
-        let live_id = live.id;
-        let mut app = app_with_days(vec![
-            (
-                DATE,
-                vec![
-                    live,
-                    entry("13:00", Some("14:00"), "completed"),
-                ],
-            ),
-            (OTHER_DATE, vec![entry("18:00", Some("19:00"), "existing")]),
-        ]);
-        app.live_entry = Some(live_id);
+    fn moving_the_live_entry_to_another_day_needs_an_end() {
+        let mut app = app_with_days(vec![(DATE, vec![entry("09:00", Some("10:00"), "live")])]);
+        app.toggle_live_tracking(DATE, 0);
+        app.start_edit_by_index(DATE, 0);
+        if let Some(edit) = &mut app.edit {
+            edit.date = OTHER_DATE;
+        }
+        app.save_edit();
 
-        app.move_entry(live_id, OTHER_DATE);
-
-        assert_eq!(
-            app.live_entry,
-            Some(live_id),
-            "live_entry must follow the moved entry by id"
-        );
-        let (_, idx) = app.locate_entry(live_id).expect("live entry on target day");
-        assert!(
-            app.file.days[&OTHER_DATE][idx].end_time.is_none(),
-            "tracked entry must still be the open-ended one"
-        );
+        assert!(app.edit.is_some(), "the form stays open");
+        assert!(has_message(&app, "must be on today"));
+        assert!(app.live_id().is_some());
+        assert_eq!(app.file().days[&DATE].len(), 1);
     }
 
-    /// Regression: `n` while a later-starting live entry is tracked must not
-    /// re-point live tracking at the new draft.
+    /// `n` while an entry is tracked leaves live tracking where it is.
     #[test]
     fn add_entry_keeps_live_entry_pinned() {
-        // Completed entries at 00:00..23:30 plus a live entry at 23:45.
-        let mut entries = quarter_hour_entries(0, 95);
-        let live = entry("23:45", None, "live");
-        let live_id = live.id;
-        entries.push(live);
-        let mut app = app_with_days(vec![(DATE, entries)]);
-        app.live_entry = Some(live_id);
-        app.recompute();
-        assert_eq!(app.live_entry, Some(live_id));
+        let mut app = app_with_days(vec![(DATE, vec![entry("11:00", Some("11:30"), "live")])]);
+        app.toggle_live_tracking(DATE, 0);
+        let live_id = app.live_id().expect("live");
 
         app.add_entry_and_start_edit(DATE);
+        if let Some(edit) = &mut app.edit {
+            edit.draft.start = "08:00".into();
+            edit.draft.end_time = Some("09:00".into());
+        }
+        app.save_edit();
 
-        assert_eq!(app.live_entry, Some(live_id), "live_entry must stay pinned");
-        let (live_date, live_idx) = app.locate_entry(live_id).expect("live entry in file");
-        assert!(
-            app.file.days[&live_date][live_idx].end_time.is_none(),
-            "live_entry must still point at the open-ended entry"
-        );
-        assert_eq!(app.file.days[&live_date][live_idx].description, "live");
+        assert_eq!(app.live_id(), Some(live_id), "live tracking must stay on its entry");
+        let (d, i) = app.locate_entry(live_id).unwrap();
+        assert_eq!(app.file().days[&d][i].description, "live");
+        assert_eq!(app.file().days[&d][i].end_time, None);
     }
 
     /// Regression: saving an edit that changes the start time re-sorts the
     /// day; the restored selection must follow the edited entry.
     #[test]
     fn edit_save_selects_moved_entry() {
-        let path = std::env::temp_dir().join("rtime_edit_save_select_test.yaml");
         let mut app = app_with_days(vec![(
             DATE,
             vec![
@@ -2470,18 +2043,11 @@ mod sort_index_invariant_tests {
                 entry("13:00", Some("14:00"), "c"),
             ],
         )]);
-        app.path = path.clone();
-        app.watch = FileWatch::new(&path, false);
 
         app.start_edit_by_index(DATE, 0);
         let mut session = app.edit.take().expect("edit open");
         assert_eq!(session.focus, EditField::Start);
-        if let FieldWidget::Time { time, .. } = &mut session.widget {
-            *time = NaiveTime::from_hms_opt(20, 0, 0).unwrap();
-        } else {
-            panic!("expected Time widget for Start");
-        }
-        session.modified = true;
+        set_start(&mut session, 20, 0);
         app.edit = Some(session);
         app.save_edit();
 
@@ -2491,59 +2057,198 @@ mod sort_index_invariant_tests {
             Some((DATE, 2)),
             "selection must follow the entry to its sorted position"
         );
-        let _ = std::fs::remove_file(&path);
     }
 
-    /// Regression: when persist fails, the restored session must stay
-    /// anchored to the edited entry so a retry save does not overwrite an
-    /// unrelated entry at the stale pre-sort index.
+    // -- Someone else changed the file -------------------------------------------
+
+    fn external() -> TimeEntry {
+        entry("07:00", Some("08:00"), "external")
+    }
+
+    fn kept_external(app: &App) -> bool {
+        on_disk(app).days[&DATE].iter().any(|e| e.description == "external")
+            && app.file().days[&DATE].iter().any(|e| e.description == "external")
+    }
+
+    /// Without watching, the next save notices the change: it is refused,
+    /// the file reloaded and the form kept, and saving again keeps both.
     #[test]
-    fn edit_save_retry_after_failed_persist_targets_same_entry() {
+    fn edit_save_after_an_external_change_reloads_and_keeps_the_form() {
         let mut app = app_with_days(vec![(
             DATE,
-            vec![
-                entry("09:00", Some("10:00"), "a"),
-                entry("11:00", Some("12:00"), "b"),
-                entry("13:00", Some("14:00"), "c"),
-            ],
+            vec![entry("09:00", Some("10:00"), "a"), entry("11:00", Some("12:00"), "b")],
         )]);
-        // A directory path makes the write fail while everything else works.
-        app.path = std::env::temp_dir();
-        app.watch = FileWatch::new(&app.path.clone(), false);
-
         app.start_edit_by_index(DATE, 0);
-        let mut session = app.edit.take().expect("edit open");
-        if let FieldWidget::Time { time, .. } = &mut session.widget {
-            *time = NaiveTime::from_hms_opt(20, 0, 0).unwrap();
-        } else {
-            panic!("expected Time widget for Start");
+        if let Some(edit) = &mut app.edit {
+            edit.draft.description = "edited".into();
         }
-        session.modified = true;
-        app.edit = Some(session);
+        edit_on_disk(&app, |file| file.days.get_mut(&DATE).unwrap().push(external()));
 
         app.save_edit();
-        assert!(app.edit.is_some(), "failed persist must keep the session");
-        assert!(app.persist_failed);
+        assert!(app.edit.is_some(), "the form keeps what was typed");
+        assert!(has_message(&app, "Press Ctrl+S"));
+        assert!(kept_external(&app), "reloaded");
 
-        // Point at a writable file and retry.
-        let path = std::env::temp_dir().join("rtime_edit_save_retry_test.yaml");
-        app.path = path.clone();
-        app.watch = FileWatch::new(&path, false);
         app.save_edit();
-
-        assert!(app.edit.is_none(), "retry save should succeed");
-        let day = &app.file.days[&DATE];
+        assert!(app.edit.is_none(), "saved into the reloaded file");
+        assert!(kept_external(&app), "the other change survives");
+        let day = &on_disk(&app).days[&DATE];
         assert_eq!(day.len(), 3);
-        assert!(
-            day.iter().any(|e| e.start == "11:00" && e.description == "b"),
-            "unrelated entry 'b' must survive the retry"
+        assert!(day.iter().any(|e| e.start == "09:00" && e.description == "edited"));
+        assert!(!day.iter().any(|e| e.description == "a"), "edited, not copied");
+    }
+
+    #[test]
+    fn new_entry_after_an_external_change_is_saved_on_the_second_try() {
+        let mut app = app_with_days(vec![(DATE, vec![entry("09:00", Some("10:00"), "a")])]);
+        app.add_entry_and_start_edit(DATE);
+        edit_on_disk(&app, |file| file.days.get_mut(&DATE).unwrap().push(external()));
+
+        app.save_edit();
+        assert!(app.edit.is_some());
+        app.save_edit();
+        assert!(app.edit.is_none());
+        assert!(kept_external(&app));
+        assert_eq!(on_disk(&app).days[&DATE].len(), 3);
+    }
+
+    /// The entry under an open form was changed by someone else: saving
+    /// would overwrite their version, so it is refused.
+    #[test]
+    fn edit_of_an_entry_changed_outside_is_refused() {
+        let mut app = app_with_days(vec![(DATE, vec![entry("09:00", Some("10:00"), "a")])]);
+        app.start_edit_by_index(DATE, 0);
+        if let Some(edit) = &mut app.edit {
+            edit.draft.description = "mine".into();
+        }
+        edit_on_disk(&app, |file| file.days.get_mut(&DATE).unwrap()[0].description = "theirs".into());
+
+        app.save_edit();
+        app.save_edit();
+        assert!(app.edit.is_some());
+        assert!(has_message(&app, "changed or deleted outside rtime"));
+        assert_eq!(on_disk(&app).days[&DATE][0].description, "theirs");
+    }
+
+    #[test]
+    fn delete_after_an_external_change_is_refused_and_reloads() {
+        let mut app = app_with_days(vec![(DATE, vec![entry("09:00", Some("10:00"), "a")])]);
+        edit_on_disk(&app, |file| file.days.get_mut(&DATE).unwrap().push(external()));
+
+        app.delete_entry_by_index(DATE, 0);
+        assert!(has_message(&app, "changed outside rtime"));
+        assert!(kept_external(&app));
+        assert_eq!(on_disk(&app).days[&DATE].len(), 2, "nothing deleted");
+        assert!(app.undo_slot.is_none(), "nothing to undo");
+    }
+
+    /// The minutely live save finds the change, reloads, and tracking goes on.
+    #[test]
+    fn live_save_after_an_external_change_reloads_and_keeps_tracking() {
+        let (mut app, clock) = app_with_clock(
+            vec![(DATE, vec![entry("09:00", Some("10:00"), "a"), entry("11:00", Some("11:30"), "live")])],
+            test_now(),
         );
-        assert_eq!(
-            day.iter().filter(|e| e.start == "20:00").count(),
-            1,
-            "the edited entry must exist exactly once"
+        app.toggle_live_tracking(DATE, 1);
+        edit_on_disk(&app, |file| file.days.get_mut(&DATE).unwrap().push(external()));
+
+        *clock.lock().unwrap() = DATE.and_hms_opt(12, 2, 0).unwrap();
+        app.tick_live();
+        assert!(kept_external(&app));
+        assert!(has_message(&app, "Reloaded from disk"));
+        let live = app.live_id().expect("still tracking");
+        let (d, i) = app.locate_entry(live).unwrap();
+        assert_eq!(app.file().days[&d][i].description, "live");
+
+        *clock.lock().unwrap() = DATE.and_hms_opt(12, 5, 0).unwrap();
+        app.tick_live();
+        assert!(kept_external(&app), "the next live save keeps it");
+        let disk = on_disk(&app);
+        let live = disk.days[&DATE].iter().find(|e| e.description == "live").unwrap();
+        assert_eq!(live.end_time.as_deref(), Some("12:05"));
+    }
+
+    /// The usual editor case: its buffer is a few live saves old, so the
+    /// live entry in it has an older end. Tracking goes on all the same.
+    #[test]
+    fn live_save_after_an_editor_saved_an_older_buffer_keeps_tracking() {
+        let (mut app, clock) = app_with_clock(
+            vec![(DATE, vec![entry("09:00", Some("10:00"), "a"), entry("11:00", Some("11:30"), "live")])],
+            test_now(),
         );
-        let _ = std::fs::remove_file(&path);
+        app.toggle_live_tracking(DATE, 1);
+        *clock.lock().unwrap() = DATE.and_hms_opt(12, 2, 0).unwrap();
+        app.tick_live();
+        let buffer = on_disk(&app);
+        *clock.lock().unwrap() = DATE.and_hms_opt(12, 4, 0).unwrap();
+        app.tick_live();
+
+        let mut edited = buffer;
+        edited.days.get_mut(&DATE).unwrap().push(external());
+        std::fs::write(app.session.path(), rtime_core::model::timesheet_yaml(&mut edited).unwrap()).unwrap();
+
+        *clock.lock().unwrap() = DATE.and_hms_opt(12, 6, 0).unwrap();
+        app.tick_live();
+        assert!(kept_external(&app));
+        assert!(app.live_id().is_some(), "still tracking");
+        *clock.lock().unwrap() = DATE.and_hms_opt(12, 8, 0).unwrap();
+        app.tick_live();
+        let disk = on_disk(&app);
+        let live = disk.days[&DATE].iter().find(|e| e.description == "live").unwrap();
+        assert_eq!(live.end_time.as_deref(), Some("12:08"));
+    }
+
+    /// A start corrected in an editor is taken over; tracking goes on.
+    #[test]
+    fn a_start_corrected_outside_keeps_tracking() {
+        let (mut app, clock) = app_with_clock(
+            vec![(DATE, vec![entry("09:00", Some("10:00"), "a"), entry("11:00", Some("11:30"), "live")])],
+            test_now(),
+        );
+        app.toggle_live_tracking(DATE, 1);
+        edit_on_disk(&app, |file| {
+            let live = file.days.get_mut(&DATE).unwrap().iter_mut().find(|e| e.description == "live").unwrap();
+            live.start = "10:30".into();
+            live.end_time = Some("11:58".into()); // a buffer one save behind
+        });
+
+        *clock.lock().unwrap() = DATE.and_hms_opt(12, 2, 0).unwrap();
+        app.tick_live();
+        let live = app.live_id().expect("still tracking");
+        let (d, i) = app.locate_entry(live).unwrap();
+        assert_eq!(app.file().days[&d][i].start, "10:30");
+        assert!(has_message(&app, "live tracking continues with the changes"));
+
+        *clock.lock().unwrap() = DATE.and_hms_opt(12, 4, 0).unwrap();
+        app.tick_live();
+        let disk = on_disk(&app);
+        let live = disk.days[&DATE].iter().find(|e| e.description == "live").unwrap();
+        assert_eq!((live.start.as_str(), live.end_time.as_deref()), ("10:30", Some("12:04")));
+    }
+
+    #[test]
+    fn deleting_the_tracked_entry_outside_ends_tracking_with_a_message() {
+        let mut app = app_with_days(vec![(DATE, vec![entry("09:00", Some("10:00"), "a"), entry("11:00", Some("11:30"), "live")])]);
+        app.toggle_live_tracking(DATE, 1);
+        edit_on_disk(&app, |file| file.days.get_mut(&DATE).unwrap().retain(|e| e.description != "live"));
+
+        app.try_auto_reload();
+        assert!(app.live_id().is_none());
+        assert!(has_message(&app, "Live tracking ended"));
+    }
+
+    /// With `-w` the change is picked up without a save, live tracking kept.
+    #[test]
+    fn watch_reloads_and_keeps_tracking() {
+        let mut app = app_with_days(vec![(DATE, vec![entry("11:00", Some("11:30"), "live")])]);
+        app.toggle_live_tracking(DATE, 0);
+        app.start_edit_by_index(DATE, 0);
+        edit_on_disk(&app, |file| file.days.get_mut(&DATE).unwrap().push(external()));
+
+        app.try_auto_reload();
+        assert!(kept_external(&app));
+        assert!(app.live_id().is_some(), "tracking survives the reload");
+        assert!(app.edit.is_some(), "an open form survives the reload");
     }
 }
 
@@ -2552,57 +2257,13 @@ mod accordion_tests {
 
     use chrono::NaiveDate;
 
-    use rtime_core::edit::collect_entry_metadata;
-    use rtime_core::model::{TimeEntry, TimesheetFile};
+    use rtime_core::model::TimeEntry;
 
+    use super::test_support::{add, app_with_days, on_disk, DATE};
     use super::*;
 
     fn test_app_with_day(date: NaiveDate, entries: Vec<TimeEntry>) -> App {
-        let mut file = TimesheetFile {
-            days: Default::default(),
-        };
-        file.days.insert(date, entries);
-        let (all_tags, all_projects, all_accounts, all_descriptions) =
-            collect_entry_metadata(&file);
-
-        let mut app = App {
-            file,
-            path: std::env::temp_dir().join("rtime_tui_test.yaml"),
-            filters: Filters::new(chrono::NaiveDate::default(), &all_accounts, &all_projects, &all_tags),
-            theme: Theme::default(),
-            focus: Panel::Entries,
-            filter_cursor: 0,
-            show_help: false,
-            collapsed_table_state: TableState::default(),
-            expanded_days: BTreeSet::new(),
-            newest_first: true,
-            group_by_account: false,
-            account_table_state: TableState::default(),
-            filtered_rows: Vec::new(),
-            day_summaries: Vec::new(),
-            display_rows: Vec::new(),
-            account_summaries: Vec::new(),
-            validation_issues: Vec::new(),
-            invalid_entries: HashSet::new(),
-            all_tags,
-            all_projects,
-            all_accounts,
-            all_descriptions,
-            favorites: rtime_core::config::FavoritesSource::default(),
-            edit: None,
-            undo_slot: None,
-            persist_failed: false,
-            message_log: Vec::new(),
-            message_scroll_offset: 0,
-            message_scroll_pending: false,
-            messages_panel_width: 80,
-            messages_viewport_lines: MESSAGES_VIEWPORT_LINES,
-            validation_summary: None,
-            watch: FileWatch::new(&std::env::temp_dir().join("rtime_tui_test.yaml"), false),
-            live_entry: None,
-            last_auto_save: Instant::now(),
-        };
-        app.recompute();
+        let mut app = app_with_days(vec![(date, entries)]);
         app.collapsed_table_state.select(Some(0));
         app
     }
@@ -2621,150 +2282,74 @@ mod accordion_tests {
         }
     }
 
-    const DATE: NaiveDate = match NaiveDate::from_ymd_opt(2026, 6, 24) {
-        Some(d) => d,
-        None => panic!("invalid test date"),
-    };
+    fn later() -> TimeEntry {
+        TimeEntry {
+            project: "Q".into(),
+            start: "13:00".into(),
+            end_time: Some("17:00".into()),
+            description: String::new(),
+            ..sample_entry()
+        }
+    }
 
-    #[test]
-    fn default_newest_first_puts_latest_day_on_top() {
-        let older = NaiveDate::from_ymd_opt(2026, 6, 23).unwrap();
-        let mut app = test_app_with_day(DATE, vec![sample_entry()]);
-        app.file.days.insert(older, vec![sample_entry()]);
-        app.refresh_metadata();
-        app.recompute();
-
-        assert!(app.newest_first);
-        let day_dates: Vec<NaiveDate> = app
-            .display_rows
+    fn day_dates(app: &App) -> Vec<NaiveDate> {
+        app.display_rows
             .iter()
             .filter_map(|row| match row {
                 DisplayRow::Day(si) => Some(app.day_summaries[*si].date),
                 _ => None,
             })
-            .collect();
-        assert_eq!(day_dates, vec![DATE, older]);
+            .collect()
+    }
+
+    fn entry_indices(app: &App) -> Vec<usize> {
+        app.display_rows
+            .iter()
+            .filter_map(|row| match row {
+                DisplayRow::Entry(ri) => Some(app.filtered_rows[*ri].entry_index),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn default_newest_first_puts_latest_day_on_top() {
+        let older = NaiveDate::from_ymd_opt(2026, 6, 23).unwrap();
+        let mut app = test_app_with_day(DATE, vec![sample_entry()]);
+        add(&mut app, older, sample_entry());
+
+        assert!(app.newest_first);
+        assert_eq!(day_dates(&app), vec![DATE, older]);
     }
 
     #[test]
     fn toggle_entries_sort_reverses_day_order() {
         let older = NaiveDate::from_ymd_opt(2026, 6, 23).unwrap();
         let mut app = test_app_with_day(DATE, vec![sample_entry()]);
-        app.file.days.insert(older, vec![sample_entry()]);
-        app.refresh_metadata();
-        app.recompute();
+        add(&mut app, older, sample_entry());
 
         app.toggle_entries_sort();
 
         assert!(!app.newest_first);
-        let day_dates: Vec<NaiveDate> = app
-            .display_rows
-            .iter()
-            .filter_map(|row| match row {
-                DisplayRow::Day(si) => Some(app.day_summaries[*si].date),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(day_dates, vec![older, DATE]);
+        assert_eq!(day_dates(&app), vec![older, DATE]);
     }
 
     #[test]
     fn newest_first_reverses_within_day_entry_order() {
-        let later = TimeEntry {
-            id: rtime_core::model::EntryId::fresh(),
-            project: "Q".into(),
-            account: "A".into(),
-            start: "13:00".into(),
-            end_time: Some("17:00".into()),
-            break_mins: 0,
-            billable: true,
-            description: String::new(),
-            tags: Vec::new(),
-        };
-        // Intentionally unsorted on disk; recompute normalizes to ascending start time.
-        let mut app = test_app_with_day(DATE, vec![later.clone(), sample_entry()]);
-        assert_eq!(app.file.days[&DATE][0].start, "09:00");
-        assert_eq!(app.file.days[&DATE][1].start, "13:00");
+        // Intentionally unsorted on disk; the session sorts by start time.
+        let mut app = test_app_with_day(DATE, vec![later(), sample_entry()]);
+        assert_eq!(app.file().days[&DATE][0].start, "09:00");
+        assert_eq!(app.file().days[&DATE][1].start, "13:00");
         app.toggle_day_expansion(DATE);
-
-        let entry_indices: Vec<usize> = app
-            .display_rows
-            .iter()
-            .filter_map(|row| match row {
-                DisplayRow::Entry(ri) => Some(app.filtered_rows[*ri].entry_index),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(entry_indices, vec![1, 0]);
+        assert_eq!(entry_indices(&app), vec![1, 0]);
 
         app.toggle_entries_sort();
-        let entry_indices: Vec<usize> = app
-            .display_rows
-            .iter()
-            .filter_map(|row| match row {
-                DisplayRow::Entry(ri) => Some(app.filtered_rows[*ri].entry_index),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(entry_indices, vec![0, 1]);
-    }
-
-    #[test]
-    fn start_time_edit_reorders_entries_in_file() {
-        let later = TimeEntry {
-            id: rtime_core::model::EntryId::fresh(),
-            project: "Q".into(),
-            account: "A".into(),
-            start: "13:00".into(),
-            end_time: Some("17:00".into()),
-            break_mins: 0,
-            billable: true,
-            description: String::new(),
-            tags: Vec::new(),
-        };
-        let mut app = test_app_with_day(DATE, vec![sample_entry(), later]);
-        app.file.days.get_mut(&DATE).unwrap()[1].start = "08:00".into();
-        app.recompute();
-        assert_eq!(app.file.days[&DATE][0].start, "08:00");
-        assert_eq!(app.file.days[&DATE][1].start, "09:00");
-    }
-
-    #[test]
-    fn live_entry_id_survives_start_time_sort() {
-        let later = TimeEntry {
-            id: rtime_core::model::EntryId::fresh(),
-            project: "Q".into(),
-            account: "A".into(),
-            start: "13:00".into(),
-            end_time: Some("17:00".into()),
-            break_mins: 0,
-            billable: true,
-            description: String::new(),
-            tags: Vec::new(),
-        };
-        let live_id = later.id;
-        let mut app = test_app_with_day(DATE, vec![later, sample_entry()]);
-        // Reintroduce unsorted file order while live_entry tracks the 13:00 row.
-        app.file.days.get_mut(&DATE).unwrap().swap(0, 1);
-        app.live_entry = Some(live_id);
-        app.recompute();
-        assert_eq!(app.live_entry, Some(live_id));
+        assert_eq!(entry_indices(&app), vec![0, 1]);
     }
 
     #[test]
     fn toggle_entries_sort_preserves_selection() {
-        let second = TimeEntry {
-            id: rtime_core::model::EntryId::fresh(),
-            project: "Q".into(),
-            account: "A".into(),
-            start: "13:00".into(),
-            end_time: Some("17:00".into()),
-            break_mins: 0,
-            billable: true,
-            description: String::new(),
-            tags: Vec::new(),
-        };
-        let mut app = test_app_with_day(DATE, vec![sample_entry(), second]);
+        let mut app = test_app_with_day(DATE, vec![sample_entry(), later()]);
         app.select_collapsed_entry(DATE, 1);
         let sel_before = app.collapsed_table_state.selected().unwrap();
 
@@ -2791,9 +2376,7 @@ mod accordion_tests {
     fn expand_all_then_collapse_all() {
         let other_date = NaiveDate::from_ymd_opt(2026, 6, 23).unwrap();
         let mut app = test_app_with_day(DATE, vec![sample_entry()]);
-        app.file.days.insert(other_date, vec![sample_entry()]);
-        app.refresh_metadata();
-        app.recompute();
+        add(&mut app, other_date, sample_entry());
 
         app.expand_all_days();
         assert_eq!(app.expanded_days.len(), 2);
@@ -2812,116 +2395,68 @@ mod accordion_tests {
 
         app.delete_entry_by_index(DATE, 0);
 
-        assert!(!app.file.days.contains_key(&DATE));
+        assert!(!app.file().days.contains_key(&DATE));
         assert!(!app.expanded_days.contains(&DATE));
     }
 
     #[test]
     fn toggle_live_tracking_sets_and_clears_end_time() {
-        let today = Local::now().date_naive();
-        let mut app = test_app_with_day(today, vec![sample_entry()]);
-        app.toggle_live_tracking(today, 0);
-        let live_id = app.file.days[&today][0].id;
-        assert_eq!(app.live_entry, Some(live_id));
-        assert_eq!(app.file.days[&today][0].end_time, None);
+        let mut app = test_app_with_day(DATE, vec![sample_entry()]);
+        app.toggle_live_tracking(DATE, 0);
+        let live_id = app.file().days[&DATE][0].id;
+        assert_eq!(app.live_id(), Some(live_id));
+        assert_eq!(app.file().days[&DATE][0].end_time, None);
+        assert_eq!(on_disk(&app).days[&DATE][0].end_time.as_deref(), Some("12:00"));
 
-        app.toggle_live_tracking(today, 0);
-        assert!(app.live_entry.is_none());
-        assert!(app.file.days[&today][0].end_time.is_some());
+        app.toggle_live_tracking(DATE, 0);
+        assert!(app.live_id().is_none());
+        assert_eq!(app.file().days[&DATE][0].end_time.as_deref(), Some("12:00"));
     }
 
     #[test]
-    fn tick_live_skips_during_edit() {
-        let today = Local::now().date_naive();
-        let mut app = test_app_with_day(today, vec![sample_entry()]);
-        app.toggle_live_tracking(today, 0);
-        app.start_edit_by_index(today, 0);
-        let net_before = app.filtered_rows[0].net_minutes;
-        std::thread::sleep(Duration::from_millis(1100));
-        app.tick_live();
-        assert_eq!(app.filtered_rows[0].net_minutes, net_before);
-    }
-
-    #[test]
-    fn delete_entry_adjusts_live_index() {
-        let today = Local::now().date_naive();
+    fn delete_entry_keeps_live_tracking_on_its_entry() {
         let second = TimeEntry {
-            id: rtime_core::model::EntryId::fresh(),
-            project: "Q".into(),
-            account: "A".into(),
-            start: "13:00".into(),
-            end_time: Some("17:00".into()),
-            break_mins: 0,
-            billable: true,
-            description: String::new(),
-            tags: Vec::new(),
+            start: "10:00".into(),
+            end_time: Some("11:00".into()),
+            ..later()
         };
-        let live_id = second.id;
-        let mut app = test_app_with_day(today, vec![sample_entry(), second]);
-        app.toggle_live_tracking(today, 1);
-        app.delete_entry_by_index(today, 0);
-        assert_eq!(app.live_entry, Some(live_id));
-    }
-
-    #[test]
-    fn undo_delete_restores_live_index() {
-        let today = Local::now().date_naive();
-        let second = TimeEntry {
-            id: rtime_core::model::EntryId::fresh(),
-            project: "Q".into(),
-            account: "A".into(),
-            start: "13:00".into(),
-            end_time: Some("17:00".into()),
-            break_mins: 0,
-            billable: true,
-            description: String::new(),
-            tags: Vec::new(),
-        };
-        let live_id = second.id;
-        let mut app = test_app_with_day(today, vec![sample_entry(), second]);
-        app.toggle_live_tracking(today, 1);
-        app.delete_entry_by_index(today, 0);
-        assert_eq!(app.live_entry, Some(live_id));
+        let mut app = test_app_with_day(DATE, vec![sample_entry(), second]);
+        app.toggle_live_tracking(DATE, 1);
+        let live_id = app.live_id().expect("live");
+        assert_eq!(app.file().days[&DATE][1].id, live_id, "continued in place");
+        app.delete_entry_by_index(DATE, 0);
+        assert_eq!(app.live_id(), Some(live_id));
         app.undo_delete();
-        assert_eq!(app.live_entry, Some(live_id));
-        assert_eq!(app.file.days[&today][0].project, "P");
+        assert_eq!(app.live_id(), Some(live_id));
+        assert_eq!(app.file().days[&DATE][0].project, "P");
     }
 
+    /// Deleting the live entry stops tracking; brought back, it keeps the
+    /// end it had when it was deleted instead of running on.
     #[test]
-    fn remove_entry_by_id_keeps_unrelated_live_entry() {
-        let today = Local::now().date_naive();
-        let first = sample_entry();
-        let other_id = first.id;
-        let second = TimeEntry {
-            id: rtime_core::model::EntryId::fresh(),
-            project: "Q".into(),
-            account: "A".into(),
-            start: "13:00".into(),
-            end_time: Some("17:00".into()),
-            break_mins: 0,
-            billable: true,
-            description: String::new(),
-            tags: Vec::new(),
-        };
-        let live_id = second.id;
-        let mut app = test_app_with_day(today, vec![first, second]);
-        app.toggle_live_tracking(today, 1);
-        app.remove_entry_by_id(other_id);
-        assert_eq!(app.live_entry, Some(live_id));
+    fn undo_of_the_deleted_live_entry_restores_it_with_an_end() {
+        let mut app = test_app_with_day(DATE, vec![sample_entry()]);
+        app.toggle_live_tracking(DATE, 0);
+        app.delete_entry_by_index(DATE, 0);
+        assert!(app.live_id().is_none());
+        app.undo_delete();
+        assert!(app.live_id().is_none());
+        assert_eq!(app.file().days[&DATE][0].end_time.as_deref(), Some("12:00"));
     }
 
     #[test]
     fn live_tracking_an_old_entry_tracks_a_copy_for_today() {
-        let mut app = test_app_with_day(DATE, vec![sample_entry()]);
-        let before = app.file.days[&DATE][0].clone();
-        app.toggle_live_tracking(DATE, 0);
+        let yesterday = DATE.pred_opt().unwrap();
+        let mut app = test_app_with_day(yesterday, vec![sample_entry()]);
+        let before = app.file().days[&yesterday][0].clone();
+        app.toggle_live_tracking(yesterday, 0);
 
-        assert_eq!(app.file.days[&DATE][0].end_time, before.end_time, "the old entry keeps its times");
-        let today = Local::now().date_naive();
-        let (date, index) = app.locate_entry(app.live_entry.expect("live")).unwrap();
-        assert_eq!(date, today);
-        let copy = &app.file.days[&today][index];
+        assert_eq!(app.file().days[&yesterday][0].end_time, before.end_time, "the old entry keeps its times");
+        let (date, index) = app.locate_entry(app.live_id().expect("live")).unwrap();
+        assert_eq!(date, DATE);
+        let copy = &app.file().days[&DATE][index];
         assert_eq!((&copy.project, copy.end_time.as_ref()), (&before.project, None));
+        assert_eq!(copy.start, "12:00");
     }
 }
 
@@ -2932,7 +2467,7 @@ mod filter_tests {
     use rtime_core::filter::{all_active, NO_VALUE};
     use rtime_core::model::{EntryId, TimeEntry};
 
-    use super::sort_index_invariant_tests::app_with_days;
+    use super::test_support::{add, app_with_days};
     use super::*;
 
     fn date(y: i32, m: u32, d: u32) -> NaiveDate {
@@ -2990,7 +2525,7 @@ mod filter_tests {
     fn month_filter_keeps_only_that_month() {
         let mut app = billing_app();
         app.set_month_filter(date(2026, 9, 20));
-        assert_eq!(app.filters.month, date(2026, 9, 1));
+        assert_eq!(app.filters().month, date(2026, 9, 1));
         assert_eq!(
             visible_dates(&app),
             vec![date(2026, 9, 7), date(2026, 9, 13), date(2026, 9, 14)]
@@ -3002,18 +2537,18 @@ mod filter_tests {
         let mut app = billing_app();
         app.set_month_filter(date(2026, 12, 5));
         app.step_period(1);
-        assert_eq!(app.filters.month, date(2027, 1, 1));
+        assert_eq!(app.filters().month, date(2027, 1, 1));
         app.step_period(-1);
-        assert_eq!(app.filters.month, date(2026, 12, 1));
+        assert_eq!(app.filters().month, date(2026, 12, 1));
     }
 
     #[test]
     fn step_period_from_all_switches_to_month() {
         let mut app = billing_app();
-        app.filters.month = date(2026, 10, 1);
+        app.filters_mut().month = date(2026, 10, 1);
         app.step_period(-1);
-        assert_eq!(app.filters.date, DateFilter::Month);
-        assert_eq!(app.filters.month, date(2026, 9, 1));
+        assert_eq!(app.filters().date, DateFilter::Month);
+        assert_eq!(app.filters().month, date(2026, 9, 1));
     }
 
     #[test]
@@ -3021,9 +2556,9 @@ mod filter_tests {
         let mut app = billing_app();
         // Thursday 17.09. lies in the week after 07.–13.09.
         app.set_week_filter(date(2026, 9, 17));
-        assert_eq!(app.filters.week, date(2026, 9, 14));
+        assert_eq!(app.filters().week, date(2026, 9, 14));
         app.step_period(-1);
-        assert_eq!(app.filters.week, date(2026, 9, 7));
+        assert_eq!(app.filters().week, date(2026, 9, 7));
         // Sunday 13.09. still belongs to that week, Monday 14.09. does not.
         assert_eq!(visible_dates(&app), vec![date(2026, 9, 7), date(2026, 9, 13)]);
     }
@@ -3037,7 +2572,7 @@ mod filter_tests {
             BillableFilter::All,
         ] {
             app.cycle_billable();
-            assert_eq!(app.filters.billable, expected);
+            assert_eq!(app.filters().billable, expected);
         }
         // The badge shows the state; `b` must not pop the messages panel open.
         assert!(app.message_log.is_empty());
@@ -3048,20 +2583,14 @@ mod filter_tests {
         let mut app = billing_app();
         put_cursor_on(&mut app, "Non-billable");
         app.toggle_current_filter();
-        assert_eq!(app.filters.billable, BillableFilter::NonBillable);
+        assert_eq!(app.filters().billable, BillableFilter::NonBillable);
         assert!(app.filtered_rows.iter().all(|r| !r.billable));
     }
 
     #[test]
     fn isolating_an_account_drops_entries_without_account() {
         let mut app = billing_app();
-        app.file
-            .days
-            .get_mut(&date(2026, 9, 7))
-            .unwrap()
-            .push(entry("", "13:00", "14:00", true));
-        app.refresh_metadata();
-        app.recompute();
+        add(&mut app, date(2026, 9, 7), entry("", "13:00", "14:00", true));
         // Blank accounts are offered as their own value and shown by default.
         assert!(app.build_filter_items().iter().any(|i| i.label == "  ☑ (no account)"));
         // 9h of fixture time plus the new hour.
@@ -3118,12 +2647,7 @@ mod filter_tests {
     #[test]
     fn account_filter_hides_unchecked_accounts_but_not_blank_ones() {
         let mut app = billing_app();
-        app.file
-            .days
-            .get_mut(&date(2026, 10, 1))
-            .unwrap()
-            .push(entry("", "13:00", "14:00", true));
-        app.refresh_metadata();
+        add(&mut app, date(2026, 10, 1), entry("", "13:00", "14:00", true));
         put_cursor_on(&mut app, "ACME");
         app.toggle_current_filter();
 
@@ -3136,9 +2660,9 @@ mod filter_tests {
         let mut app = billing_app();
         put_cursor_on(&mut app, "INT");
         app.isolate_current_filter();
-        assert_eq!(app.filters.accounts, BTreeSet::from(["INT".to_string()]));
+        assert_eq!(app.filters().accounts, BTreeSet::from(["INT".to_string()]));
         app.isolate_current_filter();
-        assert_eq!(app.filters.accounts, all_active(&app.all_accounts));
+        assert_eq!(app.filters().accounts, all_active(&app.session.names().accounts));
     }
 
     #[test]
@@ -3204,12 +2728,7 @@ mod filter_tests {
     #[test]
     fn account_summaries_follow_the_filters() {
         let mut app = billing_app();
-        app.file
-            .days
-            .get_mut(&date(2026, 9, 14))
-            .unwrap()
-            .push(entry("", "13:00", "14:00", false));
-        app.refresh_metadata();
+        add(&mut app, date(2026, 9, 14), entry("", "13:00", "14:00", false));
         app.set_month_filter(date(2026, 9, 1));
         assert_eq!(
             account_rows(&app),
@@ -3241,7 +2760,7 @@ mod filter_tests {
 
         app.drill_into_selected_account();
         assert!(!app.group_by_account);
-        assert_eq!(app.filters.date, DateFilter::Month, "date filter is kept");
+        assert_eq!(app.filters().date, DateFilter::Month, "date filter is kept");
         assert!(app.filtered_rows.iter().all(|r| r.account == "OTHER"));
         assert_eq!(app.collapsed_table_state.selected(), Some(0));
     }
@@ -3346,14 +2865,14 @@ mod filter_tests {
     #[test]
     fn arrow_keys_step_only_on_period_radios() {
         let mut app = billing_app();
-        app.filters.month = date(2026, 10, 1);
+        app.filters_mut().month = date(2026, 10, 1);
         put_cursor_on(&mut app, "Oct 2026");
         app.step_period_at_cursor(-1);
-        assert_eq!(app.filters.date, DateFilter::Month);
-        assert_eq!(app.filters.month, date(2026, 9, 1));
+        assert_eq!(app.filters().date, DateFilter::Month);
+        assert_eq!(app.filters().month, date(2026, 9, 1));
 
         put_cursor_on(&mut app, "ACME");
         app.step_period_at_cursor(-1);
-        assert_eq!(app.filters.month, date(2026, 9, 1));
+        assert_eq!(app.filters().month, date(2026, 9, 1));
     }
 }

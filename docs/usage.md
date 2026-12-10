@@ -235,7 +235,7 @@ Multiple days can be expanded at once. `▼` marks expanded days, `▶` marks co
 | `E`                   | Open file in `$EDITOR`        | —              | —              |
 | `n`                   | Add new entry (creation flow) | —              | —              |
 | `x`                   | Delete selected entry         | —              | —              |
-| `s`                   | Save to disk                  | —              | —              |
+| `s`                   | Save now                      | —              | —              |
 | `a`                   | Date filter: All              | same           | —              |
 | `m`                   | Date filter: current month    | same           | —              |
 | `w`                   | Date filter: current week     | same           | —              |
@@ -337,7 +337,9 @@ Expected numbers for **September 2026** (`m`, then `<` until `Sep 2026`):
 
 ### Editing
 
-Changes are saved to disk automatically when you save an entry, delete, or toggle live tracking. The `s` key still flushes manually; `!` in the summary bar means the last save failed.
+Changes are saved to disk automatically when you save an entry, delete, or toggle live tracking; while an entry is tracked, the file is saved once a minute. The `s` key saves right away (useful to update the end of the tracked entry).
+
+rtime never overwrites a change someone else made to the file (an editor, a sync client, one of the desktop apps). Before every save it checks that the file still holds what rtime last read or wrote. If not, the save is refused, the file is reloaded, and a message asks you to make your change again; an open entry form keeps what you typed, so `Ctrl+S` saves it into the reloaded file. This works with and without the file watcher.
 
 #### Entry form (create and edit)
 
@@ -448,7 +450,7 @@ A missing file means no favorites. If the file cannot be read or parsed, includi
 
 Favorites live outside the timesheet on purpose: the timesheet has only dates at its top level, and tools that read it rely on that.
 
-File-watcher reload is deferred while the form is open. External editor (`E`) is always available.
+A reload (file watcher or `E`) keeps the form open with what you typed. External editor (`E`) is always available.
 
 #### File watcher
 
@@ -457,9 +459,10 @@ Use `--watch` (or `-w`) at startup, or press `W` during the session, to enable a
 When watch mode is active, a `W●` indicator appears in the summary bar.
 
 - Changes are detected via file modification time, with a short debounce to handle multi-step editor saves.
-- Reload is deferred while the entry form is open.
-- If the file changes externally while a reload is deferred, the next in-app save wins: the external change is overwritten and a warning appears in the messages panel.
+- An open entry form stays open across a reload; save it with `Ctrl+S` as usual.
+- Live tracking continues across a reload. Changes to the tracked entry (a corrected start, another description) are taken over; its end stays rtime's while it runs, so an end written into the file is replaced by the next save; stop tracking with `L` or `p`. Tracking ends only when the entry is deleted or moved to another day. Either way a message tells you.
 - Saving does not trigger a spurious reload.
+- Without the watcher, an external change is still never overwritten: the next save notices it and reloads instead.
 
 #### Color theme
 

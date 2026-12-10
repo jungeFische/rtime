@@ -1,16 +1,14 @@
 use std::io;
 use std::time::Duration;
 
-use chrono::Local;
 use ratatui::{
     DefaultTerminal,
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
 };
 
 use rtime_core::filter::DateFilter;
-use rtime_core::watcher::WatchEvent;
 
-use super::{edit::EditField, App, AppMessageKind, DisplayRow, Panel, draw};
+use super::{edit::EditField, App, DisplayRow, Panel, draw};
 
 pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
     const POLL_MS: u64 = 200;
@@ -53,13 +51,6 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                     || (key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL))
                 {
-                    if app.persist_failed {
-                        app.push_app_message(
-                            AppMessageKind::Warning,
-                            "Last save failed — fix and press s before quitting",
-                        );
-                        continue;
-                    }
                     return Ok(());
                 }
 
@@ -140,13 +131,13 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                 },
 
                 KeyCode::Char('a') => {
-                    app.filters.date = DateFilter::All;
+                    app.filters_mut().date = DateFilter::All;
                     app.recompute();
                 }
-                KeyCode::Char('m') => app.set_month_filter(Local::now().date_naive()),
-                KeyCode::Char('w') => app.set_week_filter(Local::now().date_naive()),
+                KeyCode::Char('m') => app.set_month_filter(app.today()),
+                KeyCode::Char('w') => app.set_week_filter(app.today()),
                 KeyCode::Char('d') => {
-                    app.filters.date = DateFilter::Today;
+                    app.filters_mut().date = DateFilter::Today;
                     app.recompute();
                 }
                 KeyCode::Char('<') => app.step_period(-1),
@@ -180,24 +171,11 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
                     }
                 }
 
-                KeyCode::Char('s') => {
-                    match app.save() {
-                        Ok(()) => {
-                            app.push_app_message(AppMessageKind::Info, "Saved");
-                            app.persist_failed = false;
-                        }
-                        Err(e) => {
-                            app.push_app_message(AppMessageKind::Error, format!("Save failed: {e}"));
-                            app.persist_failed = true;
-                        }
-                    }
-                }
+                KeyCode::Char('s') => app.save(),
 
                 KeyCode::Char('n') => {
                     if app.focus == Panel::Entries {
-                        let date = app
-                            .selected_day()
-                            .unwrap_or_else(|| chrono::Local::now().date_naive());
+                        let date = app.selected_day().unwrap_or_else(|| app.today());
                         app.add_entry_and_start_edit(date);
                     }
                 }
@@ -247,12 +225,9 @@ pub(super) fn run_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Resu
             app.tick_live();
         }
 
-        if app.watch.enabled()
-            && let WatchEvent::Changed = app.watch.poll(&app.path) {
-                app.try_auto_reload();
-            }
-
-        app.maybe_auto_save();
+        if app.watch && app.session.poll_external_change() {
+            app.try_auto_reload();
+        }
     }
 }
 
@@ -393,17 +368,10 @@ fn handle_edit_key(app: &mut App, key: &event::KeyEvent, event: &Event) {
 
 #[cfg(test)]
 mod edit_navigation_tests {
-    use std::collections::{BTreeSet, HashSet};
-    use std::time::Instant;
-
     use chrono::NaiveDate;
-    use ratatui::widgets::TableState;
 
-    use rtime_core::filter::Filters;
-    use rtime_core::model::{TimeEntry, TimesheetFile};
+    use rtime_core::model::TimeEntry;
     use crate::tui::edit::{EditField, FieldWidget};
-    use crate::tui::theme::Theme;
-    use rtime_core::watcher::FileWatch;
 
     use super::*;
 
@@ -431,63 +399,18 @@ mod edit_navigation_tests {
     }
 
     fn app_with_entry() -> App {
-        let mut file = TimesheetFile {
-            days: Default::default(),
-        };
-        file.days.insert(DATE, vec![sample_entry()]);
         // A second, unrelated entry so the Project list has more than one
-        // known value to navigate through (refresh_metadata derives
-        // `all_projects` from the file, so this must be real entry data).
-        let other_date = DATE - chrono::Duration::days(1);
-        file.days.insert(
-            other_date,
-            vec![TimeEntry {
-                project: "Beta".into(),
-                ..sample_entry()
-            }],
-        );
-        let (all_tags, all_projects, all_accounts, all_descriptions) =
-            rtime_core::edit::collect_entry_metadata(&file);
-        let temp_path = std::env::temp_dir().join("rtime_input_nav_test.yaml");
-        let mut app = App {
-            file,
-            path: temp_path.clone(),
-            filters: Filters::new(chrono::NaiveDate::default(), &all_accounts, &all_projects, &all_tags),
-            theme: Theme::default(),
-            focus: Panel::Entries,
-            filter_cursor: 0,
-            show_help: false,
-            collapsed_table_state: TableState::default(),
-            expanded_days: BTreeSet::new(),
-            newest_first: true,
-            group_by_account: false,
-            account_table_state: TableState::default(),
-            filtered_rows: Vec::new(),
-            day_summaries: Vec::new(),
-            display_rows: Vec::new(),
-            account_summaries: Vec::new(),
-            validation_issues: Vec::new(),
-            invalid_entries: HashSet::new(),
-            all_tags,
-            all_projects,
-            all_accounts,
-            all_descriptions,
-            favorites: rtime_core::config::FavoritesSource::default(),
-            edit: None,
-            undo_slot: None,
-            persist_failed: false,
-            message_log: Vec::new(),
-            message_scroll_offset: 0,
-            message_scroll_pending: false,
-            messages_panel_width: 80,
-            messages_viewport_lines: crate::tui::MESSAGES_VIEWPORT_LINES,
-            validation_summary: None,
-            watch: FileWatch::new(&temp_path, false),
-            live_entry: None,
-            last_auto_save: Instant::now(),
-        };
-        app.recompute();
-        app
+        // known value to navigate through.
+        crate::tui::state::test_support::app_with_days(vec![
+            (DATE, vec![sample_entry()]),
+            (
+                DATE - chrono::Duration::days(1),
+                vec![TimeEntry {
+                    project: "Beta".into(),
+                    ..sample_entry()
+                }],
+            ),
+        ])
     }
 
     fn send(app: &mut App, code: KeyCode) {
@@ -716,13 +639,17 @@ mod description_picker_tests {
     };
 
     fn used(app: &mut App, days_back: i64, account: &str, description: &str) {
-        let template = app.file.days[&DATE][0].clone();
-        app.file.days.entry(DATE - Duration::days(days_back)).or_default().push(TimeEntry {
-            id: EntryId::fresh(),
-            account: account.into(),
-            description: description.into(),
-            ..template
-        });
+        let template = app.file().days[&DATE][0].clone();
+        crate::tui::state::test_support::add(
+            app,
+            DATE - Duration::days(days_back),
+            TimeEntry {
+                id: EntryId::fresh(),
+                account: account.into(),
+                description: description.into(),
+                ..template
+            },
+        );
     }
 
     /// Editing the entry on `DATE` (account "A", description "Work"), with the
@@ -732,11 +659,10 @@ mod description_picker_tests {
         used(&mut app, 2, "A", "Datenmigration");
         used(&mut app, 3, "A", "Code Review");
         used(&mut app, 4, "B", "Sprint Review");
-        app.refresh_metadata();
-        app.favorites = FavoritesSource::fixed(Favorites::from_pairs(&[
+        app.session.set_favorites(FavoritesSource::fixed(Favorites::from_pairs(&[
             ("A", &["Daily"]),
             ("B", &["Retro"]),
-        ]));
+        ])));
         app.start_edit_by_index(DATE, 0);
         let mut session = app.edit.take().expect("edit open");
         session.focus = EditField::Description;
@@ -903,7 +829,7 @@ mod account_view_key_tests {
     #[test]
     fn entry_keys_are_swallowed_in_account_view() {
         let mut app = edit_navigation_tests::app_with_entry_pub();
-        let entries = |app: &App| app.file.days.values().map(Vec::len).sum::<usize>();
+        let entries = |app: &App| app.file().days.values().map(Vec::len).sum::<usize>();
         let before = entries(&app);
         app.toggle_account_view();
 
@@ -912,7 +838,7 @@ mod account_view_key_tests {
         }
         assert_eq!(entries(&app), before);
         assert!(app.edit.is_none());
-        assert!(app.live_entry.is_none());
+        assert!(app.live_id().is_none());
 
         // Global keys fall through to the main handler.
         assert!(!handle_account_view_key(&mut app, KeyCode::Char('b')));
