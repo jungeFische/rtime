@@ -48,8 +48,8 @@ sips --padToHeightWidth 1060 1060 --padColor FAF3E1 /tmp/crop.png --out /tmp/ico
 npm run tauri icon /tmp/icon.png   # then delete android/, ios/ and the Square*/StoreLogo files
 ```
 
-The app opens `RTIME_FILE` if set, else the file opened last time; otherwise use
-**Open…**.
+The app opens the first of these that exists: `RTIME_FILE`, the first argument,
+the file opened last time; otherwise use **Open…**.
 
 ## Scope
 
