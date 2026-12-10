@@ -8,8 +8,6 @@
 //!
 //! The session never reads the system clock: it asks the [`Clock`] it was
 //! opened with, so front ends pass the local time and tests a fixed one.
-//!
-//! The TUI keeps its own state (`App` in the CLI) and does not use this.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -145,8 +143,6 @@ pub struct Session {
     /// The entry being tracked. In memory it has no end; every save writes
     /// the current time as its end, so the file always holds real times.
     live: Option<EntryId>,
-    /// The end last written for the live entry, to recognize it after a reload.
-    live_end_on_disk: Option<String>,
     /// The entry that last stopped being live. A form opened while it ran
     /// still has no end for it; saving that must not take away its end.
     ended: Option<EntryId>,
@@ -176,7 +172,6 @@ impl Session {
             watch,
             clock,
             live: None,
-            live_end_on_disk: None,
             ended: None,
             last_save: now,
             on_disk,
@@ -200,6 +195,11 @@ impl Session {
 
     pub fn file(&self) -> &TimesheetFile {
         &self.file
+    }
+
+    /// Every account, project and tag used in the file.
+    pub fn names(&self) -> &Names {
+        &self.names
     }
 
     pub fn filters(&self) -> &Filters {
@@ -510,6 +510,12 @@ impl Session {
         })
     }
 
+    /// Save the file as it is now (the live entry ending now), e.g. when the
+    /// user asks for it. Refused like any save when someone else changed it.
+    pub fn save(&mut self) -> SessionResult<()> {
+        self.update(|_| Ok(()))
+    }
+
     // -- Description suggestions ---------------------------------------------------
 
     /// Re-read the favorites file, so edits apply without a restart. Returns a
@@ -530,11 +536,21 @@ impl Session {
             .collect()
     }
 
+    /// Every description known for an entry on `account`, ranked as in
+    /// [`Session::suggestions`], for a picker that filters as the user types.
+    pub fn ranked_suggestions(&self, account: &str) -> Vec<Suggestion> {
+        let favorites = self.favorites.favorites().for_account(account);
+        rank_suggestions(&self.history, &favorites, account)
+    }
+
     // -- File ------------------------------------------------------------------------
 
     /// Read the file again, e.g. after [`Session::poll_external_change`]. Keeps
-    /// the filters. The live entry keeps running if the file still has it as
-    /// this session last wrote it; if someone changed it, tracking ends.
+    /// the filters, and live tracking unless the live entry was deleted or
+    /// moved to another day (see [`find_live_after_reload`]): changes to it,
+    /// such as a corrected start, are taken over. Its end stays the session's
+    /// while it runs, so whatever end the file gives it (an editor often saves
+    /// a buffer a few live saves old) is replaced by the next save.
     pub fn reload(&mut self) -> SessionResult<()> {
         let live = self.live.and_then(|id| {
             let at = locate(&self.file, id)?;
@@ -542,19 +558,12 @@ impl Session {
         });
         let (mut file, on_disk, mtime) = load(&self.path)?;
         self.live = live.and_then(|(date, was)| {
-            let written = self.live_end_on_disk.as_ref()?;
-            let entry = file.days.get_mut(&date)?.iter_mut().find(|e| {
-                e.start == was.start
-                    && e.project == was.project
-                    && e.account == was.account
-                    && e.end_time.as_ref() == Some(written)
-            })?;
+            let entries = file.days.get_mut(&date)?;
+            let index = find_live_after_reload(self.file.days.get(&date)?, entries, &was)?;
+            let entry = &mut entries[index];
             entry.end_time = None;
             Some(entry.id)
         });
-        if self.live.is_none() {
-            self.live_end_on_disk = None;
-        }
         // Every entry has a new id now.
         self.ended = None;
         self.file = file;
@@ -611,7 +620,6 @@ impl Session {
             self.ended = Some(previous);
         }
         self.live = live;
-        self.live_end_on_disk = live_end;
         self.last_save = self.now();
         self.refresh_names();
         Ok(())
@@ -644,6 +652,51 @@ fn load(path: &Path) -> SessionResult<(TimesheetFile, String, SystemTime)> {
 fn collect_names(file: &TimesheetFile) -> Names {
     let (tags, projects, accounts, _) = collect_entry_metadata(file);
     Names { accounts, projects, tags }
+}
+
+/// The fields that say what an entry is, compared to recognize it after a
+/// reload (the id is new, the end of a live entry is the session's).
+fn same_fields(a: &TimeEntry, b: &TimeEntry) -> usize {
+    [
+        a.start == b.start,
+        a.project == b.project,
+        a.account == b.account,
+        a.description == b.description,
+        a.tags == b.tags,
+        a.billable == b.billable,
+        a.break_mins == b.break_mins,
+    ]
+    .into_iter()
+    .filter(|&same| same)
+    .count()
+}
+
+/// Which of the reloaded `entries` of the live entry's day is the live entry
+/// `was`, given that day's `before` (in memory, so the live entry has no end).
+///
+/// Entries the reload left exactly as they were are someone else; among the
+/// rest the live entry is the one most like `was`, if at most two of its
+/// fields changed (a corrected start and description, say) and no other one
+/// is as close. Not more: an entry made with `p` shares account, tags,
+/// billable and break with the one before it, which must not take over when
+/// the live entry is gone. `None` when it was deleted or moved to another day.
+fn find_live_after_reload(before: &[TimeEntry], entries: &[TimeEntry], was: &TimeEntry) -> Option<usize> {
+    const FIELDS: usize = 7;
+    let mut rest: Vec<usize> = (0..entries.len()).collect();
+    for other in before.iter().filter(|e| e.id != was.id) {
+        let unchanged = rest.iter().position(|&i| {
+            let e = &entries[i];
+            same_fields(e, other) == FIELDS && e.end_time == other.end_time
+        });
+        if let Some(pos) = unchanged {
+            rest.remove(pos);
+        }
+    }
+    let score = |i: usize| same_fields(&entries[i], was);
+    let best = rest.iter().copied().max_by_key(|&i| score(i))?;
+    let close = score(best) + 2 >= FIELDS;
+    let unique = rest.iter().filter(|&&i| score(i) == score(best)).count() == 1;
+    (close && unique).then_some(best)
 }
 
 /// Where the entry with `id` is now (positions change when the file is sorted).
@@ -1061,25 +1114,137 @@ mod tests {
         assert_eq!(s.entry(newest).unwrap().end_time.as_deref(), Some("14:08"));
     }
 
+    /// An editor whose buffer was loaded a few live saves ago writes the live
+    /// entry with an older end that rtime wrote itself: still the same entry.
     #[test]
-    fn reload_keeps_the_live_entry_unless_it_was_changed() {
+    fn reload_keeps_the_live_entry_when_an_editor_saves_an_older_end() {
+        let (mut s, clock) = session_with_clock("reload-stale-end");
+        let at = todays_entry(&mut s, "09:00");
+        s.start_live(at).unwrap();
+        *clock.lock().unwrap() = time(14, 7);
+        s.tick().unwrap();
+        let buffer = on_disk(&s);
+        assert!(buffer.contains("end: 14:07"));
+
+        // rtime saves on, while the editor still holds the 14:07 version.
+        *clock.lock().unwrap() = time(14, 9);
+        s.tick().unwrap();
+        assert!(buffer.contains("Jahresabschluss Deployment"));
+        std::fs::write(s.path(), buffer.replace("Jahresabschluss Deployment", "Edited elsewhere")).unwrap();
+
+        s.reload().unwrap();
+        assert_eq!(s.live(), Some(at), "still tracking");
+        assert_eq!(s.entry(at).unwrap().end_time, None);
+        *clock.lock().unwrap() = time(14, 11);
+        assert!(s.tick().unwrap());
+        assert!(on_disk(&s).contains("Edited elsewhere"));
+        assert_eq!(disk_entry(&s, today(), "09:00").end_time.as_deref(), Some("14:11"));
+    }
+
+    /// Same for a buffer from before tracking resumed the entry in place: it
+    /// still has the end the entry had then.
+    #[test]
+    fn reload_keeps_the_live_entry_when_an_editor_saves_the_end_before_tracking() {
+        let (mut s, _clock) = session_with_clock("reload-pre-live-end");
+        let at = todays_entry(&mut s, "09:00");
+        let buffer = on_disk(&s);
+        s.start_live(at).unwrap();
+        std::fs::write(s.path(), buffer + "\n# edited elsewhere\n").unwrap();
+
+        s.reload().unwrap();
+        assert_eq!(s.live(), Some(at), "still tracking");
+    }
+
+    #[test]
+    fn reload_keeps_the_live_entry_and_its_end_stays_the_sessions() {
         let (mut s, clock) = session_with_clock("reload-live");
         let at = todays_entry(&mut s, "09:00");
         s.start_live(at).unwrap();
 
         // An unrelated change elsewhere in the file: still live, still open.
-        external_edit(&s, |yaml| yaml + "\n# edited elsewhere\n");
+        external_edit(&s, |yaml| yaml.replace("Jahresabschluss Deployment", "Edited elsewhere"));
         s.reload().unwrap();
         assert_eq!(s.live(), Some(at));
         assert_eq!(s.entry(at).unwrap().end_time, None);
 
-        // Someone ends the live entry at another time: tracking stops.
+        // An end written into the file does not stop tracking: the next save
+        // writes the current one.
         *clock.lock().unwrap() = time(14, 20);
         s.tick().unwrap();
         external_edit(&s, |yaml| yaml.replacen("end: 14:20", "end: 11:00", 1));
         s.reload().unwrap();
+        assert_eq!(s.live(), Some(at));
+        *clock.lock().unwrap() = time(14, 22);
+        assert!(s.tick().unwrap());
+        assert_eq!(disk_entry(&s, today(), "09:00").end_time.as_deref(), Some("14:22"));
+    }
+
+    #[test]
+    fn reload_takes_over_a_corrected_start_of_the_live_entry() {
+        let (mut s, clock) = session_with_clock("reload-live-start");
+        let at = todays_entry(&mut s, "09:00");
+        todays_entry(&mut s, "08:00");
+        let at = s.find(s.entry(EntryRef { index: at.index + 1, ..at }).unwrap().id).unwrap();
+        let at = s.start_live(at).unwrap();
+        assert_eq!(s.entry(at).unwrap().start, "09:00");
+
+        let mut file = parse_timesheet(&on_disk(&s)).unwrap();
+        let day = file.days.get_mut(&today()).unwrap();
+        day.iter_mut().find(|e| e.start == "09:00").unwrap().start = "08:30".into();
+        std::fs::write(s.path(), timesheet_yaml(&mut file).unwrap()).unwrap();
+        s.reload().unwrap();
+        let live = s.live().expect("still tracking");
+        let entry = s.entry(live).unwrap();
+        assert_eq!((entry.start.as_str(), entry.end_time.as_ref()), ("08:30", None));
+
+        *clock.lock().unwrap() = time(14, 30);
+        assert!(s.tick().unwrap());
+        assert_eq!(disk_entry(&s, today(), "08:30").end_time.as_deref(), Some("14:30"));
+        assert_eq!(disk_entry(&s, today(), "08:00").end_time.as_deref(), Some("08:10"), "the other one is untouched");
+    }
+
+    #[test]
+    fn reload_ends_tracking_when_the_live_entry_was_deleted_or_moved() {
+        let mut s = session("reload-live-deleted");
+        let at = todays_entry(&mut s, "09:00");
+        s.start_live(at).unwrap();
+        let mut file = parse_timesheet(&on_disk(&s)).unwrap();
+        file.days.remove(&today());
+        std::fs::write(s.path(), timesheet_yaml(&mut file).unwrap()).unwrap();
+        s.reload().unwrap();
         assert_eq!(s.live(), None);
-        assert_eq!(s.entry(at).unwrap().end_time.as_deref(), Some("11:00"));
+
+        let mut s = session("reload-live-moved");
+        let at = todays_entry(&mut s, "09:00");
+        s.start_live(at).unwrap();
+        let mut file = parse_timesheet(&on_disk(&s)).unwrap();
+        let moved = file.days.remove(&today()).unwrap();
+        file.days.insert(date(3), moved);
+        std::fs::write(s.path(), timesheet_yaml(&mut file).unwrap()).unwrap();
+        s.reload().unwrap();
+        assert_eq!(s.live(), None);
+    }
+
+    /// A buffer from before `p` has the entry `p` stopped, but not the new
+    /// one. The old entry shares account, tags and more with the new one; it
+    /// must not take over tracking.
+    #[test]
+    fn reload_does_not_track_the_entry_before_p_when_the_new_one_is_gone() {
+        let (mut s, clock) = session_with_clock("reload-before-p");
+        let at = todays_entry(&mut s, "09:00");
+        s.start_live(at).unwrap();
+        *clock.lock().unwrap() = time(14, 10);
+        s.tick().unwrap();
+        let buffer = on_disk(&s);
+
+        let (date, mut next) = s.switch_project().unwrap();
+        next.project = "Other".into();
+        next.description = "Other work".into();
+        s.save_new_live(date, next).unwrap();
+        std::fs::write(s.path(), buffer).unwrap();
+
+        s.reload().unwrap();
+        assert_eq!(s.live(), None);
     }
 
     #[test]

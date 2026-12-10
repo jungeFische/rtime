@@ -87,8 +87,13 @@ it has started, any other entry gets a copy for today, see `edit::resumes_in_pla
 it with `save_new_live`, one write). In memory the live entry has no end; every save
 writes the current time as its end, and `tick()`, called periodically, saves once a
 minute (`LIVE_SAVE_INTERVAL`, at once if the clock went back) while an entry is
-live. `reload()` keeps the live entry when the file still has it as last written,
-and ends tracking when someone changed it. A live entry is always on today: `save_new_live` and
+live. `reload()` keeps tracking unless the live entry was deleted or moved to another day:
+it compares the reloaded day with the one in memory, sets aside the entries nobody
+changed, and takes the closest remaining one (at most two fields changed, no tie) as
+the live entry, with its changes, such as a corrected start. Its end stays the
+session's while it runs: the next save replaces whatever end the file has (an editor
+often saves a buffer a few live saves old), so tracking is stopped in a front end,
+not by writing an end into the file. A live entry is always on today: `save_new_live` and
 `save_entry` refuse another date for it. `save_entry` also refuses to save the entry whose
 tracking ended last (stopped, or split at midnight) without an end, which a form opened while
 it ran would do. `suggestions(account, query)` ranks descriptions like
@@ -97,8 +102,8 @@ the TUI's picker, with favorites from `set_favorites(FavoritesSource)`;
 
 The session never reads the system clock: `Session::open(path, clock)` takes a
 `Clock` closure (front ends pass the local time, tests a movable one). Errors are
-user-facing `String`s. The TUI does not use `Session`; it keeps its own `App` state,
-which also covers in-progress edits, live entries and the sidebar cursor.
+user-facing `String`s. Every front end uses it, the TUI included: its `App` holds a
+`Session` and adds only UI state (selection, open days, the entry form, messages).
 
 ---
 
@@ -171,12 +176,8 @@ The Description field (`FieldWidget::DescriptionCombo`) is a text input with sug
 Uses `clap` derive to parse a single positional `file` argument plus the `--plain`, `--watch` and `--theme` flags. The flow:
 
 1. Parse CLI args
-2. Read YAML file to string
-3. Deserialize into `TimesheetFile`
-4. Call `edit::seed_today_if_empty(&mut file, today, now)` — when the file has no time entries, inserts one default entry for today (same helpers as the `n` creation flow)
-5. If `--plain`: call `plain::evaluate(&file)` (in-memory seed visible for that run only)
-6. Resolve the theme with `resolve_theme(cli.theme, env::var_os("RTIME_THEME"))` — flag beats env var beats `ThemeMode::Auto`; an unparseable env value warns and falls back
-7. Otherwise: call `tui::run(file, path, watch, seeded, theme, favorites)` (takes ownership since TUI holds mutable state; path is passed for editor/reload support; `watch` enables file watcher at startup; `seeded` persists today's default entry and selects it; `favorites` is a `FavoritesSource` for the config path resolved from the environment)
+2. If `--plain`: read and parse the file, call `edit::seed_today_if_empty(&mut file, today, now)` (an empty file shows one default entry for today, in memory only) and `plain::evaluate(&file)`
+3. Otherwise: open a `Session` on the file with the local clock (read or parse errors end the program), give it the favorites (`FavoritesSource` for the config path resolved from the environment), resolve the theme with `resolve_theme(cli.theme, env::var_os("RTIME_THEME"))` — flag beats env var beats `ThemeMode::Auto`; an unparseable env value warns and falls back — and call `tui::run(session, watch, theme)`
 
 ---
 
@@ -194,33 +195,17 @@ The TUI is split across five modules following the standard ratatui pattern: **A
 
 ```rust
 // tui/mod.rs
-pub fn run(
-    file: TimesheetFile,
-    path: PathBuf,
-    watch: bool,
-    seeded: bool,
-    theme_mode: ThemeMode,
-    favorites: FavoritesSource,
-) -> io::Result<()>
+pub fn run(session: Session, watch: bool, theme_mode: ThemeMode) -> io::Result<()>
 ```
 
-Takes ownership of `TimesheetFile` and the file path. The path is stored in `App` so the TUI can re-read the file after editing. The `watch` flag initializes `FileWatch` enabled at startup. When `seeded` is true (startup inserted today's default entry), `App::new` expands today, selects the new row, and calls `persist()`. Initializes the terminal via `ratatui::init()`, runs the event loop in `input::run_loop`, then restores the terminal via `ratatui::restore()` (even on error, since it's called unconditionally after the loop returns).
+Builds the `App` around the session. `App::seed_if_empty()` saves one default entry for today when the file has none, then expands and selects it. `watch` turns on reloading as soon as the file changes on disk. Initializes the terminal via `ratatui::init()`, runs the event loop in `input::run_loop`, then restores the terminal via `ratatui::restore()` (even on error, since it's called unconditionally after the loop returns).
 
 ### App State
 
 ```rust
 struct App {
-    file: TimesheetFile,            // parsed data (replaced on reload)
-    path: PathBuf,                  // file path for editor and reload
-
-    // Filter state (rtime_core::filter::Filters)
-    filters: Filters {
-        date: DateFilter,           // All | Month | Week | Today
-        month: NaiveDate,           // first day of the month shown by Month
-        week: NaiveDate,            // Monday of the week shown by Week
-        accounts, projects, tags: BTreeSet<String>,  // active facet values
-        billable: BillableFilter,   // All | Billable | NonBillable
-    },
+    session: Session,               // the file, its filters, live tracking, favorites
+    watch: bool,                    // `-w` / `W`: reload as soon as the file changes
 
     // UI state
     theme: Theme,                   // style roles, built once from ThemeMode
@@ -233,31 +218,22 @@ struct App {
     expanded_days: BTreeSet<NaiveDate>, // accordion-expanded days
     newest_first: bool,             // display order: true = newest day / latest start on top
 
-    // Derived (recomputed on every filter change)
+    // Derived (recomputed on every change)
     filtered_rows: Vec<FlatRow>,    // all matching entries (flat list)
     day_summaries: Vec<DaySummary>, // one per date with aggregated totals
     display_rows: Vec<DisplayRow>,  // interleaved Day + expanded Entry rows
 
-    // Reference data (computed once at init)
-    all_tags: Vec<String>,
-    all_projects: Vec<String>,
-    all_accounts: Vec<String>,
-    all_descriptions: Vec<DescriptionUse>, // per account: latest spelling, last date, count
-    favorites: FavoritesSource,     // optional config file, re-read on use
-
     // Editing
-    edit: Option<EditSession>,
-    undo_slot: Option<(NaiveDate, usize, TimeEntry)>,
-    persist_failed: bool,
+    edit: Option<EditSession>,      // the entry form; its draft is not in the file
+    undo_slot: Option<(NaiveDate, TimeEntry)>,
     message_log: Vec<AppMessage>,          // session log for messages panel
     message_scroll_offset: usize,          // scroll position in messages panel
     message_scroll_pending: bool,          // reset scroll to top on next draw
     validation_summary: Option<String>,    // persistent overlap indicator for summary bar
-    watch: FileWatch,               // mtime polling for auto-reload
 }
 ```
 
-`App::new(file, path, watch_enabled, seeded)` scans all entries to discover tags and projects, enables all filters, stores the file path for later reloading, initializes `FileWatch`, and calls `recompute()` to populate the initial data. All days start collapsed unless `seeded` is true (today expanded and selected, `dirty` set). 
+`App` reads through `file()`, `filters()` / `filters_mut()`, `now()` / `today()` (the session's clock) and `live_id()`, and changes the file only through the session: `delete_entry`, `save_entry` (form save, undo), `start_live` / `stop_live` (`L`), `switch_project` + `save_new_live` (`p`), `save` (`s`) and `tick` (`tick_live()`, while no key is pressed: the minutely live save and the split at midnight). Each change is saved at once or refused, so memory and disk never disagree. When the session refuses because someone else changed the file (`CHANGED_ON_DISK`), `App::report_error()` reloads and asks to make the change again; the live save just reloads. `App::new(session, watch, theme_mode)` builds the UI state and calls `recompute()`; all days start collapsed.
 
 ### Accordion Entries Table
 
@@ -290,8 +266,7 @@ step_period / reset in rtime-core)
         │
         v
 recompute()
-   ├── normalize_entry_order():
-   │     Sort each day's entries by start time; remap live_entry, edit, and undo indices
+   │     (the session keeps every day sorted by start time)
    │
    ├── filtered_rows = filter::flatten(file, filters, today, live):
    │     For each (date, entries) in file.days:
@@ -393,7 +368,7 @@ draw()
   │           │                    draw_summary()
   │           │
   │           └── Paragraph widget (single styled Line)
-  │                 ├── Dirty * / Watch W● indicators
+  │                 ├── Watch W● / Live L● indicators
   │                 ├── Total (theme.emphasis)
   │                 ├── Billable (theme.ok)
   │                 ├── Non-billable (theme.error)
@@ -445,19 +420,20 @@ loop {
     terminal.draw(...)                    // render current state
     event::poll(200ms)                    // wait for key or timeout
     if key ready: match key { ... }      // update App state
+    else: tick_live()                     // live save once a minute, midnight split
     if watch enabled:
-        FileWatch::poll(path)             // check mtime with debounce
-        if Changed: try_auto_reload()     // reuse App::reload() with guards
+        session.poll_external_change()    // mtime with debounce (FileWatch)
+        if changed: try_auto_reload()
 }
 ```
 
-There is no async runtime and no background threads. When watch mode is off, the 200ms poll timeout adds negligible latency to key response. When watch is on, external file changes trigger reload without requiring the `E` key.
+There is no async runtime and no background threads. When watch mode is off, the 200ms poll timeout adds negligible latency to key response. When watch is on, external file changes trigger reload without requiring the `E` key. Without it, the next save notices the change (it compares the file's contents, not its mtime), and the TUI reloads then.
 
 ### File Watcher (`watcher.rs`)
 
-`FileWatch` tracks the file's modification time and debounces rapid writes (~300ms) before emitting `WatchEvent::Changed`. `note_write()` is called after `save()` and successful `reload()` to suppress self-triggered reloads.
+`FileWatch` tracks the file's modification time and debounces rapid writes (~300ms) before emitting `WatchEvent::Changed`. The session tells it about its own writes (`note_own_write`) and reloads (`note_mtime`), so those do not count as external changes.
 
-`App::try_auto_reload()` skips reload while `app.edit.is_some()`.
+A reload keeps the filters, open days, selection and an open entry form; live tracking continues unless the live entry was deleted or moved (see `Session::reload`). `App::reload()` reports in the messages panel when the tracked entry was changed outside or tracking ended.
 
 ### Theming (`tui/theme.rs`)
 
@@ -575,29 +551,25 @@ The `E` key binding uses `src/editor.rs` to resolve and launch the external edit
 1. `ratatui::restore()` — returns the terminal to normal mode
 2. `editor::spawn_editor(path, line)` — resolves `RTIME_EDITOR` → `VISUAL` → `EDITOR` → `vi`, parses the command with `shlex`, auto-appends `--wait` for known GUI editors, adds goto-line args when an entry is selected, and blocks until exit
 3. `*terminal = ratatui::init()` — re-enters raw mode and alternate screen
-4. `App::reload()` on success, or a messages-panel error on failure
+4. `App::try_auto_reload()` on success, or a messages-panel error on failure
 
 **`App::reload()`** — re-reads the YAML file from disk and restores UI context:
 
-1. Snapshots filters, expanded days, and selection via `snapshot_reload_context()`
-2. Re-parses the file with `parse_timesheet()` and refreshes tag/project metadata
-3. Restores prior filter state (date range including month/week, billable, accounts, projects, tags); newly discovered accounts/projects/tags are enabled by default
-4. Restores expanded days and selection where still valid
-5. Calls `recompute()` to rebuild derived rows and summaries
+1. Snapshots expanded days and selection via `snapshot_reload_context()`
+2. `Session::reload()` re-reads the file; it keeps the filters (newly discovered accounts/projects/tags are enabled) and the live entry if it is unchanged
+3. Restores expanded days and selection where still valid, and calls `recompute()`
 
 ### Entry form editing
 
 Press `n` or `Enter` on an entry row to open `EditSession` — a full-form panel below the days table (`src/tui/edit/`). All nine fields are visible; `↑`/`↓`/Tab moves focus.
 
-- **Create (`n`):** clones defaults from selected/last entry, inserts draft into `file.days`, opens form on Project.
+- **Create (`n`):** clones defaults from selected/last entry into `draft`, opens form on Project. The draft is not in the file until it is saved.
 - **Edit (`Enter`):** snapshots entry into `draft`; file unchanged until `Ctrl+S` or Enter on Tags.
-- **Save:** `EditSession::save()` applies draft, `App::persist()` writes YAML (write-through).
-- **Discard:** `Esc` removes creation draft or drops edit snapshot; double-Esc when modified.
+- **Save:** `EditSession::save()` hands the draft to `Session::save_entry` (or `save_new_live` after `p`), which writes the file. An edit finds its entry by id, or after a reload by its contents (`App::locate_original`); if someone changed or deleted it, the save is refused. When the file changed on disk, it is reloaded and the form stays open, so the next `Ctrl+S` saves the draft into the reloaded file.
+- **Discard:** `Esc` drops the draft; double-Esc when modified.
 - **Esc on an active field:** `App::deactivate_edit_field()` — popup widgets (`FieldWidget::is_popup()`: Project, Account, Description, Tags) are rebuilt from the draft, so the choice made in the popup is dropped; in-place adjusters (times, break, billable) keep their value.
 - **Implicit activation:** `FieldWidget::activates_on(key)` decides which keys open a field without `Enter` (digits, arrows, `a`, `Space`; any typing on Description). An inactive field ignores all other keys.
-- **Quick actions:** `p` switch project (end live + new live entry with project and description cleared), `u` undo delete.
-
-`App::edit: Option<EditSession>` blocks file-watcher reload during editing. `persist()` skips write when an unacknowledged external disk change is pending.
+- **Quick actions:** `p` switch project (ends the live entry at once; the form's draft, with project and description cleared, is tracked once saved), `u` undo delete.
 
 See [usage.md](usage.md) for keybindings.
 

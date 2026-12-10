@@ -14,6 +14,7 @@ use clap::Parser;
 use rtime_core::config::{self, FavoritesSource};
 use rtime_core::edit::seed_today_if_empty;
 use rtime_core::model::{parse_timesheet, sort_timesheet_by_start};
+use rtime_core::session::Session;
 use tui::ThemeMode;
 
 #[derive(Parser)]
@@ -87,37 +88,38 @@ fn main() {
         process::exit(1);
     });
 
-    let contents = fs::read_to_string(&path).unwrap_or_else(|e| {
-        eprintln!("Error reading '{}': {}", path.display(), e);
-        process::exit(1);
-    });
-
-    let mut file = parse_timesheet(&contents).unwrap_or_else(|e| {
-        eprintln!("Error parsing YAML file: {}", e);
-        process::exit(1);
-    });
-    sort_timesheet_by_start(&mut file);
-
-    let today = Local::now().date_naive();
-    let now = Local::now().time();
-    let seeded = seed_today_if_empty(&mut file, today, now);
-
     if cli.plain {
+        let contents = fs::read_to_string(&path).unwrap_or_else(|e| {
+            eprintln!("Error reading '{}': {}", path.display(), e);
+            process::exit(1);
+        });
+        let mut file = parse_timesheet(&contents).unwrap_or_else(|e| {
+            eprintln!("Error parsing YAML file: {}", e);
+            process::exit(1);
+        });
+        sort_timesheet_by_start(&mut file);
+        seed_today_if_empty(&mut file, Local::now().date_naive(), Local::now().time());
         // Plain output has no color, so the theme is not resolved here at all —
         // a stale RTIME_THEME should not produce a warning about something this
         // run would ignore anyway.
         plain::evaluate(&file);
-    } else {
-        let theme = resolve_theme(cli.theme, env::var_os(THEME_ENV_VAR));
-        let favorites = FavoritesSource::new(config::config_path(
-            env::var_os(config::CONFIG_ENV_VAR),
-            env::var_os("XDG_CONFIG_HOME"),
-            env::var_os("HOME"),
-        ));
-        if let Err(e) = tui::run(file, path, cli.watch, seeded, theme, favorites) {
-            eprintln!("TUI error: {}", e);
+        return;
+    }
+
+    let mut session = Session::open(&path, Box::new(|| Local::now().naive_local()))
+        .unwrap_or_else(|e| {
+            eprintln!("{e}");
             process::exit(1);
-        }
+        });
+    session.set_favorites(FavoritesSource::new(config::config_path(
+        env::var_os(config::CONFIG_ENV_VAR),
+        env::var_os("XDG_CONFIG_HOME"),
+        env::var_os("HOME"),
+    )));
+    let theme = resolve_theme(cli.theme, env::var_os(THEME_ENV_VAR));
+    if let Err(e) = tui::run(session, cli.watch, theme) {
+        eprintln!("TUI error: {}", e);
+        process::exit(1);
     }
 }
 
