@@ -4,15 +4,16 @@ A command-line tool for evaluating YAML-based time tracking files. rtime provide
 
 ## Key Features
 
-✨ **YAML-First Time Tracking**: Keep your hours in plain, human-readable files you can version-control, back up, and edit anywhere — no proprietary app, no cloud lock-in, just a timesheet that fits how developers already work.
+- **YAML-First Time Tracking**: Keep your hours in plain, human-readable files you can version-control, back up, and edit anywhere - no proprietary app, no cloud lock-in, just a timesheet that fits how developers already work.
 
-✨ **Interactive Terminal Dashboard**: Browse days, drill into entries, and see billable vs. non-billable totals in a full-screen TUI with expandable day rows and live filters — understand where your time went at a glance, without opening a spreadsheet.
+- **Interactive Terminal Dashboard**: Browse days, drill into entries, and see billable vs. non-billable totals in a full-screen TUI with expandable day rows and live filters - understand where your time went at a glance, without opening a spreadsheet.
 
-✨ **Automation-Ready Reports**: Export polished plain-text summaries with per-day and grand totals using `--plain` — ideal for piping into scripts, invoices, or CI pipelines when you need numbers, not a UI.
+- **Automation-Ready Reports**: Export polished plain-text summaries with per-day and grand totals using `--plain` - ideal for piping into scripts, invoices, or CI pipelines when you need numbers, not a UI.
 
-✨ **Smart Overlap Detection**: Catch conflicting time entries before they turn into billing errors — overlaps are highlighted in the TUI with clear details, or flagged in plain mode so automated checks can fail fast.
+- **Smart Overlap Detection**: Catch conflicting time entries before they turn into billing errors - overlaps are highlighted in the TUI with clear details, or flagged in plain mode so automated checks can fail fast.
 
-✨ **Edit Your Way**: Add entries through a guided in-terminal flow, tweak fields inline, or jump straight to your editor at the right line in VS Code or Cursor — with optional file watch to stay in sync when you edit the YAML externally.
+- **Edit Your Way**: Add entries through a guided in-terminal flow, tweak fields inline, or jump straight to your editor at the right line in VS Code or Cursor - with optional file watch to stay in sync when you edit the YAML externally.
+
 ## Quick start
 
 ```bash
@@ -23,12 +24,12 @@ rtime --theme light examples/timesheet.yaml
 ```
 
 The example spans several months and accounts, so it doubles as a playground for
-the date, billable, and account filters and the account view —
+the date, billable, and account filters and the account view -
 [docs/usage.md](docs/usage.md#try-it-examplestimesheetyaml) walks through it with
 the expected numbers.
 
 The TUI adapts to light and dark terminals on its own. Override with `--theme
-auto|dark|light` or `RTIME_THEME` — see [docs/usage.md](docs/usage.md#color-theme).
+auto|dark|light` or `RTIME_THEME` - see [docs/usage.md](docs/usage.md#color-theme).
 
 ## Installation
 
@@ -53,13 +54,13 @@ Report bugs and request features in the
 
 ## Documentation
 
-- [Installation guide](docs/installation.md) — team install
-- [Release guide](docs/releasing.md) — versioning, changelog, CI releases
-- [Usage guide](docs/usage.md) — YAML format, TUI keys, entry creation flow, VS Code snippets
-- [Architecture](docs/architecture.md) — developer reference
-- [Desktop app](tauri/README.md) — experimental Tauri app for Linux, Windows and macOS
-- [egui desktop app](egui/README.md) — experimental Rust-only desktop app, a candidate to replace the Tauri app
-- [Mac app](apple/README.md) — experimental SwiftUI app on the same core
+- [Installation guide](docs/installation.md) - team install
+- [Release guide](docs/releasing.md) - versioning, changelog, CI releases
+- [Usage guide](docs/usage.md) - YAML format, TUI keys, entry creation flow, VS Code snippets
+- [Architecture](docs/architecture.md) - developer reference
+- [Desktop app](tauri/README.md) - experimental Tauri app for Linux, Windows and macOS
+- [egui desktop app](egui/README.md) - experimental Rust-only desktop app, a candidate to replace the Tauri app
+- [Mac app](apple/README.md) - experimental SwiftUI app on the same core
 
 ## License
 
