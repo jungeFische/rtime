@@ -413,7 +413,9 @@ pub fn day_summaries(rows: &[FlatRow]) -> Vec<DaySummary> {
         if row.billable {
             e.3 += row.net_minutes;
         }
-        e.4.insert(row.project.clone());
+        if !row.project.is_empty() {
+            e.4.insert(row.project.clone());
+        }
     }
     by_date
         .into_iter()
@@ -574,6 +576,14 @@ mod tests {
         let names: Vec<_> = accounts.iter().map(|a| a.account.as_str()).collect();
         assert_eq!(names, ["ACME", "Beta", NO_VALUE], "no-account row comes last");
         assert_eq!(accounts[1].total_minutes, 180);
+    }
+
+    #[test]
+    fn a_day_lists_only_entries_with_a_project() {
+        let mut file = sheet();
+        file.days.get_mut(&date(2026, 9, 30)).unwrap()[1].project.clear();
+        let rows = flatten(&file, &unfiltered(&file), date(2026, 9, 30), None);
+        assert_eq!(day_summaries(&rows)[0].projects, "ACME-proj");
     }
 
     fn names(list: &[&str]) -> Vec<String> {
