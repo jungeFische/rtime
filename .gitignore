@@ -7,6 +7,10 @@ testfiles
 # Personal Claude Code instructions
 CLAUDE.local.md
 
+# Personal docs and scripts that stay out of the public repository
+/docs-local/
+/scripts-local/
+
 # Tauri app (tauri/)
 tauri/node_modules
 tauri/dist
